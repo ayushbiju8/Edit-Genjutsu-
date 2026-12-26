@@ -43,3 +43,43 @@
 #projectPicker{max-width:135px;min-width:68px;padding:4px 6px;font-size:11px}#newProject{padding:4px 8px}#projectDialog{width:min(400px,92vw);border:1px solid #674b8c;border-radius:12px;background:#22163f;color:var(--txt);padding:22px;box-shadow:0 20px 72px #070410bd}#projectDialog::backdrop{background:#090512b8}#projectDialog h2{font-size:18px;margin:0 0 9px}#projectDialog label{display:block;margin:14px 0 5px}#newProjectName{width:100%;padding:9px;border:1px solid #624b85;border-radius:6px;color:var(--txt);background:#180f2b}.dialog-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:18px}@media(max-width:1050px){#projectTitle{display:none!important}#projectPicker{max-width:105px}}
 
 #mediaEffects,#fadeEffects{border:1px solid var(--line,#40335e);border-radius:7px;padding:6px;margin:5px 0;color:inherit;background:rgba(141,113,210,.06)}#mediaEffects[hidden],#fadeEffects[hidden]{display:none}#mediaEffects summary,#fadeEffects summary{cursor:pointer;padding:3px 2px;font-size:11px;font-weight:600;color:#cbb9e9}#mediaEffects label,#fadeEffects label{margin-top:4px}#mediaEffects input[type=checkbox]{width:auto}#fadeEffects button{width:100%;margin:4px 0 2px}.effect-help{display:block;font-size:10px;line-height:1.3;color:#a79abf;margin:4px 0 1px}
+
+/* Frame-grid navigator: one horizontally scrollable time surface, sticky track labels. */
+.timeline-scroll{overflow:auto;overscroll-behavior:contain}
+.track-area{flex:0 0 auto;min-width:0;width:100%}
+#ruler{background-image:repeating-linear-gradient(90deg,transparent 0,transparent calc(var(--minor-grid,20px) - 1px),#6e50974d calc(var(--minor-grid,20px) - 1px),#6e50974d var(--minor-grid,20px))}
+.track{background-image:repeating-linear-gradient(90deg,transparent 0,transparent calc(var(--minor-grid,20px) - 1px),#44335b4c calc(var(--minor-grid,20px) - 1px),#44335b4c var(--minor-grid,20px)),repeating-linear-gradient(90deg,transparent 0,transparent calc(var(--major-grid,80px) - 1px),#5c437d88 calc(var(--major-grid,80px) - 1px),#5c437d88 var(--major-grid,80px))}
+.track-area,.clip{touch-action:none}
+#snapGuide{position:absolute;top:0;bottom:0;width:1px;background:#d7f98a;box-shadow:0 0 6px #cafa8d;z-index:6;pointer-events:none}
+#snapGuide::before{content:'SNAP';position:absolute;top:2px;left:4px;font-size:8px;font-weight:750;color:#d7f98a;background:#201931;padding:1px 3px;border-radius:2px}
+.timeline-zoom-controls{display:flex;align-items:center;gap:3px;padding-left:5px;border-left:1px solid #5b427b}
+.timeline-zoom-controls input{width:65px;min-width:28px;accent-color:var(--lime);cursor:pointer}
+.timeline-zoom-controls output{min-width:32px;font-size:9px;font-variant-numeric:tabular-nums;color:#d3c4e7;text-align:center}
+.timeline-zoom-controls button{padding:3px 5px}
+.snap-toggle[aria-pressed="true"]{color:#ccf09b;border-color:#6e8250;background:#29353a}
+.timeline-actions{gap:4px;min-width:0}
+@media(max-width:1100px){.timeline-zoom-controls input{width:42px}.timeline-actions{gap:3px}.timeline-actions button{padding:3px 4px}}
+
+/* Refine existing timeline */
+#revisionDialog{width:min(480px,92vw);border:1px solid #674b8c;border-radius:12px;background:#22163f;color:var(--txt);padding:22px;box-shadow:0 20px 72px #070410bd}#revisionDialog::backdrop{background:#090512b8}#revisionDialog h2{font-size:18px;margin:0 0 9px}#revisionDialog label:not(.checkline){display:block;margin:12px 0 5px}#revisionDialog textarea,#revisionProvider{width:100%;padding:9px;border:1px solid #624b85;border-radius:6px;color:var(--txt);background:#180f2b}#revisionDialog .checkline{display:block;margin-top:12px}#revisionHint{margin-bottom:0}#refine{white-space:nowrap;padding:5px 7px}
+
+#videoProxyPanel{margin:4px 7px;padding:5px 7px;border:1px solid #513e76;border-radius:7px;font-size:10px;color:#d2bfef;background:#211638}#videoProxyPanel[hidden]{display:none}#videoProxyPanel summary{cursor:pointer;font-weight:600;margin:2px 0}#videoProxyPanel select{width:100%;background:#110b26;border:1px solid #4c3770;border-radius:4px;color:#f4eaf9;padding:3px;font-size:10px}.proxy-controls{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin:4px 0}.proxy-controls button{font-size:10px;padding:3px 5px}.proxy-controls label{display:flex;align-items:center;gap:3px}.proxy-controls input{accent-color:#c1ef60}#proxyStatus,.proxy-note{display:block;font-size:10px;line-height:1.25;color:#b5a5ce}.proxy-note{color:#a192bc;margin-top:2px}
+
+
+/* Desktop laptop clearance: keep action rows and proxy controls reachable even
+   when the local viewport is shorter than the full studio. No mobile layout. */
+@media(max-height:650px) and (min-width:760px){
+.assets,.brief{overflow:auto}
+.assets>.panelhead,.assets>.pills,.assets>#videoProxyPanel,
+.brief>.panelhead,.brief>.brief-controls,.brief>.checkbox,.brief>.checkline,.brief>.run-controls{flex:none}
+.asset-grid{flex:1 1 auto;min-height:0;overflow:auto;align-content:start}
+.brief textarea{flex:1 1 auto}
+ body{height:auto;min-height:100vh;overflow-x:hidden;overflow-y:auto}
+ .topbar{position:sticky;top:0;z-index:30}
+ .studio{height:auto;min-height:calc(100vh - 57px);align-items:start}
+ .left-space{grid-template-rows:420px 215px 62px}
+ .workspace{height:420px;min-height:0}
+ .middle{grid-template-rows:minmax(204px,1.1fr) minmax(196px,1fr)}
+ .preview{position:sticky;top:62px;height:calc(100vh - 67px);min-height:320px}
+ .assets,.brief{min-height:0}
+}

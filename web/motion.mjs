@@ -3,6 +3,12 @@ export const LINEAR=[1/3,1/3,2/3,2/3];
 export const CURVES={linear:LINEAR,ease_out:[.16,.7,.35,1],ease_in:[.6,0,.8,.4],ease_in_out:[.33,0,.67,1]};
 export const LIMITS={x:[-2160,2160,1],y:[-3840,3840,1],scale:[.1,4,.01],rotation:[-360,360,1],opacity:[0,1,.01]};
 export const clamp=(v,min,max)=>Math.max(min,Math.min(max,v));
+// Treat sub-microsecond floating-point noise as the same timeline boundary.
+// Half-open clips still exclude their end, so adjacent clips do not overlap.
+export const CLIP_TIME_EPS=1e-7;
+export function frameContains(clip,t){
+ return !!clip&&Number.isFinite(t)&&t>=clip.start-CLIP_TIME_EPS&&t<clip.start+clip.duration-CLIP_TIME_EPS;
+}
 const cubic=(b,c,t)=>3*(1-t)**2*t*b+3*(1-t)*t*t*c+t*t*t;
 export function bezier(curve,x){if(x<=0)return 0;if(x>=1)return 1;let lo=0,hi=1;for(let i=0;i<36;i++){const m=(lo+hi)/2;if(cubic(curve[0],curve[2],m)<x)lo=m;else hi=m}return cubic(curve[1],curve[3],(lo+hi)/2)}
 export function baseValue(c,prop){return c[prop]??(['scale','opacity'].includes(prop)?1:0)}

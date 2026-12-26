@@ -1,9 +1,50 @@
 // Audio role selection and decoded waveform visualization. Keep this module
 // independent of the editor's rendering loop and timeline drag implementation.
+import {CLIP_TIME_EPS} from "./motion.mjs";
 const roles = [['narration','Narration · Voice'],['music','Music bed'],['sfx','Sound effect'],['ignore','Do not use automatically']];
 const trackMap = {narration:'Voice',music:'Music',sfx:'SFX'};
 const audioTracks = new Set(['Voice','Music','SFX']);
 const selectedRoles = new Map();
+// Draft choices persist by active project, rather than by a global asset list.
+// Local storage contains only project/asset IDs, roles and the timing enum.
+const draftMemory = new Map();
+const validRoles = new Set(roles.map(([value])=>value));
+const validProjectId = id=>typeof id==='string'&&/^[0-9a-f]{32}$/i.test(id);
+let draftId=null;
+function draftKey(id){return 'eg.audio-draft.v1:'+id}
+function saveDraft(){
+  if(!draftId)return;
+  const value={roles:Object.fromEntries(selectedRoles),captionMode};
+  draftMemory.delete(draftId);draftMemory.set(draftId,value);
+  while(draftMemory.size>30)draftMemory.delete(draftMemory.keys().next().value);
+  try{localStorage.setItem(draftKey(draftId),JSON.stringify(value))}catch{/* blocked or full storage: keep the session draft */}
+}
+function syncDraft(project){
+  const candidate=getProjectId?.();
+  const id=validProjectId(candidate)?candidate:null;
+  if(!id||!project)return;
+  const assets=new Set(project.assets.filter(a=>a.kind==='audio').map(a=>a.id));
+  let prune=false;
+  if(id!==draftId){
+    selectedRoles.clear();captionMode='segment';draftId=id;
+    let saved=draftMemory.get(id);
+    if(!saved){try{const raw=localStorage.getItem(draftKey(id));if(raw&&raw.length<=262144)saved=JSON.parse(raw)}catch{/* invalid or unavailable storage */}}
+    if(saved&&typeof saved==='object'){
+      if(saved.captionMode==='word')captionMode='word';
+      const stored=saved.roles;
+      if(stored&&typeof stored==='object'&&!Array.isArray(stored)){
+        for(const [assetId,role] of Object.entries(stored)){
+          if(assets.has(assetId)&&validRoles.has(role))selectedRoles.set(assetId,role);
+          else prune=true;
+        }
+      }
+    }
+  }
+  for(const assetId of selectedRoles.keys()){
+    if(!assets.has(assetId)){selectedRoles.delete(assetId);prune=true}
+  }
+  if(prune)saveDraft();
+}
 const waves = new Map();
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -15,18 +56,22 @@ function defaultRole(project, asset) {
     && project.assets.find(a=>a.kind==='audio')?.id === asset.id ? 'narration' : 'ignore';
 }
 export function roleForAsset(project, asset) {
+  syncDraft(project);
   return selectedRoles.get(asset.id) ?? defaultRole(project,asset);
 }
 export function trackForAsset(project, asset) {
   return trackMap[roleForAsset(project,asset)] || 'Voice';
 }
 export function audioRoles(project) {
-  return Object.fromEntries(project.assets.filter(a=>a.kind==='audio').map(a=>[a.id,roleForAsset(project,a)]));
+  syncDraft(project);
+  return Object.fromEntries(project.assets.filter(a=>a.kind==='audio').map(a=>[a.id,selectedRoles.get(a.id)??defaultRole(project,a)]));
 }
-let button, dialog, list, getProject;
-export function initAudioControls(projectGetter) {
+let button, dialog, list, timingSelect, getProject, getProjectId, fadeFields=[];
+let captionMode="segment";
+export function audioCaptionMode(){syncDraft(getProject?.());return captionMode;}
+export function initAudioControls(projectGetter, projectIdGetter) {
   if (button) return;
-  getProject = projectGetter;
+  getProject = projectGetter;getProjectId=projectIdGetter;
   const panelHead=document.querySelector('.assets .panelhead');
   if (!panelHead) return;
   button=document.createElement('button');
@@ -36,8 +81,16 @@ export function initAudioControls(projectGetter) {
   const title=document.createElement('h3');title.textContent='Imported audio roles';
   const explain=document.createElement('p');explain.textContent='Choose the narration, optional music bed and effects for Generate edit. Only Narration is sent to your locally configured speech recognizer.';
   list=document.createElement('div');list.className='audio-role-list';
+  const timing=document.createElement('label');timing.className='audio-role-row';
+  const timingLabel=document.createElement('span');timingLabel.textContent='Caption timing';
+  timingSelect=document.createElement('select');timingSelect.id='audioCaptionMode';timingSelect.setAttribute('aria-label','Caption timing');
+  for(const [value,label] of [['segment','Speech segments'],['word','Word-timed groups']]){
+    const opt=document.createElement('option');opt.value=value;opt.textContent=label;timingSelect.append(opt);
+  }
+  timingSelect.value=captionMode;timingSelect.onchange=()=>{const next=timingSelect.value;syncDraft(getProject?.());captionMode=next;saveDraft()};
+  timing.append(timingLabel,timingSelect);
   const done=document.createElement('button');done.type='button';done.className='primary';done.textContent='Done';done.onclick=()=>dialog.close();
-  dialog.append(title,explain,list,done);document.body.append(dialog);
+  dialog.append(title,explain,list,timing,done);document.body.append(dialog);
   button.onclick=()=>{renderRoleRows();dialog.showModal()};
   const style=document.createElement('style');
   style.textContent=`
@@ -54,9 +107,19 @@ export function initAudioControls(projectGetter) {
 .clip.has-waveform .clip-label{position:relative;align-self:flex-start;line-height:13px;z-index:1;max-width:100%}
 `;
   document.head.append(style);
+  let gain=document.getElementById('volumeField');
+  if(gain){
+    for(const [id,label] of [['clipFadeIn','Fade in (s)'],['clipFadeOut','Fade out (s)']]){
+      const row=document.createElement('label');row.hidden=true;row.textContent=label+' ';
+      const input=document.createElement('input');input.id=id;input.type='number';input.min='0';input.step='0.05';input.value='0';
+      row.append(input);gain.insertAdjacentElement('afterend', row);gain=row;fadeFields.push({row,input});
+    }
+  }
 }
 function renderRoleRows() {
   const p=getProject?.();if(!p||!list)return;
+  syncDraft(p);timingSelect.value=captionMode;
+  const renderedId=draftId;
   list.replaceChildren();
   for(const a of p.assets.filter(a=>a.kind==='audio')){
     const row=document.createElement('label');row.className='audio-role-row';
@@ -66,23 +129,49 @@ function renderRoleRows() {
     for(const [value,label] of roles){const opt=document.createElement('option');opt.value=value;opt.textContent=label;select.append(opt)}
     select.value=roleForAsset(p,a);
     select.onchange=()=>{
+      const current=getProject?.();syncDraft(current);
+      if(!current||draftId!==renderedId||!current.assets.some(asset=>asset.id===a.id&&asset.kind==='audio')){renderRoleRows();return}
       // Enforce one narrator and music bed in the UI, while the server validates.
       if(select.value==='narration' || select.value==='music'){
-        for (const other of p.assets.filter(a=>a.kind==='audio'&&a.id!==select.dataset.assetId)){
-          if(roleForAsset(p,other)===select.value)selectedRoles.set(other.id,'ignore');
+        for (const other of current.assets.filter(a=>a.kind==='audio'&&a.id!==select.dataset.assetId)){
+          if(roleForAsset(current,other)===select.value)selectedRoles.set(other.id,'ignore');
         }
       }
-      selectedRoles.set(a.id,select.value);renderRoleRows();
+      selectedRoles.set(a.id,select.value);saveDraft();renderRoleRows();
     };
     row.append(name,select);list.append(row);
   }
 }
 export function refreshAudioControls(project,busy=false) {
+  syncDraft(project);
   if(!button)return;
   const assets=project.assets.filter(a=>a.kind==='audio');
   button.hidden=!assets.length;button.disabled=busy;
   button.textContent='♪ Audio roles ('+assets.length+')';
   if(dialog.open)renderRoleRows();
+}
+export function syncAudioFades(clip,busy=false){
+  const audio=clip&&audioTracks.has(clip.track);
+  for(const [i,field] of fadeFields.entries()){
+    field.row.hidden=!audio;field.input.disabled=!audio||busy;
+    field.input.max=audio?clip.duration:0;
+    field.input.value=audio?(i===0?clip.fade_in??0:clip.fade_out??0):0;
+  }
+}
+export function readAudioFades(clip){
+  const a=Number(fadeFields[0]?.input.value||0),b=Number(fadeFields[1]?.input.value||0);
+  if(!Number.isFinite(a)||!Number.isFinite(b)||a<0||b<0||a+b>clip.duration+1e-6)
+    throw Error('Audio fades must be non-negative and fit within the clip duration');
+  return {fade_in:a,fade_out:b};
+}
+// Local clip envelope equivalent to FFmpeg's linear afade filters.
+export function audioGainAt(clip,elapsed){
+  if(elapsed < -CLIP_TIME_EPS || elapsed >= clip.duration-CLIP_TIME_EPS)return 0;
+  elapsed=Math.max(0,elapsed);
+  const limit=x=>Math.max(0,Math.min(1,x));
+  const intro=clip.fade_in>0?limit(elapsed/clip.fade_in):1;
+  const outro=clip.fade_out>0?limit((clip.duration-elapsed)/clip.fade_out):1;
+  return limit((clip.volume??1)*intro*outro);
 }
 export function waveformPath(peaks) {
   if(!Array.isArray(peaks)||!peaks.length)return '';

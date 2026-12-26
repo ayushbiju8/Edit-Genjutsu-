@@ -27,8 +27,20 @@ pub async fn plan(
     share_labels: bool,
 ) -> Result<(Plan, String), String> {
     let prompt = creative_prompt(brief, duration, visuals, share_labels);
+    if provider == "local" {
+        return Ok((rule_plan(brief), "Local rule planner (no model)".into()));
+    }
+    let raw = request_plan_json(&prompt, provider).await?;
+    let p = parse_plan(&raw)?;
+    for s in &p.scenes {
+        s.creative.validate(visuals.len())?;
+    }
+    Ok((p, provider.into()))
+}
+/// Same loopback gateway / explicitly enabled CLI used for both creative
+/// and revision JSON. Never falls back to a paid provider.
+pub async fn request_plan_json(prompt: &str, provider: &str) -> Result<String, String> {
     let raw = match provider {
-        "local" => return Ok((rule_plan(brief), "Local rule planner (no model)".into())),
         "freellm" => {
             let base = env::var("EG_LLM_URL").unwrap_or("http://127.0.0.1:3001/v1".into());
             let url = reqwest::Url::parse(&base).map_err(|_| "Invalid LLM URL")?;
@@ -87,11 +99,7 @@ pub async fn plan(
         }
         _ => return Err("Unknown provider".into()),
     };
-    let p = parse_plan(&raw)?;
-    for s in &p.scenes {
-        s.creative.validate(visuals.len())?;
-    }
-    Ok((p, provider.into()))
+    Ok(raw)
 }
 pub fn parse_plan(raw: &str) -> Result<Plan, String> {
     let raw = raw.trim();

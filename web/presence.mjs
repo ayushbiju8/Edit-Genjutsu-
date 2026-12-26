@@ -5,9 +5,8 @@ const RETAIN_MS = 2300;
 const STEP_MS = 145;
 const MAX_PENDING = 12;
 
-export function frameContains(clip,t) {
-    return !!clip && t >= clip.start && t < clip.start + clip.duration;
-}
+import {frameContains} from "./motion.mjs";
+export {frameContains};
 export function visibleClipAnchor(clip, viewport, labels, panel, index=0, count=9) {
     const l=Math.max(clip.left,viewport.left,labels.right,panel.left);
     const r=Math.min(clip.right,viewport.right,panel.right);
@@ -124,7 +123,7 @@ export class WorkerPresence {
         el.dataset.visible='false';
         el.classList.remove('arriving');
     }
-    place(w,kind,point,highlight=false) {
+    place(w,kind,point,highlight=false,instant=false) {
         if(!point){
             this.hide(w[kind]);
             return;
@@ -141,7 +140,7 @@ export class WorkerPresence {
         const x=Math.round(point.x*10)/10,y=Math.round(point.y*10)/10;
         // Starting at the genuine target avoids a fictional initial cursor path.
         // Subsequent visible commits interpolate actual target-to-target movement.
-        if(!wasVisible){el.style.transition='none';el.style.transform=`translate3d(${x}px,${y}px,0)`;void el.offsetWidth;el.style.transition=''}
+        if(!wasVisible||instant){el.style.transition='none';el.style.transform=`translate3d(${x}px,${y}px,0)`;void el.offsetWidth;el.style.transition=''}
         else el.style.transform=`translate3d(${x}px,${y}px,0)`;
         el.dataset.x=x;
         el.dataset.y=y;
@@ -158,12 +157,12 @@ export class WorkerPresence {
         }
         w.highlightEl=null;
     }
-    drawTimeline(w,highlight=false) {
+    drawTimeline(w,highlight=false,instant=false) {
         if(!w.current||!this.clip(w.current.target)){this.hide(w.timeline);this.clearTargetHighlight(w);return}
         const item=this.locate(w.current.target);
         if(!item){this.hide(w.timeline);return}
         const p=visibleClipAnchor(item.getBoundingClientRect(),this.timelineScroll.getBoundingClientRect(),this.trackLabels.getBoundingClientRect(),this.timelineLayer.getBoundingClientRect(),w.slot,Object.keys(this.roles).length);
-        this.place(w,'timeline',p,highlight);
+        this.place(w,'timeline',p,highlight,instant);
         if(w.highlightEl!==item){this.clearTargetHighlight(w);highlight=true}
         if(highlight&&p){
             item.style.setProperty('--edit-worker',this.roles[w.name]);
@@ -191,6 +190,6 @@ export class WorkerPresence {
         const xy=canvasPoint(point,this.canvas.getBoundingClientRect(),this.previewLayer.getBoundingClientRect(),this.canvas.width,this.canvas.height);
         this.place(w,'preview',xy,highlight);
     }
-    refreshTimeline(){for(const w of this.workers.values())this.drawTimeline(w)}
+    refreshTimeline(){for(const w of this.workers.values())this.drawTimeline(w,false,true)}
     refreshPreview(){for(const w of this.workers.values())this.drawPreview(w)}
 }

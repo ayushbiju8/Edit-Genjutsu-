@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory(prefix="eg-provider-") as d:
  root=pathlib.Path(d);gateway=ThreadingHTTPServer(("127.0.0.1",0),Handler)
  t=threading.Thread(target=gateway.serve_forever,daemon=True);t.start()
  mock=root/"agy";mock.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps("+repr({"response":json.dumps(PLAN)})+"))\n");mock.chmod(0o700)
- app=subprocess.Popen([str(ROOT/"target/debug/edit-genjutsu")],env=dict(os.environ,EG_PORT=str(PORT),EG_DATA=str(root/"data"),EG_LLM_URL=f"http://127.0.0.1:{gateway.server_port}/v1",EG_LLM_KEY="mock-key",EG_LLM_MODEL="mock-free",EG_ALLOW_AGY="1",PATH=str(root)+":"+os.environ["PATH"]),stdout=subprocess.DEVNULL)
+ app=subprocess.Popen([os.environ.get("EG_TEST_BINARY",str(ROOT/"target/debug/edit-genjutsu"))],env=dict(os.environ,EG_PORT=str(PORT),EG_DATA=str(root/"data"),EG_LLM_URL=f"http://127.0.0.1:{gateway.server_port}/v1",EG_LLM_KEY="mock-key",EG_LLM_MODEL="mock-free",EG_ALLOW_AGY="1",PATH=str(root)+":"+os.environ["PATH"]),stdout=subprocess.DEVNULL)
  try:
   def get(path):return json.load(urllib.request.urlopen(BASE+path))
   for _ in range(60):

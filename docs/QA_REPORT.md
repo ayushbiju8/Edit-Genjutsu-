@@ -1,0 +1,51 @@
+# Clean Linux installation and exploratory QA
+
+This report separates reproducible product defects from fixture limitations and infrastructure interruptions. Tests use only original synthetic imagery, video, machine-spoken narration and calibration tones. No real model accounts or user media are involved.
+
+## Round 1 — candidate build
+
+Independent QA built the candidate from a fresh detached checkout (44b01e2), using an empty Cargo target directory on Debian 13.7 x86-64. The optimized release finished in 2m 50.293s with three build jobs. Its 6,591,432-byte executable was packaged into a 2,980,992-byte archive, extracted to a clean installation directory and launched via the packaged run.sh with Cargo absent from PATH. The local service responded in 0.068s.
+
+Positive checks:
+- Real workspace creation, local imports (moving video, original machine-spoken narration and calibration tone), proxy generation, and actual proxy decoding in the browser.
+- Local generation created 22 editable clips in 5.47s; 323 sampled painted cursor events and up to four concurrent workers.
+- Actual optional local Whisper returned eight word-timing groups for the known original utterance. Audio role, gain, fade and waveform controls worked.
+- Timeline 2× zoom and inward three-frame trim, selected-clip refinement, stale/invalid scope rejection, and export cancellation removing scratch and partial files passed.
+- 1366×768 and 1280×720 desktop control hit tests passed. The smaller desktop viewport exposed a defect below.
+- The first retry export test was interrupted by cloud executor transport disconnection after successful cancellation; this interruption is not a product defect and is not counted as a pass. Independent retest is required.
+
+## Reproducible defects
+
+| ID | Severity | Reproduction and observed behavior | Expected behavior |
+|---|---|---|---|
+| QA-01 | P1 | At 1024×600 desktop viewport, Generate and Refine buttons are overlapped by timeline header; after importing video/audio and expanding proxy panel, Create proxy is also occluded. Hit testing returns a timeline element instead of the intended control. | All core controls remain reachable, with desktop scrolling when necessary; larger viewports remain usable. |
+| QA-02 | P2 | Choose imported tone as Music and word timing, close Audio roles, reload before generation: role returns to Ignore and timing to segment, with no draft warning. | Draft role and timing choices survive reload per project, without leaking across projects. |
+| QA-03 | P1 | With a selected poster scene, local Refine instruction "Do not switch the layout to hero" changed it to hero and incremented revision. | Unsupported/negated deterministic instructions are rejected without mutation instead of applying the opposite. |
+| QA-04 | P2 | Mock revision plan first sets hero, then restores existing poster; final clip data is unchanged except revision, but two committed cursor events and an undo step were recorded. | Reject conflicting/repeated property or net-zero plans; never show edits that did not change the committed timeline. |
+| QA-05 | P2 | After a manual import with all worker rows idle, the worker header displayed 1/9 because Human commits were counted as worker activity. | Count only actual active named workers in the current job; manual edits do not inflate active AI presence. |
+| QA-06 | P2 | Real persisted speech caption starts frame 7/30; after restart JSON parsing shifted the f64 boundary slightly upward. Canvas fillText drew the caption on frame 8 but omitted frame 7, despite motion none and opacity 1. | Exact persisted frame values and consistently half-open frame membership, including real rendering and presence. |
+| QA-07 | P3 | After executor interrupted export, restart left an empty generated frames/<job-id> scratch directory. | Exclusive workspace instance ownership and safe cleanup of only recognized derived job scratch, never project/media/export data. |
+
+Independent retry from recovered install then passed a 15.0 s 720×1280 export with 450 H.264 frames, 15.0 s AAC, full decode, 267 actual source-video Canvas draws using original URLs (no proxy substitution), and no uncaught JS errors, in 35.72 s. Restart retained 22 clips, active project, asset isolation and durable undo/redo.
+
+## Fix and retest
+
+### Round 2 — repaired build
+
+The QA agent independently checked out the exact repaired candidate 4479ac9, built native Linux release in 1m 28.936s with two jobs, packaged the 6,675,000-byte executable into a 3,019,837-byte archive including 130 dependency notices, extracted it into a separate fresh installation directory and launched without Cargo on PATH. Local service response: 0.061s.
+
+| ID | Repair | Independent retest |
+|---|---|---|
+| QA-01 | Compact desktop (≤650px height, ≥760px width) has a dedicated scrollable workspace, non-shrinking action rows and sticky preview/header. | PASS: all core controls at 1024×600 actually actionable; proxy and Generate clicked in small viewport; generated Refine control accessible. Larger viewport regression also passed. |
+| QA-02 | Per-project local draft role/timing persistence using asset IDs and enums; stale assets are pruned. | PASS: Music + Word mode survived reload; second project defaults independent; switch restored original preferences. |
+| QA-03 | Deterministic local planner rejects unsupported negation, alternatives and conflicting intent rather than guessing. | PASS: exact negated request kept revision 39 and layout unchanged, with explicit unsupported-instruction message. |
+| QA-04 | Duplicate/conflicting target-property assignments and net-zero plans rejected before durable commit. | PASS: exact hero→poster mock plan kept revision 39, zero commit events and no extra undo. |
+| QA-05 | Count only actual named workers during active jobs. Manual Human events log without inflating count. | PASS: manual import idle 0/9; genuine generation showed concurrent workers and returned to 0/9. |
+| QA-06 | Round-trip exact float parsing and shared tolerant half-open clip membership in rendering, layers, audio and presence. | PASS: real Canvas caption absent at frame 6, present at frame 7 and frame 8 before and after crash/restart. Persisted start exactly 0.23333333333333334; full project equality. |
+| QA-07 | Exclusive workspace process lock; bind port before recovery; remove only recognized derived scratch from UUID job dirs. | PASS: competing same-workspace process denied; actual forced crash during active export; next startup removed orphan scratch and preserved unrelated marker, timeline and prior data. |
+
+Additional fixed-install checks: local generation 22 clips in 7.99s; 295 observed real cursor samples with up to four simultaneous; actual word-timed speech, real video proxy, exact three-frame trim, waveform/gain/fades, scope/auth rejection, normal export cancellation, restart and durable undo/redo, cross-project media isolation. **Seven of seven initial defect retests passed.**
+
+Final retry on the repaired clean install: actual 15.0 s 720×1280 H.264 video, 450 frames, 15.0 s AAC, independently decoded; 267 video-source Canvas draws used originals, no proxy substitution. Export elapsed 34.73 s. No uncaught browser JavaScript errors. The full independent round-2 harness reported **32 passes, zero failures**. No additional reproducible defect was found in the exercised workflows. Both clean-install test rounds were performed on cloud Debian Linux, not the user's physical laptop.
+
+Remaining real-world limits (actual user laptop performance and live AI credentials, broad codec and language coverage, advanced semantic visual editing) are distinct from the confirmed defects. This is a tested local engineering MVP, not a claim of commercial-product parity.

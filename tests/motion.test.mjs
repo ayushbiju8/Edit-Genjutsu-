@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {LINEAR,CURVES,bezier,motion,sampleProperty} from '../web/motion.mjs';
+import {LINEAR,CURVES,bezier,motion,sampleProperty,frameContains} from '../web/motion.mjs';
 test('exact values on local frames; easing differs from linear',()=>{
  const c={start:4,scale:1,motion:'none',keyframes:[{property:'scale',frame:0,value:1,curve:CURVES.ease_out},{property:'scale',frame:30,value:2,curve:LINEAR}]};
  assert.equal(motion(c,4,30).s,1);assert.equal(motion(c,5,30).s,2);
@@ -19,4 +19,14 @@ test('implicit frame zero, hold after last and rotation',()=>{
 test('custom curves deterministic and bounded',()=>{
  const c=[.1,.25,.7,.9];let prev=-1;
  for(let i=0;i<=100;i++){const y=bezier(c,i/100);assert(y>=prev);assert(y>=0&&y<=1);prev=y}
+});
+
+test('half-open frame membership tolerates persisted f64 boundary drift',()=>{
+ const a={start:0.23333333333333336,duration:13/30},b={start:0.6666666666666667,duration:3/30};
+ assert.equal(frameContains(a,6/30),false);
+ assert.equal(frameContains(a,7/30),true);
+ assert.equal(frameContains(a,19/30),true);
+ assert.equal(frameContains(a,20/30),false);
+ assert.equal(frameContains(b,20/30),true);
+ assert.equal(frameContains(b,23/30),false);
 });

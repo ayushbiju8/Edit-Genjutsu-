@@ -5,7 +5,7 @@ PORT=17878
 BASE=f"http://127.0.0.1:{PORT}"
 with tempfile.TemporaryDirectory(prefix="eg-smoke-") as tmp:
  env=dict(os.environ,EG_DATA=tmp,EG_PORT=str(PORT))
- app=subprocess.Popen([str(ROOT/"target/debug/edit-genjutsu")],env=env,stdout=subprocess.DEVNULL)
+ app=subprocess.Popen([os.environ.get("EG_TEST_BINARY",str(ROOT/"target/debug/edit-genjutsu"))],env=env,stdout=subprocess.DEVNULL)
  token=""
  def req(path,data=None,content_type="application/json",auth=True):
   headers={}
@@ -56,10 +56,15 @@ with tempfile.TemporaryDirectory(prefix="eg-smoke-") as tmp:
   assert not list((pathlib.Path(tmp)/"frames").iterdir())
   assert not list((pathlib.Path(tmp)/"exports").iterdir())
   exp=req("/api/export",{"revision":p["revision"],"quality":"720p"})
-  for n in range(exp["frames"]):req(f"/api/export/{exp['id']}/frame/{n}",frame.read_bytes(),"image/jpeg")
+  black=pathlib.Path(tmp)/"black.jpg"
+  subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","color=c=black:s=720x1280","-frames:v","1","-threads","1","-y",str(black)],check=True)
+  for n in range(exp["frames"]):req(f"/api/export/{exp['id']}/frame/{n}",(black if n<60 else frame).read_bytes(),"image/jpeg")
   result=req(f"/api/export/{exp['id']}/finish",{})
   assert result["frames"]==150 and result["width"]==720
+  audit=result["quality"]; assert audit["status"]=="sampled" and audit["sampled_frames"]==10,audit
+  assert 3<=audit["near_black_frames"]<=5 and audit["low_change_pairs"]>=7,audit
+  assert any("Visual audit:" in e["message"] for e in req("/api/state")["events"])
   assert not list((pathlib.Path(tmp)/"frames").iterdir())
-  print("PASS: auth, nine workers, revision conflicts, manual edit, undo/redo, frame upload, FFmpeg export and frame-count validation")
+  print("PASS: auth, nine workers, revision conflicts, manual edit, undo/redo, frame upload, FFmpeg export, frame-count validation and actual decoded visual audit")
  finally:
   app.terminate();app.wait(timeout=10)

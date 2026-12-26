@@ -5,7 +5,11 @@ mod mcp;
 mod model;
 mod projects;
 mod provider;
+mod proxy;
+mod quality;
+mod revision;
 mod transcribe;
+mod workspace_lock;
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -54,6 +58,7 @@ struct App {
     token: Arc<String>,
     cancel: Arc<AtomicBool>,
     uploads: Arc<AtomicUsize>,
+    proxies: Arc<proxy::Manager>,
 }
 struct Inner {
     p: Project,
@@ -246,6 +251,20 @@ async fn gate(
             return StatusCode::NOT_FOUND.into_response();
         }
     }
+    if request_path.starts_with("/proxies/") {
+        let Some(id) = proxy::proxy_asset_id(request_path) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let i = a.inner.lock().await;
+        if !i
+            .p
+            .assets
+            .iter()
+            .any(|asset| asset.id == id && asset.kind == "video")
+        {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    }
     next.run(req).await
 }
 #[derive(Deserialize)]
@@ -330,8 +349,8 @@ async fn agent_export(State(a): State<App>, Json(e): Json<RequestExport>) -> Api
 async fn undo(State(a): State<App>, Path(dir): Path<String>, headers: HeaderMap) -> Api<Value> {
     let mut i = a.inner.lock().await;
     require_context(&i, &headers)?;
-    if busy(&i) || a.uploads.load(Ordering::SeqCst) != 0 {
-        return Err(conflict("Wait for active jobs or imports"));
+    if busy(&i) || a.uploads.load(Ordering::SeqCst) != 0 || a.proxies.is_busy() {
+        return Err(conflict("Wait for active jobs, imports or video proxies"));
     }
     let mut history = i.history.clone();
     let mut redo = i.redo.clone();
@@ -388,9 +407,9 @@ fn install_project(i: &mut Inner, id: String, saved: projects::Saved) {
 }
 fn idle_workspace(a: &App, i: &Inner, headers: &HeaderMap) -> Result<(), ErrApi> {
     require_context(i, headers)?;
-    if busy(i) || a.uploads.load(Ordering::SeqCst) != 0 {
+    if busy(i) || a.uploads.load(Ordering::SeqCst) != 0 || a.proxies.is_busy() {
         return Err(conflict(
-            "Finish or cancel active jobs and imports before switching projects",
+            "Finish or cancel active jobs, imports and video proxies before switching projects",
         ));
     }
     Ok(())
@@ -446,8 +465,10 @@ async fn upload(State(a): State<App>, headers: HeaderMap, mut multipart: Multipa
     let _upload = {
         let i = a.inner.lock().await;
         require_context(&i, &headers)?;
-        if busy(&i) {
-            return Err(conflict("Import before starting jobs"));
+        if busy(&i) || a.proxies.is_busy() {
+            return Err(conflict(
+                "Finish active jobs and video proxies before importing",
+            ));
         }
         a.uploads.fetch_add(1, Ordering::SeqCst);
         UploadGuard(a.uploads.clone())
@@ -477,12 +498,15 @@ async fn upload(State(a): State<App>, headers: HeaderMap, mut multipart: Multipa
     let filename = format!("{id}.{ext}");
     let path = a.root.join("media").join(&filename);
     tokio::fs::write(&path, bytes).await.map_err(err)?;
-    let o = Proc::new("ffprobe")
+    let mut probe = Proc::new("ffprobe");
+    probe.args(["-v", "error", "-protocol_whitelist", "file,pipe"]);
+    if kind == "video" {
+        probe.args(["-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm"]);
+    }
+    let o = probe
         .args([
-            "-v",
-            "error",
             "-show_entries",
-            "format=duration:stream=codec_type",
+            "format=duration,start_time:stream=codec_type,duration,start_time,width,height:stream_disposition=attached_pic",
             "-of",
             "json",
         ])
@@ -495,10 +519,20 @@ async fn upload(State(a): State<App>, headers: HeaderMap, mut multipart: Multipa
         return Err(err("Could not decode media"));
     }
     let j: Value = serde_json::from_slice(&o.stdout).map_err(err)?;
-    let duration = j["format"]["duration"]
-        .as_str()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.);
+    let duration = if kind == "video" {
+        match proxy::video_duration(&j) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&path).await;
+                return Err(err(e));
+            }
+        }
+    } else {
+        j["format"]["duration"]
+            .as_str()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.)
+    };
     let asset = Asset {
         id,
         name: name.chars().take(150).collect(),
@@ -532,6 +566,8 @@ struct Generate {
     share_asset_labels: bool,
     #[serde(default)]
     audio_roles: Option<audio::Assignments>,
+    #[serde(default)]
+    caption_mode: transcribe::CaptionMode,
 }
 async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Generate>) -> Api<Value> {
     if g.brief.trim().is_empty()
@@ -544,8 +580,10 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
     }
     let mut i = a.inner.lock().await;
     require_context(&i, &headers)?;
-    if busy(&i) || a.uploads.load(Ordering::SeqCst) != 0 {
-        return Err(conflict("Finish the active job or media import first"));
+    if busy(&i) || a.uploads.load(Ordering::SeqCst) != 0 || a.proxies.is_busy() {
+        return Err(conflict(
+            "Finish the active job, media import or video proxy first",
+        ));
     }
     audio::assignments(&i.p.assets, g.audio_roles.as_ref()).map_err(err)?;
     i.running = true;
@@ -567,6 +605,120 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
         i.running = false;
     });
     Ok(Json(json!({"started":true})))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Revise {
+    project_id: String,
+    revision: u64,
+    brief: String,
+    provider: String,
+    #[serde(default)]
+    clip_id: Option<String>,
+}
+async fn revise(State(a): State<App>, headers: HeaderMap, Json(r): Json<Revise>) -> Api<Value> {
+    if r.brief.trim().is_empty() || r.brief.len() > 3000 {
+        return Err(err("Enter a revision instruction up to 3000 bytes"));
+    }
+    if !["local", "freellm", "antigravity"].contains(&r.provider.as_str()) {
+        return Err(err("Unknown revision provider"));
+    }
+    let mut i = a.inner.lock().await;
+    require_context(&i, &headers)?;
+    if r.project_id != i.active_id || r.revision != i.p.revision {
+        return Err(conflict(
+            "Project or revision changed; refresh before refining",
+        ));
+    }
+    if busy(&i) || a.uploads.load(Ordering::SeqCst) != 0 || a.proxies.is_busy() {
+        return Err(conflict("Finish the active job or media import first"));
+    }
+    let scope = revision::Scope::new(&i.p, r.clip_id.as_deref()).map_err(err)?;
+    let snapshot = i.p.clone();
+    i.running = true;
+    a.cancel.store(false, Ordering::SeqCst);
+    event(
+        &mut i,
+        "Director",
+        "planning",
+        "Planning revisions to the existing timeline",
+        None,
+    );
+    drop(i);
+    tokio::spawn(async move {
+        let result = run_revision(&a, r, snapshot, scope).await;
+        let mut i = a.inner.lock().await;
+        if let Err(e) = result {
+            event(&mut i, "Director", "failed", &e, None);
+        }
+        i.running = false;
+    });
+    Ok(Json(json!({"started":true})))
+}
+async fn run_revision(
+    a: &App,
+    r: Revise,
+    snapshot: Project,
+    scope: revision::Scope,
+) -> Result<(), String> {
+    let plan = if r.provider == "local" {
+        revision::local_plan(&snapshot, &scope, &r.brief)?
+    } else {
+        let prompt = scope.prompt(&snapshot, &r.brief);
+        let raw = provider::request_plan_json(&prompt, &r.provider).await?;
+        revision::parse(&raw)?
+    };
+    if a.cancel.load(Ordering::SeqCst) {
+        return Err("Revision cancelled before any timeline changes".into());
+    }
+    // Entire plan is validated on a private copy before acquiring the commit lock.
+    let (next, changes) = revision::apply(&snapshot, &scope, plan)?;
+    let mut i = a.inner.lock().await;
+    if a.cancel.load(Ordering::SeqCst) {
+        return Err("Revision cancelled before any timeline changes".into());
+    }
+    if i.active_id != r.project_id || i.p.revision != r.revision {
+        return Err("Project changed before revision; no edits applied".into());
+    }
+    let mut history = i.history.clone();
+    history.push(i.p.clone());
+    projects::bound(&mut history);
+    save_current(&a.root, &i, &next, &history, &[])?;
+    i.history = history;
+    i.redo.clear();
+    i.p = next;
+    // Publish events only after the entire transaction is durably accepted.
+    let count = changes.len();
+    let mut workers = std::collections::BTreeSet::new();
+    for change in changes {
+        let target = i.p.clips.iter().find(|c| c.id == change.clip_id).cloned();
+        event(
+            &mut i,
+            change.worker,
+            "committed",
+            change.message,
+            target.as_ref(),
+        );
+        workers.insert(change.worker);
+    }
+    for worker in workers {
+        event(&mut i, worker, "done", "Revision committed", None);
+    }
+    event(
+        &mut i,
+        "QA",
+        "done",
+        "Revision batch validated; one undo restores the prior edit",
+        None,
+    );
+    event(
+        &mut i,
+        "Director",
+        "done",
+        &format!("{count} changes applied to the existing timeline"),
+        None,
+    );
+    Ok(())
 }
 async fn cancel(State(a): State<App>, headers: HeaderMap) -> Api<Value> {
     let i = a.inner.lock().await;
@@ -755,16 +907,31 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
                         "Transcribing audio locally with Whisper",
                     )
                     .await;
-                    match transcribe::transcribe(&a.root, audio_asset, duration, fps, &a.cancel)
-                        .await
+                    match transcribe::transcribe(
+                        &a.root,
+                        audio_asset,
+                        duration,
+                        fps,
+                        g.caption_mode,
+                        &a.cancel,
+                    )
+                    .await
                     {
-                        Ok(clips) => {
-                            for clip in clips {
+                        Ok(result) => {
+                            let word_mode = result.actual == transcribe::CaptionMode::Word;
+                            if g.caption_mode == transcribe::CaptionMode::Word && !word_mode {
+                                job_event(a, "Captions", "editing", "Word timing unavailable or invalid; using actual Whisper segment timestamps").await;
+                            }
+                            for clip in result.clips {
                                 job_commit(
                                     a,
                                     "Captions",
                                     Command::Add { clip },
-                                    "Added speech-aligned caption segment",
+                                    if word_mode {
+                                        "Added speech-aligned word-timed caption group"
+                                    } else {
+                                        "Added speech-aligned caption segment"
+                                    },
                                 )
                                 .await?;
                             }
@@ -772,7 +939,11 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
                                 a,
                                 "Captions",
                                 "done",
-                                "Whisper segments added; review transcription accuracy",
+                                if word_mode {
+                                    "Whisper word-timed groups added; review transcription accuracy"
+                                } else {
+                                    "Whisper segments added; review transcription accuracy"
+                                },
                             )
                             .await;
                             return Ok::<(), String>(());
@@ -1011,7 +1182,7 @@ fn spawn_encoder(
                     return Err(err("Invalid media reference"));
                 }
                 cmd.arg("-i").arg(root.join("media").join(name));
-                mix.push(format!("[{idx}:a]atrim=start={}:duration={},asetpts=PTS-STARTPTS,volume={},adelay={}:all=1[a{idx}]",c.source_in,c.duration,c.volume,(c.start*1000.).round() as u64));
+                mix.push(audio::export_filter(c, idx));
                 idx += 1;
             }
         }
@@ -1020,7 +1191,7 @@ fn spawn_encoder(
     if !mix.is_empty() {
         let ins = (1..idx).map(|i| format!("[a{i}]")).collect::<String>();
         mix.push(format!(
-            "{ins}amix=inputs={}:normalize=0,alimiter=limit=0.95,apad[mix]",
+            "{ins}amix=inputs={}:normalize=0,alimiter=limit=0.95:level=0:latency=1,apad[mix]",
             idx - 1
         ));
         cmd.args([
@@ -1077,6 +1248,11 @@ fn spawn_encoder(
 
 async fn start_export(State(a): State<App>, Json(x): Json<StartExport>) -> Api<Value> {
     let mut i = a.inner.lock().await;
+    if a.proxies.is_busy() {
+        return Err(conflict(
+            "Finish or cancel the video proxy before exporting",
+        ));
+    }
     if i.running || a.uploads.load(Ordering::SeqCst) != 0 || i.p.revision != x.revision {
         return Err(conflict("Wait for workers and refresh the project"));
     }
@@ -1302,6 +1478,17 @@ async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
                 && s["height"].as_u64() == Some(exp.height as u64)
                 && s["nb_frames"].as_str().and_then(|x| x.parse::<u32>().ok()) == Some(exp.expected)
         });
+    let audit = if verified && !*rx.borrow() {
+        tokio::select! {
+            _ = cancelled(&mut rx) => None,
+            result = quality::inspect(&tmp) => Some(result),
+        }
+    } else {
+        None
+    };
+    if matches!(audit, Some(quality::VideoAudit::DecodeError)) {
+        verified = false;
+    }
     let mut i = a.inner.lock().await;
     let job = i
         .exports
@@ -1326,10 +1513,12 @@ async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
             &mut i,
             "QA",
             "failed",
-            "Encoding or frame-count validation failed",
+            "Encoding, frame-count or decoded-video validation failed",
             None,
         );
-        return Err(err("Export failed FFmpeg or frame-count validation"));
+        return Err(err(
+            "Export failed encoding, frame-count or decoded-video validation",
+        ));
     }
     event(
         &mut i,
@@ -1341,9 +1530,53 @@ async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
         ),
         None,
     );
+    if let Some(report) = &audit {
+        event(&mut i, "QA", "done", &report.summary(), None);
+    }
     Ok(Json(
-        json!({"url":format!("/exports/{id}.mp4"),"frames":exp.expected,"width":exp.width,"height":exp.height}),
+        json!({"url":format!("/exports/{id}.mp4"),"frames":exp.expected,"width":exp.width,"height":exp.height,"quality":audit}),
     ))
+}
+async fn video_proxy_status(State(a): State<App>) -> Api<Value> {
+    let (id, assets) = {
+        let i = a.inner.lock().await;
+        (i.active_id.clone(), i.p.assets.clone())
+    };
+    let (busy, items) = a.proxies.statuses(&assets).await;
+    Ok(Json(json!({"project_id":id,"items":items,"busy":busy})))
+}
+async fn start_video_proxy(
+    State(a): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let i = a.inner.lock().await;
+    require_context(&i, &headers)?;
+    if busy(&i) || a.uploads.load(Ordering::SeqCst) != 0 {
+        return Err(conflict(
+            "Finish active jobs and imports before creating a proxy",
+        ));
+    }
+    let asset =
+        i.p.assets
+            .iter()
+            .find(|x| x.id == id && x.kind == "video")
+            .ok_or_else(|| err("Unknown video asset"))?;
+    let status = a.proxies.start(asset).await.map_err(err)?;
+    Ok(Json(json!(status)))
+}
+async fn cancel_video_proxy(
+    State(a): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let i = a.inner.lock().await;
+    require_context(&i, &headers)?;
+    if !i.p.assets.iter().any(|x| x.id == id && x.kind == "video") {
+        return Err(err("Unknown video asset"));
+    }
+    let status = a.proxies.cancel(&id).await.map_err(err)?;
+    Ok(Json(json!(status)))
 }
 async fn audio_waveform(
     State(a): State<App>,
@@ -1415,15 +1648,51 @@ async fn presence_module() -> impl IntoResponse {
         include_str!("../web/presence.mjs"),
     )
 }
+async fn timeline_module() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("../web/timeline.mjs"),
+    )
+}
+async fn proxy_module() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("../web/proxy.mjs"),
+    )
+}
 #[tokio::main]
 async fn main() {
     if std::env::args().any(|s| s == "--mcp") {
         mcp::serve().await;
         return;
     }
+    // Reserve the port before any workspace initialization or cleanup. An
+    // older same-port service may not implement the workspace lock yet.
+    let port = std::env::var("EG_PORT")
+        .unwrap_or("7878".into())
+        .parse::<u16>()
+        .expect("valid EG_PORT");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("Port unavailable");
     let root = PathBuf::from(std::env::var("EG_DATA").unwrap_or(".edit-genjutsu".into()));
-    for d in ["media", "frames", "exports"] {
+    // Keep the open file for the entire lifetime of the server.
+    let _workspace_lock = workspace_lock::acquire(&root).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
+    for d in ["media", "frames", "exports", "proxies"] {
         std::fs::create_dir_all(root.join(d)).expect("Data directory")
+    }
+    let recovered = workspace_lock::cleanup_frames(&root);
+    if recovered > 0 {
+        eprintln!("Removed {recovered} abandoned frame-job scratch directories");
     }
     let (active_id, saved) = projects::open(&root).expect("Could not open saved workspace");
     let a = App {
@@ -1442,6 +1711,7 @@ async fn main() {
         token: Arc::new(Uuid::new_v4().to_string()),
         cancel: Arc::new(AtomicBool::new(false)),
         uploads: Arc::new(AtomicUsize::new(0)),
+        proxies: Arc::new(proxy::Manager::new(&root)),
     };
     let app = Router::new()
         .route("/", get(index))
@@ -1450,7 +1720,12 @@ async fn main() {
         .route("/motion.mjs", get(motion_module))
         .route("/effects.mjs", get(effects_module))
         .route("/presence.mjs", get(presence_module))
+        .route("/timeline.mjs", get(timeline_module))
         .route("/audio.mjs", get(audio_module))
+        .route("/proxy.mjs", get(proxy_module))
+        .route("/api/video/proxies", get(video_proxy_status))
+        .route("/api/video/{id}/proxy", post(start_video_proxy))
+        .route("/api/video/{id}/proxy/cancel", post(cancel_video_proxy))
         .route("/api/audio/{id}/waveform", get(audio_waveform))
         .route("/api/projects", get(project_list).post(create_project))
         .route("/api/projects/open", post(open_project))
@@ -1465,6 +1740,7 @@ async fn main() {
             post(upload).layer(DefaultBodyLimit::max(200 * 1024 * 1024)),
         )
         .route("/api/generate", post(generate))
+        .route("/api/revise", post(revise))
         .route("/api/cancel", post(cancel))
         .route("/api/export", post(start_export))
         .route(
@@ -1474,16 +1750,10 @@ async fn main() {
         .route("/api/export/{id}/finish", post(finish))
         .route("/api/export/{id}/abort", post(abort_export))
         .nest_service("/media", ServeDir::new(root.join("media")))
+        .nest_service("/proxies", ServeDir::new(root.join("proxies")))
         .nest_service("/exports", ServeDir::new(root.join("exports")))
         .layer(middleware::from_fn_with_state(a.clone(), gate))
         .with_state(a);
-    let port = std::env::var("EG_PORT")
-        .unwrap_or("7878".into())
-        .parse::<u16>()
-        .expect("valid EG_PORT");
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .expect("Port unavailable");
     println!("Edit Genjutsu: http://127.0.0.1:{port}");
     axum::serve(listener, app).await.unwrap()
 }

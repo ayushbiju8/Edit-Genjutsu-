@@ -6,19 +6,43 @@ version="${EG_RELEASE_TAG:-$(git rev-parse --short HEAD 2>/dev/null || echo dev)
 [[ "$version" =~ ^[a-zA-Z0-9._-]+$ ]] || { echo 'Invalid release tag' >&2; exit 1; }
 arch="$(uname -m)"
 [[ "$arch" == x86_64 || "$arch" == aarch64 ]] || { echo "Unsupported architecture: $arch" >&2; exit 1; }
-cargo build --release --locked "${@}"
+target="${EG_TARGET:-}"
+variant=""
+cargo_args=()
+target_root="${CARGO_TARGET_DIR:-target}"
+if [[ -n "$target" ]]; then
+  case "$target" in
+    "$arch-unknown-linux-musl") variant="-musl" ;;
+    "$arch-unknown-linux-gnu") variant="-gnu" ;;
+    *) echo "Only a native-architecture GNU or musl Linux target is supported by this script." >&2; exit 1 ;;
+  esac
+  cargo_args=(--target "$target")
+  target_root="$target_root/$target"
+fi
+cargo build --release --locked "${cargo_args[@]}" "${@}"
 out="${EG_DIST_DIR:-$PWD/dist}"
 mkdir -p -- "$out"
 out="$(realpath "$out")"
 stage="$(mktemp -d)"
 trap 'rm -rf -- "$stage"' EXIT
-name="edit-genjutsu-$version-linux-$arch"
+name="edit-genjutsu-$version-linux-$arch$variant"
 mkdir -p "$stage/$name"
-install -m 755 "${CARGO_TARGET_DIR:-target}/release/edit-genjutsu" "$stage/$name/edit-genjutsu"
+install -m 755 "$target_root/release/edit-genjutsu" "$stage/$name/edit-genjutsu"
 install -m 755 run.sh "$stage/$name/run.sh"
 install -m 644 README.md LICENSE "$stage/$name/"
 cp -R docs "$stage/$name/docs"
-printf '%s\n' "$version" > "$stage/$name/BUILD"
+command -v python3 >/dev/null || { echo "Python 3 is needed on the build computer to collect third-party notices." >&2; exit 1; }
+platform="${target:-$(rustc -vV | awk '/^host:/{print $2}')}"
+cargo metadata --locked --format-version 1 --filter-platform "$platform" |
+  python3 scripts/collect-licenses.py "$stage/$name/THIRD-PARTY"
+rust_docs="$(rustc --print sysroot)/share/doc/rust"
+if [[ -f "$rust_docs/COPYRIGHT-library.html" ]]; then
+  cp "$rust_docs/COPYRIGHT-library.html" "$stage/$name/THIRD-PARTY/RUST-COPYRIGHT-library.html"
+fi
+if [[ -d "$rust_docs/licenses" ]]; then
+  cp -R "$rust_docs/licenses" "$stage/$name/THIRD-PARTY/rust-licenses"
+fi
+printf 'version=%s\ntarget=%s\n' "$version" "${target:-native}" > "$stage/$name/BUILD"
 tar -C "$stage" -czf "$out/$name.tar.gz" "$name"
 (cd "$out" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 echo "Portable package: $out/$name.tar.gz"

@@ -115,6 +115,29 @@ pub fn plan_audio(
         .collect()
 }
 
+/// Filter local-time gain and fades before placing the clip on the timeline.
+/// All numeric values are validated by Project::validate before export.
+pub fn export_filter(c: &Clip, idx: usize) -> String {
+    let mut chain = format!(
+        "[{idx}:a]atrim=start={}:duration={},asetpts=PTS-STARTPTS,volume={}",
+        c.source_in, c.duration, c.volume
+    );
+    if c.fade_in > 0. {
+        chain.push_str(&format!(",afade=t=in:st=0:d={}:curve=tri", c.fade_in));
+    }
+    if c.fade_out > 0. {
+        chain.push_str(&format!(
+            ",afade=t=out:st={}:d={}:curve=tri",
+            (c.duration - c.fade_out).max(0.),
+            c.fade_out
+        ));
+    }
+    chain.push_str(&format!(
+        ",adelay={}:all=1[a{idx}]",
+        (c.start * 1000.).round() as u64
+    ));
+    chain
+}
 pub fn local_media_path(root: &Path, asset: &Asset) -> Result<PathBuf, String> {
     let name = asset
         .url
@@ -262,5 +285,32 @@ mod tests {
         let peaks = peak_buckets(&pcm, 144);
         assert_eq!(peaks[0], 0.);
         assert_eq!(peaks[72], 1.);
+    }
+    #[test]
+    fn fade_filter_uses_clip_local_time_before_timeline_delay() {
+        let mut c = Clip::new("Voice", 2., 5., "speech");
+        c.source_in = 1.;
+        c.fade_in = 0.6;
+        c.fade_out = 1.;
+        c.volume = 0.8;
+        assert_eq!(
+            export_filter(&c, 1),
+            "[1:a]atrim=start=1:duration=5,asetpts=PTS-STARTPTS,volume=0.8,afade=t=in:st=0:d=0.6:curve=tri,afade=t=out:st=4:d=1:curve=tri,adelay=2000:all=1[a1]"
+        );
+        let mut p = crate::model::Project::default();
+        p.clips.push(c.clone());
+        assert!(p.validate().is_ok());
+        let split = p
+            .apply(crate::model::Command::Split {
+                id: c.id.clone(),
+                at: 4.,
+            })
+            .unwrap();
+        assert_eq!(split.clips[0].fade_in, 0.6);
+        assert_eq!(split.clips[0].fade_out, 0.);
+        assert_eq!(split.clips[1].fade_in, 0.);
+        assert_eq!(split.clips[1].fade_out, 1.);
+        p.clips[0].fade_in = 5.;
+        assert!(p.validate().is_err());
     }
 }

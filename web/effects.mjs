@@ -1,12 +1,12 @@
 // Local compositor tools shared by preview and exported frame rendering.
-import {motion,LINEAR,clamp} from './motion.mjs';
+import {motion,LINEAR,clamp,frameContains} from './motion.mjs';
 export const DEFAULT_EFFECTS=Object.freeze({
   layer:0,fit:'cover',frame:true,brightness:1,contrast:1,saturation:1,blur:0
 });
 export const effectsOf=c=>({...DEFAULT_EFFECTS,...c?.effects});
 export function mediaLayers(clips,t){
  return clips.map((clip,index)=>({clip,index}))
-  .filter(({clip:c})=>c.track==='Media'&&t>=c.start&&t<c.start+c.duration)
+  .filter(({clip:c})=>c.track==='Media'&&frameContains(c,t))
   .sort((a,b)=>effectsOf(a.clip).layer-effectsOf(b.clip).layer||a.index-b.index)
   .map(({clip})=>clip);
 }

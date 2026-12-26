@@ -36,6 +36,10 @@ pub struct Clip {
     #[serde(default = "one")]
     pub volume: f64,
     #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
+    #[serde(default)]
     pub x: f64,
     #[serde(default)]
     pub y: f64,
@@ -80,9 +84,15 @@ impl Clip {
         let mut r = self.clone();
         l.duration = offset;
         l.keyframes = lk;
+        // On split/trim, keep outer fades and clamp them to the new clip.
+        // Newly cut edges start without an artificial fade.
+        l.fade_in = l.fade_in.min(l.duration);
+        l.fade_out = 0.;
         r.id = Uuid::new_v4().simple().to_string();
         r.start += offset;
         r.duration -= offset;
+        r.fade_in = 0.;
+        r.fade_out = r.fade_out.min(r.duration);
         r.motion_offset += offset;
         r.keyframes = rk;
         if !r.asset_id.is_empty() {
@@ -105,6 +115,8 @@ impl Clip {
             layout: default_layout(),
             source_in: 0.,
             volume: 1.,
+            fade_in: 0.,
+            fade_out: 0.,
             x: 0.,
             y: 0.,
             scale: 1.,
@@ -212,6 +224,13 @@ impl Project {
                 || c.motion_offset < 0.
                 || c.volume < 0.
                 || c.volume > 2.
+                || !c.fade_in.is_finite()
+                || !c.fade_out.is_finite()
+                || c.fade_in < 0.
+                || c.fade_out < 0.
+                || c.fade_in + c.fade_out > c.duration + 1e-6
+                || (c.fade_in != 0. || c.fade_out != 0.)
+                    && !["Voice", "Music", "SFX"].contains(&c.track.as_str())
                 || c.text.len() > 1024
                 || !["editorial", "hero", "poster"].contains(&c.layout.as_str())
             {

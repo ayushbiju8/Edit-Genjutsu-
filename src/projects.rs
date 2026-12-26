@@ -217,6 +217,41 @@ pub fn bound(stack: &mut Vec<Project>) {
 mod tests {
     use super::*;
     #[test]
+    fn exact_caption_boundary_survives_disk_restart() {
+        let root =
+            std::env::temp_dir().join(format!("eg-frame-boundary-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&root).unwrap();
+        let (id, mut saved) = create(&root, "Frame boundary", 1).unwrap();
+        let start = 7.0 / 30.0;
+        let mut clip = crate::model::Clip::new("Captions", start, 13.0 / 30.0, "The quick");
+        clip.motion = "none".into();
+        saved.project.clips.push(clip.clone());
+        saved.history.push(saved.project.clone());
+        save(
+            &root,
+            &id,
+            &saved.label,
+            &saved.project,
+            &saved.history,
+            &[],
+        )
+        .unwrap();
+        let restored = load(&root, &id).unwrap();
+        assert_eq!(
+            restored.project.clips[0].start.to_bits(),
+            clip.start.to_bits()
+        );
+        assert_eq!(
+            restored.project.clips[0].duration.to_bits(),
+            clip.duration.to_bits()
+        );
+        assert_eq!(
+            restored.history[0].clips[0].start.to_bits(),
+            clip.start.to_bits()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn migration_and_isolated_roundtrip() {
         let root =
             std::env::temp_dir().join(format!("eg-project-test-{}", Uuid::new_v4().simple()));

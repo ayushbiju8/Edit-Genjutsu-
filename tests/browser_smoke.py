@@ -12,7 +12,7 @@ BASE=f"http://127.0.0.1:{PORT}"
 with tempfile.TemporaryDirectory(prefix="eg-browser-") as tmp:
  tmp=pathlib.Path(tmp)
  env=dict(os.environ,EG_DATA=str(tmp/"data"),EG_PORT=str(PORT))
- app=subprocess.Popen([str(ROOT/"target/debug/edit-genjutsu")],env=env,stdout=subprocess.DEVNULL)
+ app=subprocess.Popen([os.environ.get("EG_TEST_BINARY",str(ROOT/"target/debug/edit-genjutsu"))],env=env,stdout=subprocess.DEVNULL)
  try:
   for _ in range(50):
    try:urllib.request.urlopen(BASE+"/api/session",timeout=1).close();break

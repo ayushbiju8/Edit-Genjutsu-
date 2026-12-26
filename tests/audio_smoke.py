@@ -2,6 +2,7 @@
 
 Run after building: python tests/audio_smoke.py [path/to/edit-genjutsu]
 If EG_WHISPER_MODEL and EG_WHISPER_BIN are configured, assert actual recognized speech.
+Set EG_TEST_WORD_CAPTIONS=1 also to assert real word timing from full JSON.
 The audio assets are original speech and isolated test signals only.
 """
 import json
@@ -20,7 +21,7 @@ import wave
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BIN = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "target/debug/edit-genjutsu"
-PORT = 17891
+PORT = int(os.environ.get("EG_AUDIO_TEST_PORT","17891"))
 BASE = f"http://127.0.0.1:{PORT}"
 
 def tone_fixture(path, duration=5.0):
@@ -77,7 +78,8 @@ with tempfile.TemporaryDirectory(prefix="eg-audio-smoke-") as tmp:
         loud=req(wavepath+"?start=3&duration=1")["peaks"];assert min(loud)>.2
         expect400(wavepath+"?start=4&duration=3")
         expect400("/api/audio/missing/waveform?start=0&duration=1")
-        args={"brief":"Learn a new skill. Make every moment count. Share the result.","provider":"local","duration":5}
+        word_test=os.environ.get("EG_TEST_WORD_CAPTIONS")=="1"
+        args={"brief":"Learn a new skill. Make every moment count. Share the result.","provider":"local","duration":5,"caption_mode":"word" if word_test else "segment"}
         expect400("/api/generate",dict(args,audio_roles={a_bed["id"]:"narration",a_voice["id"]:"narration"}))
         req("/api/generate",dict(args,audio_roles={a_bed["id"]:"music",a_voice["id"]:"narration",a_fx["id"]:"sfx"}))
         state=wait_edit(); p=state["project"]
@@ -90,7 +92,14 @@ with tempfile.TemporaryDirectory(prefix="eg-audio-smoke-") as tmp:
         if os.environ.get("EG_WHISPER_MODEL"):
             joined=" ".join(c["text"].lower() for c in clips)
             assert "fox" in joined and "dog" in joined,joined
-            assert any("speech-aligned caption segment" in e["message"] for e in state["events"])
+            if word_test:
+                assert len(clips)>=5,clips
+                assert any("speech-aligned word-timed caption group" in e["message"] for e in state["events"]),state["events"][-15:]
+                assert all(abs(c["start"]*p["fps"]-round(c["start"]*p["fps"]))<1e-6 for c in clips)
+                assert all(a["start"]+a["duration"]<=b["start"]+1e-6 for a,b in zip(clips,clips[1:]))
+                print("PASS genuine word timing:",[(c["text"],round(c["start"],3),round(c["duration"],3)) for c in clips])
+            else:
+                assert any("speech-aligned caption segment" in e["message"] for e in state["events"])
             assert all(c["start"]>=0 and c["start"]+c["duration"]<=5.0001 for c in clips)
             print("PASS local Whisper caption:",joined)
         else:
