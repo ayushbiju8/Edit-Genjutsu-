@@ -2,7 +2,7 @@
 
 A local-first, lightweight, agent-driven short-form video editor for Linux. Rust owns the project state, command validation, jobs, persistence and FFmpeg export; the UI is served to your existing browser and uses Canvas for the live composition. The violet workspace, editable timeline, vertical player and named AI cursors are original interface design. No Electron bundle, Python runtime, account or subscription is required for basic local editing.
 
-**Status: v0.1 engineering MVP.** Not a complete CapCut/After Effects replacement. The local rule planner creates editable scenes, graphics and captions without an AI key. FreeLLMAPI and Antigravity CLI adapters are optional; actual account quotas and model behaviour must be tested by you. Local captions are currently planned text, not guaranteed word-aligned transcription. The motion inspector offers timing/scale/presets rather than a full arbitrary keyframe editor. Full Tauri packaging, ASR, broader media/effects and multi-project management are follow-up milestones.
+**Status: v0.1 engineering MVP.** Not a complete CapCut/After Effects replacement. The local rule planner creates editable scenes, graphics and captions without an AI key. FreeLLMAPI and Antigravity CLI adapters are optional; actual account quotas and model behaviour must be tested by you. Without Whisper, captions are planned text, not speech-aligned. Optional local whisper.cpp produces timestamped segments (not verified word-level timing). The motion inspector offers timing/scale/presets rather than a full arbitrary keyframe editor. Full Tauri packaging, ASR, broader media/effects and multi-project management are follow-up milestones.
 
 ## Run on Linux
 
@@ -15,7 +15,7 @@ cargo build --release --locked
 ./target/release/edit-genjutsu
 ```
 
-Open **http://127.0.0.1:7878**. Use the supplied sample brief or import local image/video/audio, enter a script, choose duration, select a backend and press Generate edit. Watch the nine logical roles and the labelled cursor overlays: each cursor comes from a committed real edit event. With local planner, text is assembled by transparent rules, not by an external model. Manual edits, trim/scale/motion, split, drag, undo/redo, and preview are available when the job finishes. Tick Automatically export after editing for an automatic 1080×1920 MP4. Keep the browser tab open throughout frame capture. Export captures the same Canvas scene at fixed frame timestamps, then FFmpeg encodes and verifies the number and dimensions of frames. Audio assets mix from the Voice/Music/SFX tracks; absent assets mean silence.
+Or run `./run.sh` to build if necessary, start the service and open your default browser. The launcher keeps projects under your XDG data directory. Open **http://127.0.0.1:7878**. Use the supplied sample brief or import local image/video/audio, enter a script, choose duration, select a backend and press Generate edit. Watch the nine logical roles and the labelled cursor overlays: each cursor comes from a committed real edit event. With local planner, text is assembled by transparent rules, not by an external model. Manual edits, trim/scale/motion, split, drag, undo/redo, and preview are available when the job finishes. Tick Automatically export after editing for an automatic 1080×1920 MP4. Keep the browser tab open throughout frame capture. Export captures the same Canvas scene at fixed frame timestamps, then FFmpeg encodes and verifies the number and dimensions of frames. Audio assets mix from the Voice/Music/SFX tracks; absent assets mean silence.
 
 ## Optional AI
 
@@ -42,6 +42,22 @@ Antigravity receives the brief and returns a constrained scene-plan JSON. The ed
 
 Sources: [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi), [Antigravity headless mode](https://antigravity.google/docs/cli/headless/), [FFmpeg](https://ffmpeg.org/documentation.html).
 
+## Optional MCP agent control
+
+For agents with the supported stdio MCP handshake, run the editor with `EG_ALLOW_MCP=1`. Register the built binary using the argument `--mcp`. For example, with the documented Antigravity CLI syntax and your actual checkout path:
+
+```sh
+EG_ALLOW_MCP=1 ./target/release/edit-genjutsu
+# in a separate terminal, after you have signed in:
+agy mcp add edit-genjutsu -- /absolute/path/to/Edit-Genjutsu-/target/release/edit-genjutsu --mcp
+```
+
+The local tool server can read the current project, apply a revision-checked clip edit as a named worker, start/cancel the editor pipeline and request an export while the browser tab is open. Its output is restricted to JSON-RPC over stdio; it cannot execute arbitrary commands. The server is verified with the local mock client, not yet against a live Antigravity account. Configure only the MCP clients you trust, because they can inspect your project and make edits. By default MCP is disabled.
+
+## Optional local speech recognition
+
+Install [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and download a compatible quantized model. Set `EG_WHISPER_MODEL` to its local file path and optionally `EG_WHISPER_BIN` to your `whisper-cli` executable. Import one narration file (the first audio asset is treated as narration) plus a short script. The captions worker converts narration to 16 kHz mono WAV with FFmpeg and invokes Whisper locally, then validates the JSON segment times and writes editable captions. Review its accuracy and alignment; the speech adapter's parser is unit-tested, but a live Whisper model run has not yet been verified on this host. Without this setting, the app explicitly marks its captions as planned text.
+
 ## Project data and safety
 
 Data lives in `.edit-genjutsu/` by default (or set `EG_DATA` to a private absolute folder). Originals are copied during import; committed projects use atomic JSON replacement. History is in memory for the current process. The saved current project resumes after restart. The app binds only loopback and rejects other Host headers; writes require a per-process token. Do not expose the port publicly. Keep large media and exports on a disk with adequate space. Media uploads are limited to 200 MB; short projects 5–60 seconds through automatic generation. For export, each JPEG frame is stored temporarily in the job directory then encoded. Do not close the browser during export. If a process is interrupted, remove only its abandoned scratch frame directory after confirming it is not running.
@@ -54,10 +70,12 @@ See [architecture](docs/ARCHITECTURE.md) and [upstream baseline](docs/BASELINE.m
 cargo test --locked
 cargo build --locked
 python3 tests/smoke.py
+python3 tests/provider_smoke.py
+python3 tests/mcp_smoke.py
 node --check web/app.js
 ```
 
-Smoke test uses synthetic frames and no external AI account. To test the visual workflow separately, use the documented browser end-to-end test. Rendering performance depends on your laptop and codecs. No dedicated GPU is required for the basic 2D workflow, but 1080p export is CPU-intensive.
+Smoke test uses synthetic frames and no external AI account. For the visual workflow install Python Playwright and Pillow, then run `EG_CHROMIUM=/path/to/chromium python3 tests/browser_smoke.py`. This fixture verifies real imported imagery in a 30-second export, not just a file header. Rendering performance depends on your laptop and codecs. No dedicated GPU is required for the basic 2D workflow, but 1080p export is CPU-intensive.
 
 ## License
 

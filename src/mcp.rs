@@ -1,0 +1,123 @@
+//! Minimal, scoped stdio MCP bridge for editors that support the 2025 handshake.
+//! It forwards only typed commands to the local service. It cannot run shell commands.
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+fn tools() -> Value {
+    json!({"tools":[
+     {"name":"read_project","description":"Read the current editable project, revision, clips, local asset metadata and worker events.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}},
+     {"name":"edit_project","description":"Apply one atomic validated project edit. Read project first, then supply its current revision. Supported command op: add (clip), update (clip), remove (id), split (id, at). A clip has id, track, start, duration, text, asset_id, style, color, motion, source_in, volume, x, y, scale. Track: Scenes, Media, Graphics, Captions, Voice, Music, SFX. Use seconds for timeline positions. Only imported asset IDs may be referenced.","inputSchema":{"type":"object","properties":{"revision":{"type":"integer"},"worker":{"type":"string","enum":["Director","Script","Assets","Cut","Captions","Motion","Colour","Sound","QA"]},"command":{"type":"object","properties":{"op":{"type":"string","enum":["add","update","remove","split"]},"clip":{"type":"object"},"id":{"type":"string"},"at":{"type":"number"}},"required":["op"]}},"required":["revision","worker","command"]}},
+     {"name":"generate_edit","description":"Start the editor's nine-worker local pipeline from a creative brief; this replaces the current timeline but preserves assets and undo history. Default to local rule planner to avoid paid model calls.","inputSchema":{"type":"object","properties":{"brief":{"type":"string"},"duration":{"type":"number","minimum":5,"maximum":60},"provider":{"type":"string","enum":["local","freellm","antigravity"]}},"required":["brief","duration","provider"]}},
+     {"name":"cancel_edit","description":"Request cancellation of the active editing job without deleting committed work.","inputSchema":{"type":"object","properties":{}}},
+     {"name":"request_export","description":"Request full-resolution browser-driven export of the project's current revision. Requires an open editor tab. Read project first and check status afterward.","inputSchema":{"type":"object","properties":{"revision":{"type":"integer"}},"required":["revision"]}}
+    ]})
+}
+async fn invoke(c: &reqwest::Client, base: &str, name: &str, args: Value) -> Result<Value, String> {
+    let session: Value = c
+        .get(format!("{base}/api/session"))
+        .send()
+        .await
+        .map_err(|_| "Start Edit Genjutsu before using MCP")?
+        .error_for_status()
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    if session["mcp"] != true {
+        return Err("Enable EG_ALLOW_MCP=1 on the editor service first".into());
+    }
+    let token = session["token"].as_str().ok_or("No local auth token")?;
+    let path = match name {
+        "read_project" => "/api/state",
+        "edit_project" => "/api/agent-edit",
+        "generate_edit" => "/api/generate",
+        "cancel_edit" => "/api/cancel",
+        "request_export" => "/api/agent-export",
+        _ => return Err("Unknown tool".into()),
+    };
+    let r = if name == "read_project" {
+        c.get(format!("{base}{path}")).send().await
+    } else {
+        c.post(format!("{base}{path}"))
+            .header("x-eg-token", token)
+            .json(&args)
+            .send()
+            .await
+    }
+    .map_err(|e| e.to_string())?;
+    let status = r.status();
+    let body: Value = r.json().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(body["error"]
+            .as_str()
+            .unwrap_or("Editor refused command")
+            .into());
+    }
+    Ok(body)
+}
+pub async fn serve() {
+    let port = std::env::var("EG_PORT")
+        .unwrap_or("7878".into())
+        .parse::<u16>()
+        .expect("valid EG_PORT");
+    let base = format!("http://127.0.0.1:{port}");
+    let c = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("HTTP client");
+    let mut input = BufReader::new(tokio::io::stdin()).lines();
+    let mut out = tokio::io::stdout();
+    while let Ok(Some(line)) = input.next_line().await {
+        if line.len() > 1_000_000 {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(id) = msg.get("id") else { continue };
+        let method = msg["method"].as_str().unwrap_or("");
+        let result = match method {
+            "initialize" => {
+                let ver = msg["params"]["protocolVersion"]
+                    .as_str()
+                    .unwrap_or("2025-06-18");
+                let ver = if ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].contains(&ver)
+                {
+                    ver
+                } else {
+                    "2025-11-25"
+                };
+                json!({"protocolVersion":ver,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"edit-genjutsu","version":"0.1.0"},"instructions":"Local editing only. Read project and revision, then apply validated edits. Capture/export requires open browser. Do not send private media to external providers."})
+            }
+            "ping" => json!({}),
+            "tools/list" => tools(),
+            "tools/call" => {
+                let name = msg["params"]["name"].as_str().unwrap_or("");
+                let args = msg["params"]["arguments"]
+                    .as_object()
+                    .map(|x| Value::Object(x.clone()))
+                    .unwrap_or(json!({}));
+                match invoke(&c, &base, name, args).await {
+                    Ok(v) => {
+                        json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false})
+                    }
+                    Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
+                }
+            }
+            _ => {
+                let response=json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}).to_string()+"\n";
+                if out.write_all(response.as_bytes()).await.is_err() {
+                    break;
+                }
+                let _ = out.flush().await;
+                continue;
+            }
+        };
+        let response = json!({"jsonrpc":"2.0","id":id,"result":result}).to_string() + "\n";
+        if out.write_all(response.as_bytes()).await.is_err() {
+            break;
+        }
+        let _ = out.flush().await;
+    }
+}

@@ -9,9 +9,9 @@
 
 ## Roadmap
 1. Benchmark resource use on target Linux laptop. Profile low-resolution preview, timeline scrubbing and 1080p export.
-2. Actual local speech-to-text with whisper.cpp word-level alignment, audio waveform and trims, render cancellation while FFmpeg runs.
+2. Validate the optional whisper.cpp segment transcription with real narration, add word-level alignment, audio waveform and trims, render cancellation while FFmpeg runs.
 3. General compositing/keyframe tracks, more motion presets, text wrapping, native GPU rendering, proxy creation/headless renderer. Test Tauri WebKitGTK compatibility before migrating.
-4. Project switcher and durable journal; explicit scoped MCP tool server and worker-specific permissions. Add real model-based asset decisions and richer visual/creative QA with frame inspection.
+4. Project switcher and durable journal; extend and harden the scoped stdio MCP server with worker-specific permissions. Add real model-based asset decisions and richer visual/creative QA with frame inspection.
 5. Native Linux packaging; real-device smoke testing; model quota tests; release documentation.
 
 The MVP is intentionally smaller than the complete product. No claim of commercial-editor parity, real provider verification or benchmark on the user's hardware.

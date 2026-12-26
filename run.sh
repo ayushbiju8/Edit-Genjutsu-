@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+for tool in ffmpeg ffprobe; do
+  command -v "$tool" >/dev/null || { echo "Missing $tool. Install FFmpeg using your distro package manager." >&2; exit 1; }
+done
+if [[ ! -x target/release/edit-genjutsu ]]; then
+  command -v cargo >/dev/null || { echo "Install Rust stable from https://rustup.rs first." >&2; exit 1; }
+  cargo build --locked --release
+fi
+export EG_DATA="${EG_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/edit-genjutsu}"
+url="http://127.0.0.1:${EG_PORT:-7878}"
+target/release/edit-genjutsu &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' INT TERM EXIT
+for _ in {1..30}; do
+  kill -0 "$pid" 2>/dev/null || { wait "$pid"; exit 1; }
+  if command -v curl >/dev/null && curl -fsS "$url/api/session" >/dev/null 2>&1; then break; fi
+  sleep .2
+done
+echo "Open $url"
+if [[ "${EG_OPEN_BROWSER:-1}" == 1 ]] && command -v xdg-open >/dev/null; then
+  xdg-open "$url" >/dev/null 2>&1 || true
+fi
+wait "$pid"

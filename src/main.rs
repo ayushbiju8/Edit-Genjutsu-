@@ -1,5 +1,7 @@
+mod mcp;
 mod model;
 mod provider;
+mod transcribe;
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -114,7 +116,7 @@ fn commit(
 }
 async fn info(State(a): State<App>) -> Json<Value> {
     Json(
-        json!({"token":*a.token,"providers":{"local":true,"freellm":std::env::var("EG_LLM_KEY").is_ok()&&std::env::var("EG_LLM_MODEL").is_ok(),"antigravity":std::env::var("EG_ALLOW_AGY").as_deref()==Ok("1")}}),
+        json!({"token":*a.token,"mcp":std::env::var("EG_ALLOW_MCP").as_deref()==Ok("1"),"providers":{"local":true,"freellm":std::env::var("EG_LLM_KEY").is_ok()&&std::env::var("EG_LLM_MODEL").is_ok(),"antigravity":std::env::var("EG_ALLOW_AGY").as_deref()==Ok("1")}}),
     )
 }
 async fn snapshot(State(a): State<App>) -> Json<Snapshot> {
@@ -165,6 +167,63 @@ async fn edit(State(a): State<App>, Json(e): Json<Edit>) -> Api<Value> {
     }
     commit(&mut i, &a.root, e.command, "Human", "Manual edit").map_err(err)?;
     Ok(Json(json!({"revision":i.p.revision})))
+}
+#[derive(Deserialize)]
+struct AgentEdit {
+    revision: u64,
+    worker: String,
+    command: Command,
+}
+async fn agent_edit(State(a): State<App>, Json(e): Json<AgentEdit>) -> Api<Value> {
+    if std::env::var("EG_ALLOW_MCP").as_deref() != Ok("1") {
+        return Err(err("MCP is not enabled"));
+    }
+    if ![
+        "Director", "Script", "Assets", "Cut", "Captions", "Motion", "Colour", "Sound", "QA",
+    ]
+    .contains(&e.worker.as_str())
+    {
+        return Err(err("Unknown worker"));
+    }
+    if matches!(&e.command, Command::AddAsset { .. } | Command::Reset { .. }) {
+        return Err(err("Only clip edits are exposed to MCP"));
+    }
+    let mut i = a.inner.lock().await;
+    if i.running || i.p.revision != e.revision {
+        return Err(conflict("Busy or stale revision; read project again"));
+    }
+    commit(
+        &mut i,
+        &a.root,
+        e.command,
+        &e.worker,
+        "MCP agent committed edit",
+    )
+    .map_err(err)?;
+    Ok(Json(json!({"revision":i.p.revision})))
+}
+#[derive(Deserialize)]
+struct RequestExport {
+    revision: u64,
+}
+async fn agent_export(State(a): State<App>, Json(e): Json<RequestExport>) -> Api<Value> {
+    if std::env::var("EG_ALLOW_MCP").as_deref() != Ok("1") {
+        return Err(err("MCP is not enabled"));
+    }
+    let mut i = a.inner.lock().await;
+    if i.running || i.p.revision != e.revision {
+        return Err(conflict("Busy or stale revision; read project again"));
+    }
+    event(
+        &mut i,
+        "QA",
+        "export_requested",
+        "1080p export requested by MCP agent",
+        None,
+    );
+    Ok(Json(
+        json!({"requested":true,"note":"Editor browser must be open and idle; inspect events for outcome"}),
+    ))
 }
 async fn undo(State(a): State<App>, Path(dir): Path<String>) -> Api<Value> {
     let mut i = a.inner.lock().await;
@@ -348,9 +407,13 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         .collect();
     let audio = assets.iter().find(|x| x.kind == "audio");
     let n = plan.scenes.len();
-    let dur = g.duration / n as f64;
+    let span = |k: usize| {
+        let start = (g.duration * 30. * k as f64 / n as f64).round() / 30.;
+        let end = (g.duration * 30. * (k + 1) as f64 / n as f64).round() / 30.;
+        (start, end - start)
+    };
     for (k, s) in plan.scenes.iter().enumerate() {
-        let start = k as f64 * dur;
+        let (start, dur) = span(k);
         let mut c = Clip::new("Scenes", start, dur, &s.headline);
         c.style = if k % 2 == 0 { "paper" } else { "ink" }.into();
         c.motion = "none".into();
@@ -371,7 +434,7 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
     )
     .await;
     for (k, s) in plan.scenes.iter().enumerate() {
-        let start = k as f64 * dur;
+        let (start, dur) = span(k);
         let mut c = Clip::new("Media", start, dur, "");
         if let Some(asset) = visuals.get(k % visuals.len().max(1)) {
             c.asset_id = asset.id.clone();
@@ -385,6 +448,8 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         }
         c.color = ["#afec49", "#fa9670", "#e7c34f", "#9b80ed"][k % 4].into();
         c.motion = "drift".into();
+        let remaining = dur - c.duration;
+        let next_start = start + c.duration;
         job_commit(
             a,
             "Assets",
@@ -392,6 +457,18 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
             &format!("Placed visual on scene {}: {}", k + 1, s.headline),
         )
         .await?;
+        if remaining >= 1. / 30. {
+            let mut fill = Clip::new("Media", next_start, remaining, "");
+            fill.style = "orbit".into();
+            fill.motion = "drift".into();
+            job_commit(
+                a,
+                "Assets",
+                Command::Add { clip: fill },
+                "Filled remaining scene with motion graphic",
+            )
+            .await?;
+        }
     }
     job_event(a, "Assets", "done", "Visuals committed").await;
     job_event(a, "Cut", "editing", "Aligning visual clips to scene timing").await;
@@ -419,6 +496,35 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
     job_event(a, "Cut", "done", "Scene timing aligned").await;
     let (cap_result, motion_result) = tokio::join!(
         async {
+            if let Some(audio_asset) = audio {
+                if std::env::var("EG_WHISPER_MODEL").is_ok() {
+                    job_event(
+                        a,
+                        "Captions",
+                        "editing",
+                        "Transcribing audio locally with Whisper",
+                    )
+                    .await;
+                    let clips = transcribe::transcribe(&a.root, audio_asset, g.duration).await?;
+                    for clip in clips {
+                        job_commit(
+                            a,
+                            "Captions",
+                            Command::Add { clip },
+                            "Added speech-aligned caption segment",
+                        )
+                        .await?;
+                    }
+                    job_event(
+                        a,
+                        "Captions",
+                        "done",
+                        "Whisper segments added; review transcription accuracy",
+                    )
+                    .await;
+                    return Ok::<(), String>(());
+                }
+            }
             job_event(
                 a,
                 "Captions",
@@ -427,12 +533,8 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
             )
             .await;
             for (k, s) in plan.scenes.iter().enumerate() {
-                let mut c = Clip::new(
-                    "Captions",
-                    k as f64 * dur + 0.15,
-                    (dur - 0.3).max(0.2),
-                    &s.detail,
-                );
+                let (start, dur) = span(k);
+                let mut c = Clip::new("Captions", start + 0.15, (dur - 0.3).max(0.2), &s.detail);
                 c.motion = "rise".into();
                 job_commit(
                     a,
@@ -460,9 +562,10 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
             )
             .await;
             for (k, _) in plan.scenes.iter().enumerate() {
+                let (start, dur) = span(k);
                 let mut c = Clip::new(
                     "Graphics",
-                    k as f64 * dur,
+                    start,
                     (dur - 0.05).max(0.2),
                     &format!("{:02}  /  {:02}", k + 1, n),
                 );
@@ -827,6 +930,10 @@ async fn js() -> impl IntoResponse {
 }
 #[tokio::main]
 async fn main() {
+    if std::env::args().any(|s| s == "--mcp") {
+        mcp::serve().await;
+        return;
+    }
     let root = PathBuf::from(std::env::var("EG_DATA").unwrap_or(".edit-genjutsu".into()));
     for d in ["media", "frames", "exports"] {
         std::fs::create_dir_all(root.join(d)).expect("Data directory")
@@ -864,6 +971,8 @@ async fn main() {
         .route("/api/session", get(info))
         .route("/api/state", get(snapshot))
         .route("/api/edit", post(edit))
+        .route("/api/agent-edit", post(agent_edit))
+        .route("/api/agent-export", post(agent_export))
         .route("/api/history/{dir}", post(undo))
         .route(
             "/api/upload",
