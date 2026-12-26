@@ -221,7 +221,7 @@ def run(name,duration,sound,export=False):
      page.wait_for_function("!document.querySelector('#run').disabled && document.querySelectorAll('.clip').length>0",timeout=180000)
      st=get();assert not st["running"] and not any(e["phase"]=="failed" for e in st["events"]),st["events"]
      return st["project"]
-    smooth=generate("Edit this video. Birthday video. Smooth transitions.")
+    smooth=generate("Edit this video. Birthday video. Smooth transitions. No decorative effects.")
     scenes,media,voice,fades=validate(smooth,source,sound,True,duration>15)
     (root/"smooth.json").write_text(json.dumps(smooth,indent=2))
     if export:
@@ -232,7 +232,7 @@ def run(name,duration,sound,export=False):
      checks=decoded_check(src,rendered,smooth,scenes,media,voice,fades,data)
      (root/"checks.json").write_text(json.dumps(checks,indent=2))
     if duration>15:
-     hard=generate("Edit this video. Birthday video. Hard cuts, no transitions.")
+     hard=generate("Edit this video. Birthday video. Hard cuts, no transitions. No decorative effects.")
      (root/"hard.json").write_text(json.dumps(hard,indent=2))
      hs,hm,hv,hf=validate(hard,source,sound,False,True)
      assert not hf

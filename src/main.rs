@@ -1187,6 +1187,133 @@ fn highlight_overlay(start: f64, duration: f64, text: &str, fps: f64, closing: b
     clip
 }
 
+/// Brief-directed celebration treatment. These are deliberately explicit
+/// design motifs, not claims about events or people seen in the footage.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+struct BirthdayTheme{
+    enabled:bool, balloons:bool, confetti:bool, glow:bool, stickers:bool, sparkle:bool,
+}
+impl BirthdayTheme{
+    fn from_brief(brief:&str)->Self{
+        let words=brief.split(|c:char|!c.is_alphanumeric()).filter(|w|!w.is_empty())
+            .map(str::to_lowercase).collect::<Vec<_>>();
+        let joined=format!(" {} ",words.join(" "));
+        let has=|p:&str|joined.contains(&format!(" {p} "));
+        let any=|ps:&[&str]|ps.iter().any(|p|has(p));
+        if !has("birthday")||any(&["no effects","without effects","no decorative effects","without decorative effects","no birthday effects","no decorations","without decorations",
+            "no animation","no animations","simple","plain","minimal","titles only","text only","just text","just cuts"]){
+            return Self::default();
+        }
+        Self{enabled:true,
+            balloons:!any(&["no balloon","no balloons","without balloons"]),
+            confetti:!any(&["no confetti","without confetti"]),
+            glow:!any(&["no glow","without glow"]),
+            stickers:!any(&["no sticker","no stickers","without stickers"]),
+            sparkle:!any(&["no sparkle","no sparkles","without sparkle","without sparkles"]),
+        }
+    }
+}
+fn is_celebration_style(style:&str)->bool{
+    matches!(style,"celebrate_balloons"|"celebrate_confetti"|"celebrate_glow"|"celebrate_sticker"|"celebrate_sparkle")
+}
+/// Native editable opacity keys wrap a procedural vector effect. No source
+/// pixel replacement or baked image asset; every effect can be removed,
+/// moved, recolored or retimed by the same Graphics inspector.
+fn celebration_clip(style:&str,start:u32,frames:u32,text:&str,color:&str,strength:f64,fps:u32)->Option<Clip>{
+    let minimum=((fps as f64*0.42).round()as u32).max(4);
+    if frames<minimum{return None;}
+    let mut c=Clip::new("Graphics",start as f64/fps as f64,frames as f64/fps as f64,text);
+    c.style=style.into();
+    c.color=color.into();
+    c.motion="none".into();
+    c.opacity=strength;
+    use keyframes::{Keyframe,Property,LINEAR};
+    let last=frames-1;
+    let edge=((fps as f64*0.25).round()as u32).max(1).min(last/3);
+    let ease=[0.42,0.,0.58,1.];
+    c.keyframes=vec![
+        Keyframe::new(Property::Opacity,0,0.,ease),
+        Keyframe::new(Property::Opacity,edge,strength,LINEAR),
+        Keyframe::new(Property::Opacity,last-edge,strength,ease),
+        Keyframe::new(Property::Opacity,last,0.,LINEAR),
+    ];
+    Some(c)
+}
+fn birthday_theme_graphics(plan:&footage::FootagePlan,theme:BirthdayTheme,fps:u32)->Vec<Clip>{
+    if !theme.enabled||plan.shots.is_empty(){return Vec::new();}
+    let frames=|sec:f64|(sec*fps as f64).round()as u32;
+    let total=plan.duration_frames;
+    let open=frames(2.4).min(plan.shots[0].frames).min(total/2);
+    let close=if total>=frames(4.0){frames(2.2).min(plan.shots.last().unwrap().frames).min(total/2)}else{0};
+    let end_start=total-close;
+    let mut out=Vec::new();
+    let mut add=|style,start,len,text,color,strength|{
+        if let Some(c)=celebration_clip(style,start,len,text,color,strength,fps){out.push(c);}
+    };
+    // Warm gold and soft rose corner clusters stay brief. The renderer owns
+    // aspect-aware edge geometry; no text plate or center-spanning particles.
+    if theme.glow {add("celebrate_glow",0,open,"Soft golden glow","#ffc778",0.58);}
+    if theme.balloons {add("celebrate_balloons",0,open,"Pastel balloons","#ffa9c9",0.86);}
+    if theme.confetti {add("celebrate_confetti",0,open.min(frames(1.35)),"Celebration confetti","#ffcf83",0.76);}
+    if theme.sparkle {add("celebrate_sparkle",0,open.min(frames(1.7)),"Gentle sparkles","#fff0bd",0.55);}
+    if close>0 {
+        if theme.glow {add("celebrate_glow",end_start,close,"Soft golden glow","#ffc778",0.56);}
+        if theme.balloons {add("celebrate_balloons",end_start,close,"Pastel balloons","#d4b8ff",0.79);}
+        if theme.confetti {let n=close.min(frames(1.3));add("celebrate_confetti",total-n,n,"Celebration confetti","#ffc778",0.70);}
+    }
+    // Choose at most two well-separated existing scene boundaries, nearest
+    // evenly spaced montage beats. We never invent a birthday event or use
+    // an arbitrary source-specific time.
+    let mut eligible=Vec::new();
+    let mut timeline=0u32;
+    for (i,shot) in plan.shots.iter().enumerate(){
+        let len=frames(1.5).min(shot.frames/2);
+        let start=timeline;
+        timeline=timeline.saturating_add(shot.frames);
+        if i>0&&len>=frames(0.6)&&start>=open.saturating_add(frames(0.45))
+            &&start.saturating_add(len).saturating_add(frames(0.35))<=end_start{
+            eligible.push((start,len));
+        }
+    }
+    let mut beats:Vec<(u32,u32)>=Vec::new();
+    if theme.stickers||theme.sparkle {
+        for target in [total/3,total.saturating_mul(2)/3] {
+            if let Some(&(start,len))=eligible.iter().filter(|(start,_)|
+                beats.iter().all(|(old,_)|start.abs_diff(*old)>=frames(3.0)))
+                .min_by_key(|(start,_)|start.abs_diff(target)){
+                beats.push((start,len));
+            }
+        }
+        beats.sort_unstable();
+        for (i,(start,len)) in beats.iter().copied().enumerate(){
+            if theme.stickers{add("celebrate_sticker",start,len,if i==0{"Celebrate!"}else{"Make a wish"},"#ffd59b",0.88);}
+            if theme.sparkle{add("celebrate_sparkle",start,len,"Gentle sparkles","#f9c1e3",0.50);}
+        }
+    }
+    // A very short or two-shot montage still gets one small birthday sticker
+    // rather than inventing an extra middle scene just for the decoration.
+    if beats.is_empty()&&theme.stickers {
+        let (start,len)=if close>0{(end_start,close)}else{(0,open)};
+        add("celebrate_sticker",start,len.min(frames(1.55)),"Make a wish","#ffd59b",0.83);
+    }
+    if close>0&&theme.sparkle{add("celebrate_sparkle",end_start,close.min(frames(1.7)),"Gentle sparkles","#fff0bd",0.55);}
+    out
+}
+fn birthday_title(start:u32,frames:u32,text:&str,fps:u32,closing:bool,landscape:bool)->Clip{
+    let mut title=highlight_overlay(start as f64/fps as f64,frames as f64/fps as f64,text,fps as f64,closing,landscape);
+    let t=title.typography.as_mut().unwrap();
+    // Typeface and hierarchy are native typography, not baked pixels.
+    t.size=if closing{if landscape{53}else{46}}else if landscape{84}else{74};
+    t.weight=if closing{500}else{700};
+    t.color=if closing{"#fff2de".into()}else{"#ffe2a8".into()};
+    t.stroke=1;
+    t.max_lines=if closing{2}else{1};
+    t.enter=if closing{"fade".into()}else{"rise".into()};
+    t.enter_frames=((fps as f64*0.27).round()as u32).min(frames/3);
+    t.exit_frames=((fps as f64*0.24).round()as u32).min(frames/3);
+    title
+}
+
 /// Extend only into *unused* source frames before the incoming clip.
 /// The overlap is outside the selected core intervals and never increases
 /// output duration. The two native video layers play distinct moving source
@@ -1300,14 +1427,26 @@ fn compose_highlight(
     if start_frames != plan.duration_frames {
         return Err("Footage cuts do not cover the planned timeline exactly".into());
     }
-    let opener_frames = (fps * 1.65).round() as u32;
-    let opener = opener_frames.min(plan.duration_frames / 2).max(1);
-    next.clips.push(highlight_overlay(0., opener as f64 / fps, title, fps, false, plan.landscape));
-    if title == "Happy Birthday" && plan.duration_frames >= (fps * 4.) as u32 {
-        let closer = (fps * 0.95).round() as u32;
-        next.clips.push(highlight_overlay(
-            (plan.duration_frames - closer) as f64 / fps, closer as f64 / fps, title, fps, true, plan.landscape,
-        ));
+    let theme=BirthdayTheme::from_brief(&g.brief);
+    if theme.enabled{
+        // Effects sit below the titles in the native Graphics layer order.
+        next.clips.extend(birthday_theme_graphics(plan,theme,snapshot.fps));
+        let opener=((fps*2.15).round()as u32).min(plan.duration_frames/2).min(plan.shots[0].frames).max(1);
+        next.clips.push(birthday_title(0,opener,title,snapshot.fps,false,plan.landscape));
+        if plan.duration_frames>=(fps*4.).round()as u32{
+            let closer=((fps*1.85).round()as u32).min(plan.duration_frames/2).min(plan.shots.last().unwrap().frames).max(1);
+            next.clips.push(birthday_title(plan.duration_frames-closer,closer,"Wishing you a beautiful year",snapshot.fps,true,plan.landscape));
+        }
+    }else{
+        let opener_frames = (fps * 1.65).round() as u32;
+        let opener = opener_frames.min(plan.duration_frames / 2).max(1);
+        next.clips.push(highlight_overlay(0., opener as f64 / fps, title, fps, false, plan.landscape));
+        if title == "Happy Birthday" && plan.duration_frames >= (fps * 4.) as u32 {
+            let closer = (fps * 0.95).round() as u32;
+            next.clips.push(highlight_overlay(
+                (plan.duration_frames - closer) as f64 / fps, closer as f64 / fps, title, fps, true, plan.landscape,
+            ));
+        }
     }
     // Include supplied timeline audio when explicitly assigned, not temporary
     // derivatives from older generated timelines or invented accompaniment.
@@ -1388,13 +1527,19 @@ async fn run_highlight_workers(a: &App, g: Generate, asset: Asset) -> Result<(),
             let (worker, msg) = match clip.track.as_str() {
                 "Scenes" => ("Director", "Placed a footage-only scene"),
                 "Media" => ("Cut", "Placed chronological, frame-aligned original footage"),
+                "Graphics" if is_celebration_style(&clip.style) => ("Motion", "Placed an editable birthday celebration effect"),
                 "Graphics" => ("Motion", "Placed an editable brief-based title"),
                 _ => ("Sound", "Placed editable audio"),
             };
             event(&mut i, worker, "committed", msg, Some(clip));
         }
         event(&mut i, "Colour", "done", "Kept the full source in view with a subtle grade", None);
-        event(&mut i, "Motion", "done", "Native title timing added", None);
+        let themed=committed.iter().filter(|c|is_celebration_style(&c.style)).count();
+        if themed>0 {
+            event(&mut i,"Motion","done",&format!("Added {themed} brief-directed, editable celebration graphics and animated greetings"),None);
+        }else{
+            event(&mut i, "Motion", "done", "Native title timing added", None);
+        }
         let dissolves=highlight_dissolve_handles(&plan,&g.brief,fps).into_iter().filter(|h|*h>0).count();
         event(&mut i, "Cut", "done", "Chronological cuts cover the timeline with no filler", None);
         if dissolves>0 {
@@ -1498,6 +1643,45 @@ mod footage_workflow_tests {
         plan.shots[1].source_in_frames = 95;
         assert!(compose_highlight(&p, &g, &src, &plan, Some(&audio)).is_err());
     }
+    #[test]
+    fn birthday_theme_adds_editable_effects_without_changing_footage_or_audio(){
+        let src=asset("v","video");let audio=asset("a","audio");
+        let mut p=Project::default();p.assets.push(src.clone());
+        let mut plan=footage::FootagePlan{
+            shots:vec![footage::Shot{source_in_frames:0,frames:90,score:0.7},
+                footage::Shot{source_in_frames:110,frames:90,score:0.8},
+                footage::Shot{source_in_frames:220,frames:90,score:0.8}],
+            source_frames:360,sample_count:30,has_audio:true,duration_frames:270,landscape:true,display_aspect:16./9.,
+        };
+        let themed=compose_highlight(&p,&request("Edit this birthday video"),&src,&plan,Some(&audio)).unwrap();
+        let simple=compose_highlight(&p,&request("Edit this birthday video no effects"),&src,&plan,Some(&audio)).unwrap();
+        let tracks=|p:&Project|p.clips.iter().filter(|c|c.track!="Graphics")
+            .map(|c|(c.track.clone(),c.start,c.duration,c.source_in,c.asset_id.clone(),c.fade_in,c.fade_out,c.keyframes.clone())).collect::<Vec<_>>();
+        assert_eq!(tracks(&themed),tracks(&simple));
+        assert_eq!(themed.duration,simple.duration);
+        let effects=themed.clips.iter().filter(|c|is_celebration_style(&c.style)).collect::<Vec<_>>();
+        for style in ["celebrate_balloons","celebrate_confetti","celebrate_glow","celebrate_sticker","celebrate_sparkle"]{
+            assert!(effects.iter().any(|c|c.style==style),"{style}");
+        }
+        assert!(effects.iter().all(|c|c.track=="Graphics"&&c.asset_id.is_empty()&&c.start>=0.
+            &&c.start+c.duration<=themed.duration+1e-6&&c.keyframes.len()==4&&c.keyframes[0].value==0.
+            &&c.keyframes.last().unwrap().value==0.));
+        assert!(effects.iter().filter(|c|c.style=="celebrate_sticker").count()<=2);
+        assert!(themed.clips.iter().any(|c|c.text=="Wishing you a beautiful year"&&c.typography.is_some()));
+        assert!(!simple.clips.iter().any(|c|is_celebration_style(&c.style)));
+        let generic=compose_highlight(&p,&request("Edit this video"),&src,&plan,Some(&audio)).unwrap();
+        assert!(!generic.clips.iter().any(|c|is_celebration_style(&c.style)));
+        plan.landscape=false;plan.display_aspect=9./16.;
+        let partial=compose_highlight(&p,&request("Birthday video no balloons no stickers"),&src,&plan,Some(&audio)).unwrap();
+        assert_eq!((partial.width,partial.height),(1080,1920));
+        assert!(!partial.clips.iter().any(|c|["celebrate_balloons","celebrate_sticker"].contains(&c.style.as_str())));
+        assert!(partial.clips.iter().any(|c|c.style=="celebrate_confetti"));
+        for plain in ["Birthday video simple","Birthday video no decorations","Birthday video no decorative effects","Birthday video titles only"]{
+            assert!(!BirthdayTheme::from_brief(plain).enabled);
+        }
+        themed.validate().unwrap();partial.validate().unwrap();
+    }
+
 }
 
 async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
@@ -2686,6 +2870,15 @@ async fn graphics_module() -> impl IntoResponse {
         include_str!("../web/graphics.mjs"),
     )
 }
+async fn celebration_module() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("../web/celebration.mjs"),
+    )
+}
 async fn effects_module() -> impl IntoResponse {
     (
         [(
@@ -2808,6 +3001,7 @@ async fn main() {
         .route("/motion.mjs", get(motion_module))
         .route("/effects.mjs", get(effects_module))
         .route("/graphics.mjs", get(graphics_module))
+        .route("/celebration.mjs", get(celebration_module))
         .route("/sports.mjs", get(sports_module))
         .route("/diagram.mjs", get(diagram_module))
         .route("/presentation.mjs", get(presentation_module))
