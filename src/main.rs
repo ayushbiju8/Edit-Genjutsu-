@@ -1699,6 +1699,7 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         .iter()
         .find(|(_, r)| *r == audio::AudioRole::Narration)
         .map(|(a, _)| *a);
+    let photo_montage=provider::is_scoped_photo_montage(&g.provider,g.visual_asset_ids.is_some(),&visuals);
     let (mut plan, used) = provider::plan(
         &g.brief,
         &g.provider,
@@ -1709,7 +1710,7 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         g.local_design == typography::LocalDesign::Cinema,
     )
     .await?;
-    if g.provider == "local" {
+    if g.provider == "local" && !photo_montage {
         for s in &mut plan.scenes {
             g.local_design.apply(&mut s.creative);
             if g.local_design == typography::LocalDesign::Cinema {
@@ -1725,6 +1726,14 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
     }
     for s in &plan.scenes {
         s.creative.validate(visuals.len())?;
+    }
+    if photo_montage {
+        let order=plan.scenes.iter().enumerate().map(|(k,s)|match_visual(s,&visuals,k)
+            .ok_or("Sourced-photo scene lacks an exact selected image")).collect::<Result<Vec<_>,_>>()?;
+        if order.iter().copied().collect::<std::collections::HashSet<_>>().len()!=visuals.len()
+            || visuals.len()>1&&order.windows(2).any(|p|p[0]==p[1]){
+            return Err("Sourced-photo plan does not cover the distinct selected images".into());
+        }
     }
     // Local fit decisions use explicit cached inspections first, then at most
     // three metadata-only probes for distinct selected unknown sources. This
@@ -1791,7 +1800,7 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         a,
         "Script",
         "editing",
-        "Writing scene headlines and supporting copy",
+        if photo_montage{"Building a visual sequence from the supplied topic, without inferred factual copy"}else{"Writing scene headlines and supporting copy"},
     )
     .await;
     let n = plan.scenes.len();
@@ -1836,7 +1845,7 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         a,
         "Assets",
         "editing",
-        "Selecting imported footage and original shape templates",
+        if photo_montage{"Placing selected licensed photos in their ordered visual sequence"}else{"Selecting imported footage and original shape templates"},
     )
     .await;
     for (k, s) in plan.scenes.iter().enumerate() {
@@ -1995,6 +2004,10 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
                     }
                 }
             }
+            if photo_montage {
+                job_event(a,"Captions","done","No inferred photo captions or factual claims; supplied narration may be transcribed separately").await;
+                return Ok::<(),String>(());
+            }
             job_event(
                 a,
                 "Captions",
@@ -2038,7 +2051,33 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
                 "Adding editable graphic accents and Bézier keyframes",
             )
             .await;
-            if g.provider == "local" && g.local_design == typography::LocalDesign::Cinema {
+            if photo_montage {
+                let mut media=a.inner.lock().await.p.clips.iter().filter(|c|c.track=="Media")
+                    .cloned().collect::<Vec<_>>();
+                media.sort_by(|a,b|a.start.total_cmp(&b.start));
+                for (k,mut c) in media.into_iter().enumerate(){
+                    let last=((c.duration*fps).round()as u32).saturating_sub(1);
+                    if last>0{
+                        use keyframes::{Keyframe,LINEAR,Property};
+                        c.motion="none".into();
+                        let (lo,hi)=if k%2==0{(0.96,1.)}else{(1.,0.96)};
+                        c.keyframes=vec![
+                            Keyframe::new(Property::Scale,0,lo,[0.42,0.,0.58,1.]),
+                            Keyframe::new(Property::Scale,last,hi,LINEAR),
+                        ];
+                        job_commit(a,"Motion",Command::Update{clip:c},"Added editable gentle still-image movement without enlarging past the media aperture").await?;
+                    }
+                }
+                let opener=((fps*2.6).round()as u32).min(spans[0].1).max(1);
+                let mut title=highlight_overlay(0.,opener as f64/fps,&plan.title,fps,false,false);
+                let t=title.typography.as_mut().unwrap();
+                t.size=if plan.title.chars().count()>42{48}else{64};
+                t.max_lines=2;
+                t.color="#fff1dc".into();t.weight=600;
+                t.enter_frames=t.enter_frames.min(opener/3);
+                t.exit_frames=t.exit_frames.min(opener/3);
+                job_commit(a,"Motion",Command::Add{clip:title},"Placed editable title drawn only from the supplied topic").await?;
+            } else if g.provider == "local" && g.local_design == typography::LocalDesign::Cinema {
                 // A subtle original still-image push-in uses actual Motion worker
                 // keyframes and keeps a cover-fitted source edge-to-edge. Do not
                 // force crop or redundant camera motion on contains or videos.
@@ -2254,6 +2293,15 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         }
         if end != total_frames {
             return Err(format!("QA found incomplete {track} coverage"));
+        }
+    }
+    if photo_montage {
+        let mut media=i.p.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
+        media.sort_by(|a,b|a.start.total_cmp(&b.start));
+        let expected=visuals.iter().map(|v|v.id.as_str()).collect::<std::collections::HashSet<_>>();
+        let used=media.iter().map(|c|c.asset_id.as_str()).collect::<std::collections::HashSet<_>>();
+        if used!=expected||visuals.len()>1&&media.windows(2).any(|p|p[0].asset_id==p[1].asset_id){
+            return Err("QA found missing, unselected, or adjacent repeated sourced photos".into());
         }
     }
     let count = i.p.clips.len();

@@ -453,6 +453,139 @@ fn parse_candidates(v: &Value) -> Vec<Candidate> {
         .take(MAX_RESULTS)
         .collect()
 }
+// Metadata-only recommendations for explicitly requested visual sourcing.
+// Upstream results remain in their original order for manual review. These
+// local lexical hints do not imply visual similarity or subject recognition.
+fn word_key(raw: &str) -> String {
+    let mut w = raw.to_lowercase();
+    // Narrow English plural normalization, preserving all non-ASCII tokens
+    // and numbers. This is lexical matching, not language translation.
+    if w.is_ascii()
+        && w.len() > 4
+        && w.ends_with('s')
+        && !w.ends_with("ss")
+        && !w.ends_with("us")
+        && !w.ends_with("is")
+    {
+        w.pop();
+    }
+    w
+}
+fn title_terms(text: &str, query: Option<&HashSet<String>>) -> HashSet<String> {
+    const GLUE: &[&str] = &[
+        "a", "an", "the", "and", "or", "of", "in", "on", "at", "to", "for", "from", "with",
+        "by", "is", "it", "this", "that", "de", "la", "le", "der", "die", "das", "und",
+    ];
+    const FILE_WORDS: &[&str] = &[
+        "file", "jpg", "jpeg", "png", "webp", "image", "photo", "picture", "photograph",
+        "crop", "cropped", "edit", "edited", "copy", "version", "resized", "resize",
+        "thumbnail", "rotated", "original", "final", "dsc", "img", "pxl", "dcim",
+    ];
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(word_key)
+        .filter(|w| {
+            // A query-provided model number (e.g. 390 or 210) is meaningful,
+            // whereas an unrelated numeric filename serial is not.
+            if query.is_some_and(|q| q.contains(w)) {
+                return true;
+            }
+            if w.chars().count() < 2 || GLUE.contains(&w.as_str()) || FILE_WORDS.contains(&w.as_str()) {
+                return false;
+            }
+            if query.is_some() && w.chars().all(|c| c.is_numeric()) {
+                return false;
+            }
+            !["img", "dsc", "pxl", "dcim", "copy", "crop", "edit"]
+                .iter()
+                .any(|p| w.strip_prefix(p).is_some_and(|tail| !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit())))
+        })
+        .collect()
+}
+fn canonical_sha1(raw: &str) -> Option<[u8;20]> {
+    // Both formats are accepted by the existing MediaWiki checksum verifier.
+    // Equal bytes must not be selected twice simply because one is base36.
+    let mut out=[0u8;20];
+    if raw.len()==40 {
+        for (i,v) in out.iter_mut().enumerate() {
+            *v=u8::from_str_radix(raw.get(i*2..i*2+2)?,16).ok()?;
+        }
+        return Some(out);
+    }
+    if raw.is_empty()||raw.len()>31{return None;}
+    for c in raw.bytes() {
+        let mut carry=match c { b'0'..=b'9'=>(c-b'0') as u32,b'a'..=b'z'=>(c-b'a'+10) as u32,_=>return None };
+        for b in out.iter_mut().rev(){
+            carry+=(*b as u32)*36;*b=(carry%256) as u8;carry/=256;
+        }
+        if carry!=0{return None;}
+    }
+    Some(out)
+}
+fn title_similarity(a:&HashSet<String>,b:&HashSet<String>,query:&HashSet<String>)->(f64,bool){
+    if a.is_empty()||b.is_empty(){return (0.,false);}
+    let common=a.intersection(b).count();
+    let union=a.union(b).count();
+    let jaccard=common as f64/union as f64;
+    // Ignore superficial crop/version/serial differences. Containment with
+    // only one extra title word is likely redundant, but a different
+    // viewpoint/subject descriptor is allowed when it changes the token set.
+    let near=a==b||jaccard>=0.85||
+        (common>=3&&common==a.len().min(b.len())&&a.len().abs_diff(b.len())<=1
+            &&a.intersection(b).any(|w|!query.contains(w)));
+    (jaccard,near)
+}
+fn recommended_ids(query:&str,candidates:&[Candidate])->Vec<String>{
+    let q=title_terms(query,None);
+    let terms=candidates.iter().map(|c|title_terms(&c.source.title,Some(&q))).collect::<Vec<_>>();
+    let hashes=candidates.iter().map(|c|canonical_sha1(&c.sha1)).collect::<Vec<_>>();
+    let cover=terms.iter().map(|t| if q.is_empty(){0.}else{t.intersection(&q).count() as f64/q.len() as f64}).collect::<Vec<_>>();
+    let best_coverage=cover.iter().copied().fold(0.,f64::max);
+    let mut chosen=Vec::<usize>::new();
+    let mut seen_terms=HashSet::<String>::new();
+    for _ in 0..MAX_IMPORT {
+        let mut best=None::<(usize,f64)>;
+        for (i,c) in candidates.iter().enumerate(){
+            if chosen.contains(&i){continue;}
+            // If there is meaningful title evidence, do not import an
+            // explicitly nonmatching title just to reach three. The user
+            // can still inspect and choose any upstream result.
+            if best_coverage>0. && (cover[i]==0.||cover[i]+0.5<best_coverage){continue;}
+            let mut similarity=0.;
+            let mut duplicate=false;
+            for &j in &chosen {
+                if c.sha1==candidates[j].sha1||(hashes[i].is_some()&&hashes[i]==hashes[j]) {
+                    duplicate=true;break;
+                }
+                let (sim,near)=title_similarity(&terms[i],&terms[j],&q);
+                if near{duplicate=true;break;}
+                similarity=f64::max(similarity,sim);
+            }
+            if duplicate{continue;}
+            let rank=1.-i as f64/candidates.len().saturating_sub(1).max(1) as f64;
+            // Prefer a useful minimum dimension, not the largest file or
+            // raw byte size. Saturate at full-HD short-side resolution.
+            let resolution=(c.width.min(c.height) as f64/1080.).clamp(0.,1.);
+            let distinct=terms[i].difference(&q).collect::<Vec<_>>();
+            let novelty=if chosen.is_empty()||distinct.is_empty(){0.}else{
+                distinct.iter().filter(|w|!seen_terms.contains(**w)).count() as f64/distinct.len() as f64
+            };
+            let base=if best_coverage>0. {
+                0.65*cover[i]+0.24*rank+0.11*resolution
+            }else{
+                // Opaque/local-language titles may carry no lexical
+                // evidence. Preserve upstream rank as the dominant fallback.
+                0.85*rank+0.15*resolution
+            };
+            let score=base+0.10*novelty-0.20*similarity;
+            if best.is_none_or(|(_,v)|score>v+1e-9){best=Some((i,score));}
+        }
+        let Some((i,_))=best else{break;};
+        chosen.push(i);
+        seen_terms.extend(terms[i].iter().cloned());
+    }
+    chosen.into_iter().map(|i|candidates[i].id.clone()).collect()
+}
 pub(crate) async fn read_bounded(mut r: Response, limit: usize) -> Result<Vec<u8>, String> {
     if !r.status().is_success() {
         return Err(format!(
@@ -771,7 +904,8 @@ pub async fn search(
         .query_pairs_mut()
         .append_pair("type", "video")
         .append_pair("search", &query);
-    let result = json!({"search_id":id,"candidates":candidates,"discovery":discovery,"reference_links":{"youtube":youtube.as_str(),"commons_video":commons_video.as_str()}});
+    let recommended_ids = recommended_ids(&query, &candidates);
+    let result = json!({"search_id":id,"candidates":candidates,"recommended_ids":recommended_ids,"discovery":discovery,"reference_links":{"youtube":youtube.as_str(),"commons_video":commons_video.as_str()}});
     *a.sources.search.lock().await = Some(Search {
         id,
         project_id: req.project_id,
@@ -1250,6 +1384,67 @@ mod tests {
     }
     const URL: &str = "https://upload.wikimedia.org/wikipedia/commons/a/ab/Fixture.png?tracking=1";
     const LICENSE: &str = "https://creativecommons.org/licenses/by/4.0/";
+    fn named_page(id:u64,title:&str,hash:&str,w:u64,h:u64)->Value {
+        let mut p=page(id,"CC BY 4.0",LICENSE,URL);
+        p["title"]=json!(format!("File:{title}.png"));
+        p["imageinfo"][0]["sha1"]=json!(hash);
+        p["imageinfo"][0]["width"]=json!(w);
+        p["imageinfo"][0]["height"]=json!(h);
+        p
+    }
+    #[test]
+    fn recommendations_use_real_ids_and_avoid_redundant_or_off_topic_defaults(){
+        let h=|n:u64|format!("{n:040x}");
+        let pages=vec![
+            named_page(1,"Actor studio portrait",&h(1),1600,1200),
+            named_page(2,"Kerala monsoon waterfalls Athirappilly",&h(2),160,100),
+            named_page(3,"Kerala monsoon waterfalls Athirappilly cropped 2025",&h(3),1800,1200),
+            named_page(4,"Kerala monsoon waterfalls lush river duplicate",&h(3),1800,1200),
+            named_page(5,"Kerala monsoon waterfalls Vazhachal rocky stream",&h(5),1200,1600),
+            named_page(6,"Kerala monsoon waterfalls Meenmutty rainforest",&h(6),1440,1800),
+            named_page(7,"Kerala monsoon waterfalls Athirappilly copy 2",&h(7),1200,1200),
+        ];
+        let candidates=parse_candidates(&json!({"query":{"pages":pages}}));
+        let ids=recommended_ids("Kerala monsoon waterfalls",&candidates);
+        assert_eq!(ids.len(),3);
+        assert_eq!(ids,recommended_ids("Kerala monsoon waterfalls",&candidates));
+        let names=ids.iter().map(|id|candidates.iter().find(|c|c.id==*id).unwrap().source.source_id.as_str()).collect::<Vec<_>>();
+        assert_eq!(names,["commons:3","commons:5","commons:6"]);
+        // Complete result set stays available for explicit manual review.
+        assert_eq!(candidates.len(),7);
+        assert_eq!(candidates[0].source.source_id,"commons:1");
+    }
+    #[test]
+    fn recommendations_canonical_sha1_and_sparse_title_evidence(){
+        let hex="a9993e364706816aba3e25717850c26c9cd0d89d";
+        let base36="jt72fo5t4yobf0qugwuczbwj07max7h";
+        assert_eq!(canonical_sha1(hex),canonical_sha1(base36));
+        let v=json!({"query":{"pages":[
+           named_page(1,"Hidden archive 2024",hex,900,900),
+           named_page(2,"Different archival title",base36,900,900),
+           named_page(3,"Landscape postcard","0000000000000000000000000000000000000003",900,900)
+        ]}});
+        let candidates=parse_candidates(&v);
+        let ids=recommended_ids("東京",&candidates);
+        assert_eq!(ids,vec![candidates[0].id.clone(),candidates[2].id.clone()]);
+        assert!(recommended_ids("topic",&[]).is_empty());
+        let terms=title_terms("KTM 390 Adventure X",None);
+        assert!(terms.contains("390"));
+        assert!(!title_terms("KTM 390 Adventure 2025 cropped",Some(&terms)).contains("2025"));
+    }
+    #[test]
+    fn recommendations_do_not_confuse_generic_query_words_with_duplicate_subjects(){
+        let h=|n:u64|format!("{n:040x}");
+        let candidates=parse_candidates(&json!({"query":{"pages":[
+            named_page(1,"Kerala waterfall",&h(1),1000,1000),
+            named_page(2,"Kerala waterfall Athirappilly",&h(2),1000,1000),
+            named_page(3,"Kerala waterfall Vazhachal",&h(3),1000,1000),
+            named_page(4,"Actor studio portrait",&h(4),1800,1800)
+        ]}}));
+        let ids=recommended_ids("Kerala waterfall",&candidates);
+        assert_eq!(ids.len(),3);
+        assert!(!ids.contains(&candidates[3].id));
+    }
     #[test]
     fn metadata_is_fail_closed_and_sorted() {
         let mut restricted = page(1, "CC BY 4.0", LICENSE, URL);
@@ -1542,6 +1737,7 @@ mod tests {
         let Json(results) = search(State(a.clone()), HeaderMap::new(), Json(search_req()))
             .await
             .unwrap();
+        assert_eq!(results["recommended_ids"],json!([results["candidates"][0]["id"].as_str().unwrap()]));
         let req = || ImportRequest {
             search_id: results["search_id"].as_str().unwrap().into(),
             ids: vec![results["candidates"][0]["id"].as_str().unwrap().into()],

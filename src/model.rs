@@ -685,6 +685,53 @@ pub fn match_visual(scene: &Scene, assets: &[Asset], fallback: usize) -> Option<
     }
     Some(best.1)
 }
+/// A local sourced-photo showcase follows the explicitly supplied topic and
+/// ordered visual inventory, not inferred facts or the unverified file labels.
+fn scoped_photo_title(brief:&str)->String{
+    let compact=brief.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut title=compact.trim();
+    let lower=title.to_ascii_lowercase();
+    for prefix in ["topic:","photo montage of ","photo showcase of ","montage of ","showcase of ","show me "]{
+        if lower.starts_with(prefix){title=title[prefix.len()..].trim();break;}
+    }
+    let lower=title.to_ascii_lowercase();
+    if ["make ","create ","generate ","produce ","prepare ","edit "].iter().any(|p|lower.starts_with(p)){
+        if let Some((at,len))=[" about "," featuring "," showcasing "," of "].iter()
+            .filter_map(|p|lower.find(p).map(|i|(i,p.len()))).min_by_key(|(at,_)|*at){
+            title=title[at+len..].trim();
+        }
+    }
+    let title=title.trim_matches(|c:char|c.is_whitespace()||matches!(c,'.'|'!'|'?'|':'|';'|'“'|'”'|'"'));
+    if title.is_empty(){return "Selected photos".into();}
+    let mut clipped=title.chars().take(72).collect::<String>();
+    if title.chars().count()>72 {
+        if let Some(last)=clipped.rfind(char::is_whitespace){if last>30{clipped.truncate(last);}}
+    }
+    clipped.trim().to_owned()
+}
+/// The selected photo aliases are exact and exhaust the scoped inventory
+/// before any reuse. Reuse is non-adjacent when multiple distinct photos
+/// exist; the sole photo gets one continuous scene, not duplicate cuts.
+pub fn scoped_photo_plan(brief:&str,duration:f64,photo_count:usize)->Plan{
+    debug_assert!(photo_count>0);
+    let title=scoped_photo_title(brief);
+    let count=if photo_count<=1{1}else{((duration/4.5).round()as usize).clamp(3,8).max(photo_count)};
+    let scenes=(0..count).map(|k|{
+        let mut creative=Creative{
+            visual:format!("asset_{}",k%photo_count.max(1)+1),
+            presentation:ScenePresentation::Clean,
+            theme:"ink".into(),
+            layout:"editorial".into(),
+            accent:"#e7c79a".into(),
+            motion:"none".into(),
+            ..Creative::default()
+        };
+        creative.effects.fit="contain".into();
+        creative.effects.frame=false;
+        Scene{headline:if k==0{title.clone()}else{String::new()},detail:String::new(),creative}
+    }).collect();
+    Plan{title,scenes}
+}
 pub fn rule_plan(brief: &str) -> Plan {
     rule_plan_with_defaults(brief, false)
 }
@@ -793,6 +840,34 @@ fn rule_plan_with_defaults(brief: &str, footage_first: bool) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scoped_photo_plan_uses_all_aliases_without_placeholder_copy(){
+        for n in 1..=3{
+            for duration in [5.,15.,30.,45.,60.]{
+                let plan=scoped_photo_plan("Create a video about Kerala waterfalls",duration,n);
+                assert_eq!(plan.title,"Kerala waterfalls");
+                assert_eq!(plan.scenes[0].headline,plan.title);
+                let alias=plan.scenes.iter().map(|s|s.creative.visual.clone()).collect::<Vec<_>>();
+                assert_eq!(alias.iter().collect::<std::collections::HashSet<_>>().len(),n);
+                if n>1{assert!(alias.windows(2).all(|p|p[0]!=p[1]));}else{assert_eq!(alias.len(),1);}
+                for (k,s) in plan.scenes.iter().enumerate(){
+                    assert!(s.detail.is_empty()&&s.creative.sticker.is_empty()&&s.creative.graphic.is_none()&&s.creative.diagram.is_none());
+                    if k>0{assert!(s.headline.is_empty());}
+                    assert_eq!(s.creative.presentation,ScenePresentation::Clean);
+                    assert_eq!(s.creative.effects.fit,"contain");
+                    assert!(!s.creative.effects.frame);
+                    s.creative.validate(n).unwrap();
+                }
+                let total=(duration*30.)as u32;
+                let spans=scene_spans(&plan,total);
+                assert_eq!(spans[0].0,0);
+                assert!(spans.windows(2).all(|p|p[0].0+p[0].1==p[1].0));
+                assert_eq!(spans.last().map(|(s,n)|s+n),Some(total));
+            }
+        }
+        let topic="കേരളത്തിലെ വെള്ളച്ചാട്ടങ്ങൾ";
+        assert_eq!(scoped_photo_plan(topic,15.,2).title,topic);
+    }
     #[test]
     fn native_landscape_format_preserves_default_and_restricts_legacy() {
         let portrait = Project::default();

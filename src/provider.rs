@@ -1,4 +1,4 @@
-use crate::model::{Asset, Plan, rule_plan, rule_plan_for_cinema};
+use crate::model::{Asset, Plan, rule_plan, rule_plan_for_cinema, scoped_photo_plan};
 use serde_json::{Value, json};
 use std::{env, time::Duration};
 use tokio::{process::Command, time::timeout};
@@ -19,6 +19,13 @@ pub fn creative_prompt(
         json!({"brief":brief,"duration_seconds":duration,"visual_inventory":inventory})
     )
 }
+/// Only a local, explicit sourced all-image inventory opts in. Unscoped
+/// imports, mixed image/video sources and external providers retain their
+/// previous planning paths.
+pub fn is_scoped_photo_montage(provider:&str,require_visual:bool,visuals:&[Asset])->bool{
+    provider=="local"&&require_visual&&!visuals.is_empty()
+        &&visuals.iter().all(|a|a.kind=="image"&&a.source.is_some())
+}
 pub async fn plan(
     brief: &str,
     provider: &str,
@@ -33,6 +40,10 @@ pub async fn plan(
         prompt.push_str("\nThe user has explicitly selected these sourced visual assets. Use at least one inventory alias (asset_1 etc.) or auto in your plan; preserve original shapes only where helpful.");
     }
     if provider == "local" {
+        if is_scoped_photo_montage(provider,require_visual,visuals){
+            return Ok((scoped_photo_plan(brief,duration,visuals.len()),
+                "Local sourced-photo montage (no inferred facts or external model)".into()));
+        }
         let plan = if local_cinema {
             rule_plan_for_cinema(brief)
         } else {
@@ -152,6 +163,35 @@ pub fn parse_plan(raw: &str) -> Result<Plan, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn scoped_photo_montage_only_uses_explicit_local_sourced_images(){
+        use crate::sources::Provenance;
+        let image=Asset{id:"one".into(),name:"untrusted description.jpg".into(),url:"/media/one.jpg".into(),
+            kind:"image".into(),duration:0.,source:Some(Provenance{
+                source_id:"fixture".into(),title:"Photo label".into(),author:"Fixture author".into(),
+                page:"https://example.invalid/photo".into(),license:"CC0".into(),
+                license_url:"https://creativecommons.org/publicdomain/zero/1.0/".into(),
+            }),voiceover:None,efhub_capture:None};
+        let mut video=image.clone();video.kind="video".into();video.id="two".into();video.duration=10.;
+        let mut unscoped=image.clone();unscoped.source=None;
+        let photos=[image.clone()];
+        assert!(is_scoped_photo_montage("local",true,&photos));
+        assert!(!is_scoped_photo_montage("local",false,&photos));
+        assert!(!is_scoped_photo_montage("local",true,&[image.clone(),video.clone()]));
+        assert!(!is_scoped_photo_montage("local",true,&[unscoped]));
+        assert!(!is_scoped_photo_montage("freellm",true,&photos));
+        let (new,used)=plan("Kerala scenery","local",15.,&photos,false,true,true).await.unwrap();
+        assert!(used.contains("sourced-photo"));
+        assert_eq!(new.scenes.len(),1);assert_eq!(new.scenes[0].creative.visual,"asset_1");
+        assert_eq!(new.title,"Kerala scenery");
+        assert!(!new.title.contains("untrusted"));
+        let (unscoped_plan,used)=plan("Kerala scenery","local",15.,&photos,false,false,false).await.unwrap();
+        assert_eq!(used,"Local rule planner (no model)");
+        assert_eq!(unscoped_plan.scenes.len(),5);
+        let (legacy,used)=plan("Kerala scenery","local",15.,&[image,video],false,true,true).await.unwrap();
+        assert_eq!(used,"Local rule planner (no model)");
+        assert_eq!(legacy.scenes.len(),5);
+    }
     #[test]
     fn inventory_privacy_and_creative_validation() {
         let a = Asset {

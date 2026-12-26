@@ -23,15 +23,26 @@ function renderCredits(){
  }
  refs.credits.hidden=!refs.credits.children.length;
 }
+// Commons recommendations are server metadata hints, never import URLs.
+// A missing/invalid list cannot silently become the first three results.
+export function selectedSourceDefaults(response,provider){
+ const candidates=Array.isArray(response?.candidates)?response.candidates:[];
+ const known=new Set(candidates.map(c=>c?.id).filter(id=>typeof id==='string'&&id));
+ if(provider==='stock-video')return [...known].slice(0,3);
+ const recommended=Array.isArray(response?.recommended_ids)?response.recommended_ids:[];
+ return [...new Set(recommended.filter(id=>typeof id==='string'&&known.has(id)))].slice(0,3);
+}
 function renderCandidates(){
  refs.results.replaceChildren();
  const candidates=state?.response.candidates||[];
+ const recommended=new Set(selectedSourceDefaults(state?.response,state?.provider));
  for(const c of candidates){
   const row=htmlTag('label','','source-result'),check=document.createElement('input');
-  check.type='checkbox';check.value=c.id;check.checked=refs.results.children.length<3;
+  check.type='checkbox';check.value=c.id;check.checked=recommended.has(c.id);
   check.addEventListener('change',()=>{if(refs.results.querySelectorAll('input:checked').length>3){check.checked=false;status('Choose up to three sources.',true)}renderButtons()});
   const content=htmlTag('div');
   content.append(htmlTag('strong',c.source.title),htmlTag('span',`${c.source.author||'Creator unspecified'} · ${c.width}×${c.height} · ${Number.isFinite(c.duration)?`${c.duration}s · silent stock MP4`:`${(c.bytes/1024/1024).toFixed(1)} MB`}`));
+  if(state?.provider==='sources'&&recommended.has(c.id))content.append(htmlTag('span','Suggested by title metadata · review the actual source'));
   const links=htmlTag('div','','source-links');links.append(link(c.source.license,c.source.license_url),link('Inspect source',c.source.page));content.append(links);row.append(check,content);refs.results.append(row);
  }
  refs.reference.replaceChildren();
@@ -48,15 +59,16 @@ async function search(auto=false){
   if(current().projectId!==project_id||current().project?.revision!==revision)throw Error('Project changed; search again');
   state={key:`${project_id}:${revision}`,response,query:q,provider};renderCandidates();
   if(!response.candidates.length){status('No eligible visuals found within the bounded search. Try a broader topic or inspect reference links.');return}
-  status(`${response.candidates.length} eligible visual results (${response.discovery||(provider==='stock-video'?'Pexels':'Wikimedia Commons')}). Review metadata and source links or import the first three automatically.`);
-  if(auto)await importSelected(true);
+  const suggested=selectedSourceDefaults(response,provider);
+  status(`${response.candidates.length} eligible visual results (${response.discovery||(provider==='stock-video'?'Pexels':'Wikimedia Commons')}). ${provider==='stock-video'?'Review the first three stock clips.':suggested.length?`Suggested ${suggested.length} distinct title-metadata matches; review source links. This is not visual recognition.`:'No valid suggestions; choose sources manually.'}`);
+  if(auto&&suggested.length)await importSelected(true);
  }catch(e){status(e.message,true)}
  finally{setBusy(false)}
 }
 async function importSelected(generate=false){
  const snap=state;
  if(!snap||snap.key!==key)throw Error('Search again before importing');
- const ids=[...refs.results.querySelectorAll('input:checked')].slice(0,3).map(x=>x.value);
+ const ids=generate?selectedSourceDefaults(snap.response,snap.provider):[...refs.results.querySelectorAll('input:checked')].slice(0,3).map(x=>x.value);
  if(!ids.length)return;
  setBusy(true);status('Downloading and verifying selected original media…');
  try{
@@ -82,7 +94,7 @@ export function initSources(options){
  document.querySelector('.assets>.pills').append(button);
  const dialog=document.createElement('dialog');dialog.id='webSourceDialog';
  // Static markup only; all external metadata uses textContent.
- dialog.innerHTML=`<h2>Find visuals for a topic</h2><p class="muted">Only the public topic below is sent to the selected source. No project files or filenames are sent. Wikimedia Commons may use Openverse for discovery; optional Pexels returns bounded silent stock videos. The Pexels key is server-side only. YouTube links remain references only.</p><label for="sourceProvider">Source <select id="sourceProvider"><option value="commons">Wikimedia Commons images / Openverse</option><option value="pexels">Pexels silent stock videos (server API key)</option></select></label><p><a href="https://www.pexels.com" target="_blank" rel="noopener noreferrer">Stock footage provided by Pexels</a></p><label for="sourceTopic">Search topic</label><input id="sourceTopic" maxlength="160" placeholder="e.g. monsoon waterfalls in Kerala"><div class="source-actions"><button id="sourceSearch" type="button">Search &amp; review</button><button id="sourceAuto" class="primary" type="button">Find + generate edit</button></div><p class="muted">Find + generate automatically imports up to 3 eligible visuals, uses this topic as the creative brief, and replaces the current timeline (undo available). Check licenses/source pages before publishing; exported source credits must accompany the video.</p><div id="sourceStatus" role="status"></div><div id="sourceResults" class="source-results"></div><div id="sourceReferences" class="source-links" hidden></div><h3>Imported source credits</h3><ul id="sourceCredits" class="source-credits"></ul><div class="source-actions"><button id="sourceCopy" type="button">Save credits</button><button id="sourceClose" type="button">Close</button><button class="primary" id="sourceImport" type="button" disabled>Import selected</button></div>`;
+ dialog.innerHTML=`<h2>Find visuals for a topic</h2><p class="muted">Only the public topic below is sent to the selected source. No project files or filenames are sent. Wikimedia Commons may use Openverse for discovery; optional Pexels returns bounded silent stock videos. The Pexels key is server-side only. YouTube links remain references only.</p><label for="sourceProvider">Source <select id="sourceProvider"><option value="commons">Wikimedia Commons images / Openverse</option><option value="pexels">Pexels silent stock videos (server API key)</option></select></label><p><a href="https://www.pexels.com" target="_blank" rel="noopener noreferrer">Stock footage provided by Pexels</a></p><label for="sourceTopic">Search topic</label><input id="sourceTopic" maxlength="160" placeholder="e.g. monsoon waterfalls in Kerala"><div class="source-actions"><button id="sourceSearch" type="button">Search &amp; review</button><button id="sourceAuto" class="primary" type="button">Find + generate edit</button></div><p class="muted">Find + generate automatically imports up to 3 eligible visuals (Commons uses distinct title-metadata suggestions, not visual recognition; Pexels uses its existing search order), uses this topic as the creative brief, and replaces the current timeline (undo available). Check licenses/source pages before publishing; exported source credits must accompany the video.</p><div id="sourceStatus" role="status"></div><div id="sourceResults" class="source-results"></div><div id="sourceReferences" class="source-links" hidden></div><h3>Imported source credits</h3><ul id="sourceCredits" class="source-credits"></ul><div class="source-actions"><button id="sourceCopy" type="button">Save credits</button><button id="sourceClose" type="button">Close</button><button class="primary" id="sourceImport" type="button" disabled>Import selected</button></div>`;
  document.body.append(dialog);
  const creditLink=htmlTag('a','↓ Source credits');creditLink.id='sourceExportLink';creditLink.hidden=true;creditLink.download='edit-genjutsu-source-credits.txt';$('resultLink').after(creditLink);
  refs={button,dialog,query:$('sourceTopic'),provider:$('sourceProvider'),search:$('sourceSearch'),auto:$('sourceAuto'),status:$('sourceStatus'),results:$('sourceResults'),reference:$('sourceReferences'),credits:$('sourceCredits'),copy:$('sourceCopy'),close:$('sourceClose'),import:$('sourceImport'),creditLink};
