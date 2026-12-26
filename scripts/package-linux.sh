@@ -31,6 +31,8 @@ install -m 755 "$target_root/release/edit-genjutsu" "$stage/$name/edit-genjutsu"
 install -m 755 run.sh "$stage/$name/run.sh"
 mkdir -p "$stage/$name/scripts"
 install -m 755 scripts/headless-export.py "$stage/$name/scripts/headless-export.py"
+install -m 755 scripts/efhub-capture.py "$stage/$name/scripts/efhub-capture.py"
+install -m 755 scripts/efhub-browser-research.py "$stage/$name/scripts/efhub-browser-research.py"
 install -m 644 README.md LICENSE "$stage/$name/"
 cp -R docs "$stage/$name/docs"
 command -v python3 >/dev/null || { echo "Python 3 is needed on the build computer to collect third-party notices." >&2; exit 1; }

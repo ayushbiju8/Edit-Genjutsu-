@@ -242,6 +242,7 @@ mod tests {
             duration,
             source: None,
             voiceover: None,
+            efhub_capture: None,
         }
     }
     #[test]

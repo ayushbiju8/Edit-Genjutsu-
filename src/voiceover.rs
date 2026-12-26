@@ -561,6 +561,7 @@ pub async fn generate(
         duration: provenance.padded_samples as f64 / provenance.sample_rate as f64,
         source: None,
         voiceover: Some(provenance),
+        efhub_capture: None,
     };
     let mut clip = Clip::new(
         "Voice",
@@ -812,6 +813,7 @@ pub async fn narrate_scenes(
             duration: provenance.padded_samples as f64 / provenance.sample_rate as f64,
             source: None,
             voiceover: Some(provenance),
+            efhub_capture: None,
         };
         let mut clip = Clip::new(
             "Voice",

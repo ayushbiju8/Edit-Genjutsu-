@@ -179,3 +179,8 @@
 .sports-reference-research textarea{width:100%;min-height:48px;font:11px/1.4 system-ui}
 .sports-reference-research label{font-weight:700;color:#ded0fc}
 .sports-reference-research p{margin:0;font-size:10px;line-height:1.35}
+.sports-reference-capture{margin:8px 0;padding:8px;border:1px solid #594476;border-radius:6px}
+.sports-reference-capture h3{margin:0;font-size:13px}
+#sportsCaptureChoices{max-height:116px;overflow:auto}
+#sportsCaptureChoices label{margin:3px 0}
+#sportsCaptureStatus{white-space:normal;overflow-wrap:anywhere}

@@ -17,6 +17,8 @@ pub struct Asset {
     pub source: Option<crate::sources::Provenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voiceover: Option<crate::voiceover::Provenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efhub_capture: Option<crate::efhub_capture::Provenance>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Clip {
@@ -167,6 +169,8 @@ pub struct Project {
     pub brief: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sports_dataset: Option<crate::sports::SportsDataset>,
+    #[serde(default,skip_serializing_if="crate::sports_build::BuildMode::is_base")]
+    pub sports_build_mode:crate::sports_build::BuildMode,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub sports_media: std::collections::BTreeMap<String, String>,
     pub assets: Vec<Asset>,
@@ -183,6 +187,7 @@ impl Default for Project {
             height: 1920,
             brief: "".into(),
             sports_dataset: None,
+            sports_build_mode:Default::default(),
             sports_media: Default::default(),
             assets: vec![],
             clips: vec![],
@@ -221,6 +226,8 @@ pub enum Command {
         brief: String,
         dataset: crate::sports::SportsDataset,
         #[serde(default)]
+        mode:crate::sports_build::BuildMode,
+        #[serde(default)]
         media: std::collections::BTreeMap<String, String>,
     },
     AddAsset {
@@ -236,12 +243,15 @@ impl Project {
             return Err("Unsupported project format".into());
         }
         if let Some(dataset) = &self.sports_dataset {
-            dataset.validate()?;
-            crate::sports::validate_media(dataset, &self.sports_media, &self.assets)?;
-        } else if !self.sports_media.is_empty() {
+            dataset.validate_mode(self.sports_build_mode)?;
+            crate::sports::validate_media_mode(dataset, &self.sports_media, &self.assets,self.sports_build_mode)?;
+        } else if !self.sports_media.is_empty() || !self.sports_build_mode.is_base() {
             return Err("Sports media mapping requires its supplied dataset".into());
         }
         for asset in &self.assets {
+            if let Some(capture) = &asset.efhub_capture {
+                capture.validate_asset(asset)?;
+            }
             if let Some(v) = &asset.voiceover {
                 if asset.kind != "audio"
                     || asset.source.is_some()
@@ -455,6 +465,7 @@ impl Project {
                 p.duration = duration;
                 p.brief = brief;
                 p.sports_dataset = None;
+                p.sports_build_mode=Default::default();
                 p.sports_media.clear();
                 p.clips.clear()
             }
@@ -463,12 +474,14 @@ impl Project {
                 duration,
                 brief,
                 dataset,
+                mode,
                 media,
             } => {
                 p.title = title;
                 p.duration = duration;
                 p.brief = brief;
                 p.sports_dataset = Some(dataset);
+                p.sports_build_mode=mode;
                 p.sports_media = media;
                 p.clips.clear();
             }
@@ -862,6 +875,7 @@ mod tests {
             duration: 0.,
             source: None,
             voiceover: None,
+            efhub_capture: None,
         };
         let assets = vec![a("forest.jpg"), a("ocean-wave.jpg")];
         let mut scene = rule_plan("Ocean waves. Second. Third.").scenes.remove(0);

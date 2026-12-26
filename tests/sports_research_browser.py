@@ -68,7 +68,7 @@ with tempfile.TemporaryDirectory(prefix="eg-sports-research-") as tmp:
             assert len(requests)==1
             # Explicit Apply selects the dataset, but no generation occurs yet.
             page.locator("#sportsApplyDataset").click()
-            assert "1 cards" in page.locator("#sportsDatasetButton").text_content()
+            assert "1 base cards" in page.locator("#sportsDatasetButton").text_content()
             assert state()["project"]==initial["project"],"Apply is not Generate"
             page.locator("#brief").fill("Synthetic factual template test")
             page.locator("#run").click()

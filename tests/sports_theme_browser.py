@@ -11,6 +11,11 @@ BIN=os.environ.get("EG_TEST_BINARY",str(ROOT/"target/release/edit-genjutsu"))
 PORT=int(os.environ.get("EG_TEST_PORT","17971"));BASE=f"http://127.0.0.1:{PORT}"
 fixture=pathlib.Path(os.environ.get("EG_SPORTS_FIXTURE",str(ROOT/"tests/fixtures/sports_synthetic.json")))
 dataset=json.loads(fixture.read_text())
+smart=bool(dataset.get("trained_builds"))
+if smart:
+ for v in dataset["trained_builds"].values():
+  for key in ["level","max_level","manager_name","manager_playstyle","manager_rating","skill_fx_on","condition","stamina_percent","capture_sha256"]:v.setdefault(key,None)
+  v.setdefault("stat_bonuses",{});v.setdefault("manager_proficiencies",{});v.setdefault("boosters",[])
 with tempfile.TemporaryDirectory(prefix="eg-sports-theme-") as tmp:
     root=pathlib.Path(tmp);data=root/"data";capture=root/"original-full-context.png"
     colors=[(220,38,45),(30,180,72),(44,80,225),(234,193,32)]
@@ -48,7 +53,7 @@ with tempfile.TemporaryDirectory(prefix="eg-sports-theme-") as tmp:
             asset=project()["assets"][0];first=dataset["cards"][0]
             page.locator("#localDesign").select_option("sports");page.wait_for_selector("#sportsDatasetDialog[open]")
             assert page.locator("#duration").input_value()=="45"
-            page.locator("#sportsDatasetFile").set_input_files(str(fixture));page.wait_for_function("document.querySelectorAll('#sportsMediaMap select').length>0")
+            page.locator("#sportsDatasetFile").set_input_files({"name":"dataset.json","mimeType":"application/json","buffer":json.dumps(dataset).encode()});page.wait_for_function("document.querySelectorAll('#sportsMediaMap select').length>0")
             page.locator(f'select[data-sports-player="{first["efhub_id"]}"]').select_option(asset["id"])
             page.locator("#sportsApplyDataset").click()
             assert "Confirm" in page.locator("#sportsDatasetStatus").text_content() and page.locator("#sportsDatasetDialog").evaluate("d=>d.open")
@@ -63,7 +68,7 @@ with tempfile.TemporaryDirectory(prefix="eg-sports-theme-") as tmp:
             page.locator("#duration").evaluate("(e,v)=>{if(!Array.from(e.options).some(o=>o.value===String(v)))e.add(new Option(v+' sec',String(v)));e.value=String(v)}",duration)
             before=seq();page.locator("#run").click();st,events=wait_idle(before)
             assert not any(e["phase"]=="failed" for e in events),events[-4:]
-            p=st["project"];assert p["sports_dataset"]==dataset and p["sports_media"]=={first["efhub_id"]:asset["id"]}
+            p=st["project"];assert p.get("sports_build_mode","base")==("smart" if smart else "base");assert p["sports_dataset"]==dataset and p["sports_media"]=={first["efhub_id"]:asset["id"]}
             scenes=sorted((c for c in p["clips"] if c["track"]=="Scenes"),key=lambda c:c["start"])
             assert len(scenes)==n and all(c["presentation"]=="clean" and c["narration"] for c in scenes)
             assert abs(scenes[-1]["start"]+scenes[-1]["duration"]-duration)<1e-7
@@ -76,8 +81,8 @@ with tempfile.TemporaryDirectory(prefix="eg-sports-theme-") as tmp:
             assert len([e for e in events if e["worker"]=="Motion" and e["phase"]=="committed" and e.get("target")])==len(graphics)
             role_stats=[c for c in graphics if c["text"]==first["name"]+" · Stats"][0]
             header=[c for c in graphics if c["text"]==first["name"]+" · Full capture frame"][0]
-            assert str(first["base_ovr"]) in [q["text"] for q in header["diagram"]["primitives"]]
-            assert role_stats["diagram"]["primitives"][0]["text"].startswith("BASE ATTRIBUTES")
+            assert str(dataset["trained_builds"][first["efhub_id"]]["display_ovr"] if smart else first["base_ovr"]) in [q["text"] for q in header["diagram"]["primitives"]]
+            assert role_stats["diagram"]["primitives"][0]["text"].startswith("SMART ATTRIBUTES" if smart else "BASE ATTRIBUTES")
             # Editable native user data layer, undo exactly restores snapshot.
             page.wait_for_selector(f'.clip[data-id="{role_stats["id"]}"]')
             page.locator(f'.clip[data-id="{role_stats["id"]}"]').click()
@@ -109,7 +114,7 @@ with tempfile.TemporaryDirectory(prefix="eg-sports-theme-") as tmp:
             video=data/result["url"].lstrip("/");assert video.is_file() and result["frames"]==duration*30
             assert result["credits_url"]
             credits=(data/result["credits_url"].lstrip("/")).read_text()
-            assert all(c["url"] in credits for c in dataset["cards"]) and "boosters off" in credits.lower() and "User explicitly mapped local full" in credits
+            assert all(c["url"] in credits for c in dataset["cards"]) and ("selected overlay: observed smart" if smart else "boosters off") in credits.lower() and "User explicitly mapped local full" in credits
             frame=round(sample_time*30);png=root/"decoded.png"
             subprocess.run(["ffmpeg","-v","error","-i",str(video),"-vf",f"select=eq(n\\,{frame})","-frames:v","1","-threads","1","-y",str(png)],check=True)
             decoded=Image.open(png).convert("RGB");assert decoded.size==(720,1280)
@@ -121,12 +126,14 @@ with tempfile.TemporaryDirectory(prefix="eg-sports-theme-") as tmp:
                 preview(scenes[-1]["start"]+scenes[-1]["duration"]*.8).save(out/"conditional_role_matrix_preview.png")
             # Unsupported/mismatched data rejected before existing project changes.
             old=project()
-            payload={"brief":"sports","provider":"local","local_design":"sports","duration":duration,"sports_dataset":copy.deepcopy(dataset)}
-            for change in ["stat","source","map","confirm"]:
+            payload={"brief":"sports","provider":"local","local_design":"sports","duration":duration,"sports_dataset":copy.deepcopy(dataset),"sports_build_mode":"smart" if smart else "base"}
+            for change in ["stat","source","map","confirm"]+(["incomplete_smart","bad_points"] if smart else []):
                 bad=copy.deepcopy(payload)
                 if change=="stat":bad["sports_dataset"]["cards"][0]["speed"]=121
                 elif change=="source":bad["sports_dataset"]["cards"][0]["url"]="https://invalid.example/player"
                 elif change=="map":bad["sports_media"]={"999999":asset["id"]};bad["sports_media_confirmed"]=True
+                elif change=="incomplete_smart":bad["sports_dataset"]["trained_builds"].pop(first["efhub_id"])
+                elif change=="bad_points":bad["sports_dataset"]["trained_builds"][first["efhub_id"]]["points_used"]-=1
                 else:bad["sports_media"]={first["efhub_id"]:asset["id"]}
                 try:req("/api/generate",bad);raise AssertionError("invalid sports input was accepted")
                 except urllib.error.HTTPError as e:assert e.code==400,e.code

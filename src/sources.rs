@@ -826,7 +826,7 @@ fn image_format(ext: &str) -> &str {
         _ => "invalid",
     }
 }
-async fn validate_image(path: &Path, ext: &str) -> Result<(), String> {
+pub(crate) async fn validate_image(path: &Path, ext: &str) -> Result<(), String> {
     // Force still-image demuxers only; no playlists, SVG or network protocols.
     let fmt = image_format(ext);
     let mut p = Command::new("ffprobe");
@@ -1027,7 +1027,13 @@ pub async fn import(
         let i = a.inner.lock().await;
         exact_context(&i, &headers, &req.project_id, req.revision)?;
         web_idle(&a, &i)?;
-        if i.p.assets.iter().filter(|x| x.source.is_some()).count() + chosen.len() > MAX_WEB_ASSETS
+        if i.p
+            .assets
+            .iter()
+            .filter(|x| x.source.is_some() || x.efhub_capture.is_some())
+            .count()
+            + chosen.len()
+            > MAX_WEB_ASSETS
             || i.p
                 .assets
                 .iter()
@@ -1101,6 +1107,7 @@ pub async fn import(
             duration: 0.,
             source: Some(d.source),
             voiceover: None,
+            efhub_capture: None,
         });
     }
     let mut i = a.inner.lock().await;
@@ -1191,6 +1198,10 @@ pub fn credits(project: &Project) -> Option<String> {
         if !used.contains(asset.id.as_str()) {
             continue;
         }
+        if let Some(c) = &asset.efhub_capture {
+            count += 1;
+            out.push_str(&format!("{}\nFull public viewport reference: {}\n{}; observed OVR {} {}, {} {} (bonus {}).\nCapture SHA-256: {}\nNo artwork reuse license verified. Review publication rights and compare displayed condition to selected overlay.\n\n",asset.name,c.source_url,c.label(),c.display_ovr,c.display_role,c.display_stat_label,c.display_stat_value,c.display_stat_bonus,c.sha256));
+        }
         if let Some(s) = &asset.source {
             count += 1;
             out.push_str(&format!(
@@ -1209,9 +1220,9 @@ pub fn credits(project: &Project) -> Option<String> {
     }
     if let Some(dataset) = &project.sports_dataset {
         count += 1;
-        out.push_str(&dataset.credits());
+        out.push_str(&dataset.credits(project.sports_build_mode));
         if !project.sports_media.is_empty() {
-            out.push_str("User explicitly mapped local full card-screen captures to player IDs; no artwork was fetched or isolated. Verify publishing rights for these captures.\n");
+            out.push_str("User explicitly mapped local full card-screen captures (including contextual page captures when present) to player IDs; no isolated artwork was fetched or extracted. Verify publishing rights for these captures.\n");
         }
     }
     (count > 0).then_some(out)
@@ -1386,6 +1397,7 @@ mod tests {
                 duration: 0.,
                 source: Some(c.source),
                 voiceover: None,
+                efhub_capture: None,
             })
         }
         assert!(credits(&p).is_none());

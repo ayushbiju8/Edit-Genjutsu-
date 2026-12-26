@@ -4,6 +4,7 @@ mod creative_repair;
 mod diagram;
 mod effects;
 mod efhub_research;
+mod efhub_capture;
 mod graphics;
 mod keyframes;
 mod mcp;
@@ -16,6 +17,7 @@ mod quality;
 mod revision;
 mod sources;
 mod sports;
+mod sports_build;
 mod stock_video;
 mod transcribe;
 mod transitions;
@@ -213,7 +215,7 @@ fn commit(
 }
 async fn info(State(a): State<App>) -> Json<Value> {
     Json(
-        json!({"token":*a.token,"voiceover":voiceover::available(),"mcp":std::env::var("EG_ALLOW_MCP").as_deref()==Ok("1"),"providers":{"local":true,"freellm":std::env::var("EG_LLM_KEY").is_ok()&&std::env::var("EG_LLM_MODEL").is_ok(),"antigravity":std::env::var("EG_ALLOW_AGY").as_deref()==Ok("1")}}),
+        json!({"token":*a.token,"voiceover":voiceover::available(),"efhub_capture":efhub_capture::available(),"mcp":std::env::var("EG_ALLOW_MCP").as_deref()==Ok("1"),"providers":{"local":true,"freellm":std::env::var("EG_LLM_KEY").is_ok()&&std::env::var("EG_LLM_MODEL").is_ok(),"antigravity":std::env::var("EG_ALLOW_AGY").as_deref()==Ok("1")}}),
     )
 }
 async fn snapshot(State(a): State<App>, Query(q): Query<SnapshotQuery>) -> Json<Snapshot> {
@@ -570,6 +572,7 @@ async fn upload(State(a): State<App>, headers: HeaderMap, mut multipart: Multipa
         duration,
         source: None,
         voiceover: None,
+        efhub_capture: None,
     };
     let mut i = a.inner.lock().await;
     if busy(&i) {
@@ -605,6 +608,8 @@ struct Generate {
     local_design: typography::LocalDesign,
     #[serde(default)]
     sports_dataset: Option<sports::SportsDataset>,
+    #[serde(default)]
+    sports_build_mode:sports_build::BuildMode,
     #[serde(default)]
     sports_media: std::collections::BTreeMap<String, String>,
     #[serde(default)]
@@ -648,13 +653,9 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
                 "Confirm the mapped full card-screen captures are your authorized local files and match each exact player ID",
             ));
         }
-        sports::validate_media(dataset, &g.sports_media, &i.p.assets).map_err(err)?;
+        sports::validate_media_mode(dataset, &g.sports_media, &i.p.assets,g.sports_build_mode).map_err(err)?;
         sports::validate_media_files(&a.root, &g.sports_media, &i.p.assets).map_err(err)?;
-        let scenes = if g.sports_media.is_empty() {
-            sports::build(dataset)
-        } else {
-            sports::build_with_media(dataset, &g.sports_media)
-        }
+        let scenes = sports::build_mode_with_media(dataset,&g.sports_media,g.sports_build_mode)
         .map_err(err)?;
         let minimum = 3. * scenes.len() as f64;
         if g.duration < minimum {
@@ -671,7 +672,7 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
             i.p.fps,
         )
         .map_err(err)?;
-    } else if g.sports_dataset.is_some() || !g.sports_media.is_empty() || g.sports_media_confirmed {
+    } else if g.sports_dataset.is_some() || !g.sports_media.is_empty() || g.sports_media_confirmed || !g.sports_build_mode.is_base() {
         return Err(err(
             "Sports dataset requires the Sports / Player Card Analysis local theme",
         ));
@@ -839,9 +840,9 @@ async fn job_commit(a: &App, w: &str, cmd: Command, msg: &str) -> Result<(), Str
 async fn run_sports_workers(a: &App, g: Generate) -> Result<(), String> {
     let dataset = g.sports_dataset.ok_or("Sports dataset missing")?;
     let mapping = g.sports_media;
-    let scenes = sports::build_with_media(&dataset, &mapping)?;
+    let scenes = sports::build_mode_with_media(&dataset, &mapping,g.sports_build_mode)?;
     let snapshot = a.inner.lock().await.p.clone();
-    sports::validate_media(&dataset, &mapping, &snapshot.assets)?;
+    sports::validate_media_mode(&dataset, &mapping, &snapshot.assets,g.sports_build_mode)?;
     sports::validate_media_files(&a.root, &mapping, &snapshot.assets)?;
     let fps = snapshot.fps as f64;
     let total = (g.duration * fps).round() as u32;
@@ -857,7 +858,7 @@ async fn run_sports_workers(a: &App, g: Generate) -> Result<(), String> {
     let spans=sports::scene_spans(&scenes,total,snapshot.fps)?;
     let title = "Sports · Player card analysis".to_string();
     let brief = if g.brief.trim().is_empty() {
-        "Supplied base card analysis".into()
+        format!("Supplied {} card analysis",g.sports_build_mode.label())
     } else {
         g.brief
     };
@@ -869,9 +870,10 @@ async fn run_sports_workers(a: &App, g: Generate) -> Result<(), String> {
             duration,
             brief,
             dataset,
+            mode:g.sports_build_mode,
             media: mapping.clone(),
         },
-        "Accepted validated supplied base-card dataset; no model or external media requested",
+        &format!("Accepted validated reviewed {} card dataset; no model or external media requested", g.sports_build_mode.label()),
     )
     .await?;
     job_event(
@@ -965,6 +967,19 @@ async fn run_sports_workers(a: &App, g: Generate) -> Result<(), String> {
     for (scene, (lo, hi)) in scenes.iter().zip(&spans) {
         for (name, diagram) in &scene.diagrams {
             let mut d = diagram.clone();
+            if let Some(capture) = scene
+                .card_id
+                .as_ref()
+                .and_then(|id| mapping.get(id))
+                .and_then(|id| snapshot.assets.iter().find(|asset| &asset.id == id))
+                .and_then(|asset| asset.efhub_capture.as_ref())
+            {
+                for primitive in &mut d.primitives {
+                    if primitive.text == "User capture · overlay: base" || primitive.text == "User capture · overlay: Smart" {
+                        primitive.text = capture.label().into();
+                    }
+                }
+            }
             sports::fit_frames(&mut d, *hi - *lo);
             let mut c = Clip::new("Graphics", *lo as f64 / fps, (*hi - *lo) as f64 / fps, name);
             c.style = "diagram".into();
@@ -990,7 +1005,7 @@ async fn run_sports_workers(a: &App, g: Generate) -> Result<(), String> {
         a,
         "Colour",
         "done",
-        "Role-specific dark palettes and visible base-stat scale applied",
+        "Role-specific dark palettes and selected build-stat scale applied",
     )
     .await;
     job_event(
@@ -1045,7 +1060,7 @@ async fn run_sports_workers(a: &App, g: Generate) -> Result<(), String> {
     }
     let review = creative_qa::assess(&p);
     job_event(a, "QA", "done", &review.summary()).await;
-    job_event(a,"QA","done","Sports theme complete: supplied base stats and conditional role choices, not a verified ranking").await;
+    job_event(a,"QA","done",&format!("Sports theme complete: reviewed {} stats and conditional role choices, not a verified ranking",g.sports_build_mode.label())).await;
     Ok(())
 }
 async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
@@ -2376,6 +2391,15 @@ async fn main() {
         .route("/api/sources/import", post(sources::import))
         .route("/api/stock-video/search", post(stock_video::search))
         .route("/sports-research.mjs", get(efhub_research::module))
+        .route("/sports-capture.mjs", get(efhub_capture::module))
+        .route(
+            "/api/sports-capture/efhub",
+            post(efhub_capture::capture).layer(DefaultBodyLimit::max(65536)),
+        )
+        .route(
+            "/api/sports-capture/cancel",
+            post(efhub_capture::cancel_endpoint).layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/api/sports-research/efhub", post(efhub_research::research_endpoint))
         .route("/api/sports-research/cancel", post(efhub_research::cancel_endpoint))
         .route("/api/stock-video/import", post(stock_video::import))

@@ -14,6 +14,14 @@ if [[ ! -x "$binary" ]]; then
   cargo build --locked --release
   binary="${CARGO_TARGET_DIR:-target}/release/edit-genjutsu"
 fi
+# Optional EFHub contextual capture uses a trusted bundled helper, never
+# installs Python/browser dependencies on ordinary app launch.
+if [[ "${EG_ENABLE_EFHUB_CAPTURE:-0}" == 1 && -z "${EG_EFHUB_CAPTURE_HELPER:-}" ]]; then
+  export EG_EFHUB_CAPTURE_HELPER="$PWD/scripts/efhub-capture.py"
+fi
+if [[ "${EG_ENABLE_EFHUB_BROWSER_RESEARCH:-0}" == 1 && -z "${EG_EFHUB_BROWSER_RESEARCH_HELPER:-}" ]]; then
+  export EG_EFHUB_BROWSER_RESEARCH_HELPER="$PWD/scripts/efhub-browser-research.py"
+fi
 export EG_DATA="${EG_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/edit-genjutsu}"
 url="http://127.0.0.1:${EG_PORT:-7878}"
 "$binary" &

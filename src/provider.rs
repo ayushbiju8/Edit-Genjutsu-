@@ -162,6 +162,7 @@ mod tests {
             duration: 0.,
             source: None,
             voiceover: None,
+            efhub_capture: None,
         };
         let prompt = creative_prompt("test", 5., std::slice::from_ref(&a), false);
         assert!(prompt.contains("asset_1"));

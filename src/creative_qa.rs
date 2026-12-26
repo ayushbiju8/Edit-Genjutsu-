@@ -565,6 +565,7 @@ mod tests {
             duration: if kind == "video" { 30. } else { 0. },
             source: None,
             voiceover: None,
+            efhub_capture: None,
         }
     }
     fn clip(track: &str, start: f64, duration: f64, id: &str) -> Clip {

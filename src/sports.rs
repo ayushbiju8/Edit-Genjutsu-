@@ -2,6 +2,7 @@
 //! explicitly researched eFHUB snapshot, not a model's invented player data.
 //! Validation establishes type, bounds and URL/ID identity, not live truth.
 use crate::diagram::{DiagramSpec, Kind, Primitive};
+use crate::sports_build::BuildMode;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -15,6 +16,8 @@ pub struct SportsDataset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub community_submissions_observed: Option<u32>,
     pub cards: Vec<SportsCard>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trained_builds: BTreeMap<String,crate::sports_build::TrainedSnapshot>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +70,9 @@ pub fn validate_media(
     mapping: &BTreeMap<String, String>,
     assets: &[crate::model::Asset],
 ) -> Result<(), String> {
+    validate_media_mode(dataset,mapping,assets,BuildMode::Base)
+}
+pub fn validate_media_mode(dataset:&SportsDataset,mapping:&BTreeMap<String,String>,assets:&[crate::model::Asset],mode:BuildMode)->Result<(),String>{
     if mapping.len() > dataset.cards.len() {
         return Err("Too many mapped sports captures".into());
     }
@@ -81,6 +87,19 @@ pub fn validate_media(
             .iter()
             .find(|a| &a.id == asset_id)
             .ok_or("Mapped sports capture is not an active imported asset")?;
+        if let Some(capture) = &asset.efhub_capture {
+            let card = dataset
+                .cards
+                .iter()
+                .find(|c| &c.efhub_id == id)
+                .ok_or("Mapped player missing")?;
+            if mode.is_base() != capture.trained.is_none() || (!mode.is_base() && dataset.trained_builds.get(id)!=capture.trained.as_ref()){
+                return Err("Contextual capture does not match the selected exact build snapshot; review or recapture".into())
+            }
+            if !capture.matches_card(card) {
+                return Err("EFHub full-page capture belongs to a different player ID or supplied factual snapshot; review and recapture exact player".into());
+            }
+        }
         let safe_url = asset
             .url
             .strip_prefix(&format!("/media/{}.", asset.id))
@@ -96,7 +115,7 @@ pub fn validate_media(
             || asset.voiceover.is_some()
             || (asset.kind == "video" && (!asset.duration.is_finite() || asset.duration <= 0.))
         {
-            return Err("Mapped sports capture must be your own imported image/video, not web-sourced or audio".into());
+            return Err("Mapped sports capture must be your own imported image/video or exact verified contextual EFHub screenshot, not a generic web asset or audio".into());
         }
     }
     Ok(())
@@ -117,12 +136,25 @@ pub fn validate_media_files(
             .strip_prefix("/media/")
             .ok_or("Invalid local capture path")?;
         let path = root.join("media").join(filename);
-        let stat = std::fs::symlink_metadata(path)
+        let stat = std::fs::symlink_metadata(&path)
             .map_err(|_| "Mapped capture file unavailable; re-import the original full screen")?;
         if !stat.file_type().is_file() || stat.len() == 0 || stat.len() > 200 * 1024 * 1024 {
             return Err(
                 "Mapped capture must be a regular, nonempty imported file up to 200 MiB".into(),
             );
+        }
+        if let Some(capture) = &a.efhub_capture {
+            if stat.len() != capture.bytes || stat.len() > 5 * 1024 * 1024 {
+                return Err(
+                    "Mapped EFHub contextual screenshot differs from its captured byte length"
+                        .into(),
+                );
+            }
+            let bytes = std::fs::read(&path)
+                .map_err(|_| "Could not verify mapped contextual screenshot")?;
+            if crate::efhub_capture::digest(&bytes) != capture.sha256 {
+                return Err("Mapped EFHub contextual screenshot changed after capture".into());
+            }
         }
     }
     Ok(())
@@ -138,7 +170,7 @@ fn plain(s: &str, max: usize, required: bool) -> bool {
             .chars()
             .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
 }
-fn valid_date(s: &str) -> bool {
+pub(crate) fn valid_date(s: &str) -> bool {
     if s.len() != 10
         || !s.is_ascii()
         || s.as_bytes()[4] != b'-'
@@ -291,9 +323,19 @@ impl SportsDataset {
                 return Err("Duplicate sports player ID or name in supplied snapshot".into());
             }
         }
+        if self.trained_builds.len() > self.cards.len() {return Err("Too many Smart build records".into());}
+        for (id, build) in &self.trained_builds {
+            let c=self.cards.iter().find(|c|&c.efhub_id==id).ok_or("Unknown Smart player ID")?;
+            build.validate(c)?;
+        }
         Ok(())
     }
-    pub fn credits(&self) -> String {
+    pub fn validate_mode(&self,mode:crate::sports_build::BuildMode)->Result<(),String>{
+        self.validate()?;
+        if !mode.is_base() && self.trained_builds.len()!=self.cards.len(){return Err("Observe and review an exact Smart build for every player first; no base substitution".into())}
+        Ok(())
+    }
+    pub fn credits(&self,mode:BuildMode) -> String {
         let mut s = format!(
             "SPORTS DATA — user supplied eFHUB snapshot, not independently verified by the editor\nChecked date: {}\nCondition: {}\n",
             self.checked_date, self.condition_note
@@ -310,10 +352,20 @@ impl SportsDataset {
                 c.name, c.role, c.base_ovr, c.url
             ))
         }
+        if !mode.is_base(){
+            s.push_str("SELECTED OVERLAY: observed Smart build (manager / booster settings vary). Unknown fields were not observed. Base facts above are separate references.\n");
+            for b in self.trained_builds.values(){s.push_str(&serde_json::to_string(b).unwrap_or_default());s.push('\n');}
+            s.push_str("Comparison uses only observed same-role Smart stats; no gameplay ranking.\n");
+            return s;
+        }
         s.push_str("Analysis graphics are original native shapes. Any mapped full card-screen captures are user supplied; no game artwork fetched. Compare only role-specific supplied base attributes; no gameplay or max-build ranking is asserted. Verify the snapshot and publishing rights before use.\n");
         s
     }
-    fn scale(&self) -> u16 {
+    fn value(&self,mode:BuildMode,c:&SportsCard,s:Stat)->u16 {if mode.is_base(){s.value(c)}else{self.trained_builds[&c.efhub_id].stats[s.key()]}}
+    fn ovr(&self,mode:BuildMode,c:&SportsCard)->u16 {if mode.is_base(){c.base_ovr}else{self.trained_builds[&c.efhub_id].display_ovr}}
+    fn scale(&self, mode:BuildMode) -> u16 {
+        if !mode.is_base(){return if self.trained_builds.values().any(|b|b.stats.values().any(|v|*v>120)){150}else{120}}
+
         if self
             .cards
             .iter()
@@ -369,6 +421,9 @@ impl Stat {
             Self::Physical => "Physical contact",
         }
     }
+    fn key(self)-> &'static str {match self {
+        Self::Attack=>"attacking_awareness",Self::Finishing=>"finishing",Self::Speed=>"speed",Self::Acceleration=>"acceleration",Self::Dribbling=>"dribbling",Self::Tight=>"tight_possession",Self::LowPass=>"low_pass",Self::LoftedPass=>"lofted_pass",Self::DefAwareness=>"defensive_awareness",Self::Engagement=>"defensive_engagement",Self::Tackling=>"tackling",Self::Aggression=>"aggression",Self::Reflexes=>"gk_reflexes",Self::Reach=>"gk_reach",Self::GkAwareness=>"gk_awareness",Self::Stamina=>"stamina",Self::Balance=>"balance",Self::Physical=>"physical_contact",
+    }}
     fn short(self) -> &'static str {
         match self {
             Self::Engagement => "Def. eng.",
@@ -471,7 +526,7 @@ fn selected_stats(c: &SportsCard) -> ([Stat; 3], Stat) {
 /// All full player names and roles remain visible on the native cards. The
 /// spoken cue can use the final exact displayed name component if unique in
 /// this supplied set; never guess a surname or invent a skill/ability.
-fn card_narration(d: &SportsDataset, c: &SportsCard) -> String {
+fn card_narration(d: &SportsDataset, c: &SportsCard, mode:BuildMode) -> String {
     let short = c.name.split_whitespace().last().unwrap_or(&c.name);
     let unique = d
         .cards
@@ -492,13 +547,13 @@ fn card_narration(d: &SportsDataset, c: &SportsCard) -> String {
     } else {
         stat.label().to_lowercase()
     };
-    if let Some(skill) = selected_skill(c) {
-        format!("{name}: {} {stat_name}, with {skill}.", stat.value(c))
+    if let Some(skill) = selected_skill(d,c,mode) {
+        format!("{name}: {} {stat_name}, with {skill}.", d.value(mode,c,stat))
     } else {
-        format!("{name}: {} {stat_name}. No skill listed.", stat.value(c))
+        format!("{name}: {} {stat_name}. No skill listed.", d.value(mode,c,stat))
     }
 }
-fn selected_skill(c: &SportsCard) -> Option<&str> {
+fn selected_skill<'a>(d:&'a SportsDataset,c: &'a SportsCard,mode:BuildMode) -> Option<&'a str> {
     let preferred: &[&str] = match c.role.as_str() {
         "GK" => &["GK Penalty Saver", "GK Directing Defence"],
         "CB" | "LB" | "RB" => &["Blocker", "Interception", "Aerial Fort"],
@@ -510,7 +565,7 @@ fn selected_skill(c: &SportsCard) -> Option<&str> {
             "Weighted Pass",
         ],
     };
-    let s = c.skills();
+    let s = if mode.is_base(){c.skills()}else{d.trained_builds[&c.efhub_id].skills()};
     preferred
         .iter()
         .find_map(|x| s.iter().find(|n| n.eq_ignore_ascii_case(x)).copied())
@@ -648,7 +703,15 @@ fn lines(
         ))
     }
 }
-fn base(p: Palette, date: &str) -> Vec<Primitive> {
+fn footer(mode:BuildMode,date:&str)->String {if mode.is_base(){format!("eFHUB base · boosters off · {date}")}else{"eFHUB Smart · observed full points".into()}}
+fn mode_meta(d:&SportsDataset,c:&SportsCard,mode:BuildMode,old:String)->String {
+    if mode.is_base(){return old}
+    let b=&d.trained_builds[&c.efhub_id];
+    let manager=b.manager_name.as_deref().unwrap_or("Manager unknown");
+    let value=format!("{} / {} points · {}",b.points_used,b.points_total,manager);
+    if value.chars().count()>45 {format!("{} / {} points · manager in credits",b.points_used,b.points_total)}else{value}
+}
+fn base(p: Palette, date: &str, mode:BuildMode) -> Vec<Primitive> {
     vec![
         rect(0., 0., 1., 1., p.bg, "none", 0),
         rect(0.025, 0.02, 0.975, 0.98, "none", p.panel, 0),
@@ -659,7 +722,7 @@ fn base(p: Palette, date: &str) -> Vec<Primitive> {
             0.935,
             0.93,
             0.975,
-            &format!("eFHUB base · boosters off · {date}"),
+            &footer(mode,date),
             31,
             MUTED,
             0,
@@ -716,9 +779,9 @@ pub struct SportsScene {
 fn spec(layer: i8, primitives: Vec<Primitive>) -> DiagramSpec {
     DiagramSpec { layer, primitives }
 }
-fn intro(d: &SportsDataset) -> SportsScene {
+fn intro(d: &SportsDataset, mode:BuildMode) -> SportsScene {
     let p = palette("CB");
-    let mut v = base(p, &d.checked_date);
+    let mut v = base(p, &d.checked_date,mode);
     v.push(label(
         0.08,
         0.14,
@@ -734,7 +797,7 @@ fn intro(d: &SportsDataset) -> SportsScene {
         0.27,
         0.92,
         0.39,
-        &format!("{} BASE CARDS", d.cards.len()),
+        &format!("{} {}", d.cards.len(), if mode.is_base(){"BASE CARDS"}else{"SMART BUILDS"}),
         92,
         WHITE,
         5,
@@ -795,7 +858,7 @@ fn intro(d: &SportsDataset) -> SportsScene {
         0.875,
         0.90,
         0.915,
-        "Compare roles, not overall ranks",
+        if mode.is_base(){"Compare roles, not overall ranks"}else{"Managers / boosters may vary"},
         36,
         WHITE,
         20,
@@ -803,7 +866,7 @@ fn intro(d: &SportsDataset) -> SportsScene {
     SportsScene {
         card_id: None,
         heading: "Player card analysis".into(),
-        narration: if d.cards.len() == 1 {
+        narration: if !mode.is_base(){ format!("{} Smart build{}. Choose by role, not rating.",d.cards.len(),if d.cards.len()==1{""}else{"s"}) } else if d.cards.len() == 1 {
             "One base card. Choose by role, not rating.".into()
         } else {
             let words = [
@@ -817,9 +880,9 @@ fn intro(d: &SportsDataset) -> SportsScene {
         diagrams: vec![("Opening".into(), spec(0, v))],
     }
 }
-fn player(d: &SportsDataset, c: &SportsCard, index: usize) -> SportsScene {
+fn player(d: &SportsDataset, c: &SportsCard, index: usize, mode:BuildMode) -> SportsScene {
     let p = palette(&c.role);
-    let mut h = base(p, &d.checked_date);
+    let mut h = base(p, &d.checked_date,mode);
     h.push(label(
         0.07,
         0.052,
@@ -838,12 +901,12 @@ fn player(d: &SportsDataset, c: &SportsCard, index: usize) -> SportsScene {
         0.102,
         0.95,
         0.188,
-        &c.base_ovr.to_string(),
+        &d.ovr(mode,c).to_string(),
         110,
         p.accent,
         0,
     ));
-    h.push(label(0.76, 0.19, 0.95, 0.226, "BASE OVR", 30, MUTED, 0));
+    h.push(label(0.76, 0.19, 0.95, 0.226, if mode.is_base(){"BASE OVR"}else{"SMART OVR"}, 30, MUTED, 0));
     lines(
         &mut h,
         &c.playstyle,
@@ -864,14 +927,14 @@ fn player(d: &SportsDataset, c: &SportsCard, index: usize) -> SportsScene {
             c.height_cm, c.foot, c.live_condition
         )
     };
-    h.push(label(0.07, 0.25, 0.93, 0.285, &meta, 36, MUTED, 0));
+    h.push(label(0.07, 0.25, 0.93, 0.285, &mode_meta(d,c,mode,meta), 36, MUTED, 0));
     h.push(line(0.07, 0.297, 0.93, 0.297, p.accent, 0, 3.));
     let mut stats = vec![label(
         0.08,
         0.31,
         0.92,
         0.35,
-        &format!("KEY BASE ATTRIBUTES · 0–{}", d.scale()),
+        &format!("KEY {} ATTRIBUTES · 0–{}",if mode.is_base(){"BASE"}else{"SMART"}, d.scale(mode)),
         35,
         WHITE,
         0,
@@ -882,8 +945,8 @@ fn player(d: &SportsDataset, c: &SportsCard, index: usize) -> SportsScene {
             &mut stats,
             0.36 + i as f64 * 0.108,
             s.label(),
-            s.value(c),
-            d.scale(),
+            d.value(mode,c,*s),
+            d.scale(mode),
             p.accent,
             5 + i as u32 * 8,
         )
@@ -899,7 +962,7 @@ fn player(d: &SportsDataset, c: &SportsCard, index: usize) -> SportsScene {
         MUTED,
         25,
     ));
-    let skill = selected_skill(c).unwrap_or("No skill listed in snapshot");
+    let skill = selected_skill(d,c,mode).unwrap_or("No skill listed in snapshot");
     lines(
         &mut stats, skill, 0.12, 0.762, 0.88, 0.823, 26, 44, p.accent, 25,
     );
@@ -908,7 +971,7 @@ fn player(d: &SportsDataset, c: &SportsCard, index: usize) -> SportsScene {
         0.86,
         0.92,
         0.909,
-        &format!("Also check: {} ({})", other.label(), other.value(c)),
+        &format!("Also check: {} ({})", other.label(), d.value(mode,c,other)),
         36,
         WHITE,
         30,
@@ -916,7 +979,7 @@ fn player(d: &SportsDataset, c: &SportsCard, index: usize) -> SportsScene {
     SportsScene {
         card_id: Some(c.efhub_id.clone()),
         heading: c.name.clone(),
-        narration: card_narration(d, c),
+        narration: card_narration(d, c,mode),
         diagrams: vec![
             (format!("{} · Card", c.name), spec(0, h)),
             (format!("{} · Stats", c.name), spec(1, stats)),
@@ -926,7 +989,7 @@ fn player(d: &SportsDataset, c: &SportsCard, index: usize) -> SportsScene {
 /// Layout for authorized full card-screen image/video: preserve an uninterrupted
 /// aperture across the top. The original aspect ratio is fit by MediaInset,
 /// not cropped, traced, re-rendered or isolated from the user's supplied screen.
-fn player_with_capture(d: &SportsDataset, c: &SportsCard, index: usize) -> SportsScene {
+fn player_with_capture(d: &SportsDataset, c: &SportsCard, index: usize, mode:BuildMode) -> SportsScene {
     let p = palette(&c.role);
     let mut h = vec![
         rect(0., 0., 1., 0.145, p.bg, "none", 0),
@@ -951,12 +1014,22 @@ fn player_with_capture(d: &SportsDataset, c: &SportsCard, index: usize) -> Sport
         0.055,
         0.95,
         0.109,
-        &c.base_ovr.to_string(),
+        &d.ovr(mode,c).to_string(),
         88,
         p.accent,
         0,
     ));
-    h.push(label(0.75, 0.112, 0.95, 0.139, "BASE OVR", 29, MUTED, 0));
+    h.push(label(0.75, 0.112, 0.95, 0.139, if mode.is_base(){"BASE OVR"}else{"SMART OVR"}, 29, MUTED, 0));
+    h.push(label(
+        0.07,
+        0.451,
+        0.93,
+        0.479,
+        if mode.is_base(){"User capture · overlay: base"}else{"User capture · overlay: Smart"},
+        32,
+        p.accent,
+        0,
+    ));
     let meta = if let Some(t) = &c.community_tier {
         format!("{} cm · {} foot · Community {}", c.height_cm, c.foot, t)
     } else {
@@ -965,33 +1038,33 @@ fn player_with_capture(d: &SportsDataset, c: &SportsCard, index: usize) -> Sport
             c.height_cm, c.foot, c.live_condition
         )
     };
-    h.push(label(0.07, 0.455, 0.93, 0.489, &meta, 34, MUTED, 0));
-    h.push(label(0.07, 0.492, 0.93, 0.528, &c.playstyle, 36, WHITE, 0));
+    h.push(label(0.07, 0.481, 0.93, 0.513, &mode_meta(d,c,mode,meta), 34, MUTED, 0));
+    h.push(label(0.07, 0.515, 0.93, 0.545, &c.playstyle, 36, WHITE, 0));
     h.push(label(
         0.07,
         0.935,
         0.93,
         0.975,
-        &format!("eFHUB base · boosters off · {}", d.checked_date),
+        &footer(mode,&d.checked_date),
         31,
         MUTED,
         0,
     ));
     let mut stats = vec![label(
         0.08,
-        0.532,
+        0.548,
         0.92,
-        0.563,
-        &format!("BASE ATTRIBUTES · 0–{}", d.scale()),
+        0.578,
+        &format!("{} ATTRIBUTES · 0–{}",if mode.is_base(){"BASE"}else{"SMART"}, d.scale(mode)),
         32,
         p.accent,
         0,
     )];
     let (sel, other) = selected_stats(c);
     for (i, s) in sel.iter().enumerate() {
-        let y = 0.57 + i as f64 * 0.089;
+        let y = 0.584 + i as f64 * 0.083;
         let delay = 5 + i as u32 * 6;
-        let value = s.value(c);
+        let value = d.value(mode,c,*s);
         stats.push(label(
             0.075,
             y,
@@ -1014,7 +1087,7 @@ fn player_with_capture(d: &SportsDataset, c: &SportsCard, index: usize) -> Sport
         ));
         let dy = y + 0.038;
         stats.push(rect(0.08, dy, 0.92, dy + 0.028, RAIL, "none", delay));
-        let len = 0.84 * f64::from(value) / f64::from(d.scale());
+        let len = 0.84 * f64::from(value) / f64::from(d.scale(mode));
         if len >= 0.036 {
             stats.push(rect(
                 0.08,
@@ -1037,14 +1110,14 @@ fn player_with_capture(d: &SportsDataset, c: &SportsCard, index: usize) -> Sport
             ))
         }
     }
-    let skill = selected_skill(c).unwrap_or("No skill listed in snapshot");
+    let skill = selected_skill(d,c,mode).unwrap_or("No skill listed in snapshot");
     stats.push(label(0.06, 0.827, 0.94, 0.863, skill, 36, p.accent, 24));
     stats.push(label(
         0.08,
         0.884,
         0.92,
         0.921,
-        &format!("Also check: {} ({})", other.label(), other.value(c)),
+        &format!("Also check: {} ({})", other.label(), d.value(mode,c,other)),
         33,
         WHITE,
         28,
@@ -1052,7 +1125,7 @@ fn player_with_capture(d: &SportsDataset, c: &SportsCard, index: usize) -> Sport
     SportsScene {
         card_id: Some(c.efhub_id.clone()),
         heading: c.name.clone(),
-        narration: card_narration(d, c),
+        narration: card_narration(d, c,mode),
         diagrams: vec![
             (format!("{} · Full capture frame", c.name), spec(0, h)),
             (format!("{} · Stats", c.name), spec(1, stats)),
@@ -1080,9 +1153,9 @@ fn groups(d: &SportsDataset) -> Vec<(&str, Vec<&SportsCard>)> {
         .map(|r| (r, map.remove(r).unwrap()))
         .collect()
 }
-fn comparison(d: &SportsDataset, role: &str, cards: &[&SportsCard]) -> SportsScene {
+fn comparison(d: &SportsDataset, role: &str, cards: &[&SportsCard], mode:BuildMode) -> SportsScene {
     let p = palette(role);
-    let mut v = base(p, &d.checked_date);
+    let mut v = base(p, &d.checked_date,mode);
     let stat = role_stat(role);
     v.push(label(
         0.08,
@@ -1099,7 +1172,7 @@ fn comparison(d: &SportsDataset, role: &str, cards: &[&SportsCard]) -> SportsSce
         0.20,
         0.92,
         0.25,
-        &format!("{} · base · 0–{}", stat.label(), d.scale()),
+        &format!("{} · {} · 0–{}", stat.label(),mode.label(), d.scale(mode)),
         42,
         WHITE,
         0,
@@ -1119,7 +1192,7 @@ fn comparison(d: &SportsDataset, role: &str, cards: &[&SportsCard]) -> SportsSce
         let y = 0.30 + i as f64 * 0.133;
         // The player-name column wraps rather than forcing tiny text.
         let delay = 5 + i as u32 * 6;
-        let value = stat.value(c);
+        let value = d.value(mode,c,stat);
         let dy = y + 0.066;
         lines(
             &mut rows,
@@ -1144,7 +1217,7 @@ fn comparison(d: &SportsDataset, role: &str, cards: &[&SportsCard]) -> SportsSce
             delay,
         ));
         rows.push(rect(0.08, dy, 0.92, dy + 0.03, RAIL, "none", delay));
-        let len = 0.84 * f64::from(value) / f64::from(d.scale());
+        let len = 0.84 * f64::from(value) / f64::from(d.scale(mode));
         if len >= 0.036 {
             rows.push(rect(
                 0.08,
@@ -1177,9 +1250,9 @@ fn comparison(d: &SportsDataset, role: &str, cards: &[&SportsCard]) -> SportsSce
         ],
     }
 }
-fn closing(d: &SportsDataset, rs: &[(&str, Vec<&SportsCard>)]) -> SportsScene {
+fn closing(d: &SportsDataset, rs: &[(&str, Vec<&SportsCard>)], mode:BuildMode) -> SportsScene {
     let p = palette("CB");
-    let mut v = base(p, &d.checked_date);
+    let mut v = base(p, &d.checked_date,mode);
     v.push(label(
         0.08,
         0.105,
@@ -1195,7 +1268,7 @@ fn closing(d: &SportsDataset, rs: &[(&str, Vec<&SportsCard>)]) -> SportsScene {
         0.198,
         0.92,
         0.249,
-        "Highest listed same-role base stat",
+        if mode.is_base(){"Highest listed same-role base stat"}else{"Highest listed same-role Smart stat"},
         40,
         p.accent,
         0,
@@ -1206,10 +1279,10 @@ fn closing(d: &SportsDataset, rs: &[(&str, Vec<&SportsCard>)]) -> SportsScene {
         let y = 0.29 + i as f64 * 0.112;
         let accent = palette(role).accent;
         let s = role_stat(role);
-        let max = cards.iter().map(|c| s.value(c)).max().unwrap_or(0);
+        let max = cards.iter().map(|c| d.value(mode,c,s)).max().unwrap_or(0);
         let best = cards
             .iter()
-            .filter(|c| s.value(c) == max)
+            .filter(|c| d.value(mode,c,s) == max)
             .collect::<Vec<_>>();
         matrix.push(rect(
             0.075,
@@ -1271,22 +1344,25 @@ pub fn build_with_media(
     dataset: &SportsDataset,
     mapping: &BTreeMap<String, String>,
 ) -> Result<Vec<SportsScene>, String> {
-    dataset.validate()?;
+    build_mode_with_media(dataset,mapping,BuildMode::Base)
+}
+pub fn build_mode_with_media(dataset:&SportsDataset,mapping:&BTreeMap<String,String>,mode:BuildMode)->Result<Vec<SportsScene>,String>{
+    dataset.validate_mode(mode)?;
     let rs = groups(dataset);
-    let mut scenes = vec![intro(dataset)];
+    let mut scenes = vec![intro(dataset,mode)];
     for (i, c) in dataset.cards.iter().enumerate() {
         scenes.push(if mapping.contains_key(&c.efhub_id) {
-            player_with_capture(dataset, c, i)
+            player_with_capture(dataset, c, i,mode)
         } else {
-            player(dataset, c, i)
+            player(dataset, c, i,mode)
         })
     }
     if dataset.cards.len() < 10 {
         if let Some((r, cs)) = rs.iter().find(|(_, v)| (2..=4).contains(&v.len())) {
-            scenes.push(comparison(dataset, r, cs))
+            scenes.push(comparison(dataset, r, cs,mode))
         }
     }
-    scenes.push(closing(dataset, &rs));
+    scenes.push(closing(dataset, &rs,mode));
     for s in &scenes {
         if !plain(&s.narration, 500, true) || s.narration.len() > 1000 {
             return Err("Generated scene narration exceeds plain text bounds".into());
@@ -1393,6 +1469,49 @@ mod tests {
         serde_json::from_str(include_str!("../tests/fixtures/sports_synthetic.json")).unwrap()
     }
     #[test]
+    fn smart_build_requires_complete_exact_observed_data_and_preserves_base() {
+        let mut d=fixture();
+        let base=build(&d).unwrap();
+        assert!(build_mode_with_media(&d,&BTreeMap::new(),BuildMode::Smart).is_err());
+        for (i,c) in d.cards.iter().enumerate() {
+            let stats=crate::sports_build::STATS.iter().map(|k|(k.to_string(),103+i as u16)).collect();
+            let allocations=crate::sports_build::ALLOCATIONS.iter().map(|k|(k.to_string(),1)).collect();
+            let b=crate::sports_build::TrainedSnapshot{
+                build_mode:BuildMode::Smart,player_id:c.efhub_id.clone(),source_url:c.url.clone(),
+                checked_date:d.checked_date.clone(),display_ovr:106,points_used:60,points_total:60,
+                stats,allocations,stat_bonuses:Default::default(),listed_skills:c.listed_skills.clone(),
+                level:None,max_level:Some(30),manager_name:Some("Test Manager".into()),manager_playstyle:None,
+                manager_rating:Some(90),manager_proficiencies:Default::default(),boosters:vec![],
+                skill_fx_on:None,condition:Some("B".into()),stamina_percent:Some(70),capture_sha256:None,
+            };
+            d.trained_builds.insert(c.efhub_id.clone(),b);
+        }
+        let smart=build_mode_with_media(&d,&BTreeMap::new(),BuildMode::Smart).unwrap();
+        assert!(smart[1].narration.contains("103 reflexes"));
+        assert!(smart[1].diagrams[0].1.primitives.iter().any(|p|p.text=="106"));
+        assert!(smart[1].diagrams[0].1.primitives.iter().any(|p|p.text=="SMART OVR"));
+        assert!(smart[1].diagrams[1].1.primitives.iter().any(|p|p.text=="KEY SMART ATTRIBUTES · 0–120"));
+        assert_eq!(build(&d).unwrap()[1].narration,base[1].narration);
+        let first=d.cards[0].efhub_id.clone();
+        d.trained_builds.get_mut(&first).unwrap().points_used=59;
+        assert!(d.validate_mode(BuildMode::Smart).is_err());
+        d.trained_builds.remove(&first);
+        assert!(d.validate_mode(BuildMode::Smart).is_err());
+        assert!(d.validate_mode(BuildMode::Base).is_ok());
+    }
+    #[test]
+    fn optional_actual_observed_smart_fixture() {
+        let Ok(path)=std::env::var("EG_SMART_DATASET_TEST") else{return};
+        let d:SportsDataset=serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let scenes=build_mode_with_media(&d,&BTreeMap::new(),BuildMode::Smart).unwrap();
+        assert_eq!(scenes.len(),10);
+        assert!(scenes[1].narration.contains("102 tackling"));
+        for (i,c) in d.cards.iter().enumerate() {
+            let observed=d.trained_builds[&c.efhub_id].display_ovr.to_string();
+            assert!(scenes[i+1].diagrams[0].1.primitives.iter().any(|p|p.text==observed));
+        }
+    }
+    #[test]
     fn sports_snapshot_schema_and_exact_role_analysis() {
         let d = fixture();
         assert!(d.validate().is_ok());
@@ -1445,6 +1564,7 @@ mod tests {
             duration: 0.,
             source: None,
             voiceover: None,
+            efhub_capture: None,
         };
         let m = BTreeMap::from([(d.cards[0].efhub_id.clone(), id.into())]);
         assert!(validate_media(&d, &m, &[a.clone()]).is_ok());

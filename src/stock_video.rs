@@ -421,7 +421,12 @@ pub async fn import(
         let i = a.inner.lock().await;
         sources::exact_context(&i, &headers, &req.project_id, req.revision)?;
         sources::web_idle(&a, &i)?;
-        if i.p.assets.iter().filter(|x| x.source.is_some()).count() + chosen.len()
+        if i.p
+            .assets
+            .iter()
+            .filter(|x| x.source.is_some() || x.efhub_capture.is_some())
+            .count()
+            + chosen.len()
             > sources::MAX_WEB_ASSETS
             || i.p
                 .assets
@@ -495,6 +500,7 @@ pub async fn import(
             duration,
             source: Some(c.source),
             voiceover: None,
+            efhub_capture: None,
         });
     }
     let mut i = a.inner.lock().await;

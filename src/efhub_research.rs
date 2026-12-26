@@ -8,11 +8,15 @@ use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
+    process::Stdio,
     sync::{LazyLock, atomic::Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
+    io::AsyncReadExt,
+    process::Command,
     sync::{Mutex, Semaphore, watch},
     time::{sleep, timeout},
 };
@@ -52,7 +56,23 @@ pub struct Request {
     project_id: String,
     revision: u64,
     query: String,
+    #[serde(default)]
+    mode: ResearchMode,
 }
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ResearchMode {
+    #[default]
+    NativeBase,
+    BrowserBase,
+    BrowserSmart,
+}
+impl ResearchMode {
+    fn browser(self) -> bool {
+        self != Self::NativeBase
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Query {
     Tier(String),
@@ -947,6 +967,54 @@ pub(crate) async fn reserve_reference_slot(delay: Duration) -> Result<(), String
     }
     Ok(())
 }
+/// Separate, explicitly invoked contextual viewport capture shares the same
+/// local reference lock, robots checks and cooldown. This is not a licence or
+/// authorization to republish artwork, nor a general browser fetcher.
+pub(crate) struct CapturePermit {
+    _permit: tokio::sync::SemaphorePermit<'static>,
+    pub delay: Duration,
+}
+pub(crate) async fn capture_permit(ids: &[String]) -> Result<CapturePermit, String> {
+    if ids.is_empty() || ids.len() > MAX_CARDS || ids.iter().any(|id| !valid_id(id)) {
+        return Err("Choose one to seven exact EFHub player IDs".into());
+    }
+    let permit = RUN
+        .try_acquire()
+        .map_err(|_| "Another EFHub reference action is running")?;
+    // Capture is an explicitly chosen local browser operation, not a
+    // fallback from a denied or failed native reference request. Read the
+    // fixed robots page with that same selected transport and honor the same
+    // policy, shared permit and cooldown before any card navigation.
+    if std::env::var("EG_ENABLE_EFHUB_CAPTURE").as_deref() != Ok("1") {
+        return Err("Enable optional local contextual capture first".into());
+    }
+    let helper = browser_helper_path()?;
+    let robots = browser_fetch(&helper, "/robots.txt", false, MAX_ROBOTS, MIN_DELAY).await?;
+    let policy = parse_robots(&robots.page)?;
+    if ids
+        .iter()
+        .any(|id| !policy.allows(&format!("{PLAYER_PREFIX}{id}")))
+    {
+        return Err("Public robots policy denies a selected player page".into());
+    }
+    Ok(CapturePermit {
+        _permit: permit,
+        delay: policy.delay,
+    })
+}
+/// Conservatively reserve from the completion of a browser activity, since
+/// browser navigation and ordinary page resource loading are not our SSR GET.
+pub(crate) async fn finish_capture_slot(delay: Duration, retry_after: Option<u64>) {
+    let mut last = LAST_REQUEST.lock().await;
+    let previous = last.map(|(_, d)| d).unwrap_or(MIN_DELAY);
+    *last = Some((Instant::now(), delay.max(MIN_DELAY).max(previous)));
+    drop(last);
+    if let Some(wait) = retry_after {
+        *RATE_LIMIT_UNTIL.lock().await = Instant::now()
+            .checked_add(Duration::from_secs(wait.max(60)))
+            .or_else(|| Instant::now().checked_add(Duration::from_secs(86400)));
+    }
+}
 async fn fetch(
     client: &Client,
     path: &str,
@@ -1038,6 +1106,203 @@ fn checked_date() -> Result<String, String> {
         .as_secs();
     Ok(date_from_days((secs / 86400) as i64))
 }
+pub(crate) fn browser_research_available() -> bool {
+    browser_helper_path().is_ok()
+}
+fn browser_helper_path() -> Result<PathBuf, String> {
+    if std::env::var("EG_ENABLE_EFHUB_BROWSER_RESEARCH").as_deref() != Ok("1") {
+        return Err(
+            "Enable optional local browser research; no dependencies installed automatically"
+                .into(),
+        );
+    }
+    let path = std::env::var_os("EG_EFHUB_BROWSER_RESEARCH_HELPER")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()?
+                .parent()
+                .map(|p| p.join("scripts/efhub-browser-research.py"))
+        })
+        .ok_or("Optional local browser research helper unavailable")?;
+    if !path.is_absolute()
+        || !std::fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.file_type().is_file() && m.len() > 0 && m.len() <= 128 * 1024)
+    {
+        return Err("Optional browser research helper is not a regular installed file".into());
+    }
+    Ok(path)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserPage {
+    page: String,
+    snapshot: Option<Value>,
+}
+async fn browser_fetch(
+    helper: &PathBuf,
+    path: &str,
+    smart: bool,
+    limit: usize,
+    delay: Duration,
+) -> Result<BrowserPage, String> {
+    if !(path == "/robots.txt"
+        || path.strip_prefix(PLAYER_PREFIX).is_some_and(valid_id)
+        || path.strip_prefix(TIER_PREFIX).is_some_and(valid_tier_id))
+    {
+        return Err("Invalid fixed browser reference path".into());
+    }
+    reserve_reference_slot(delay).await?;
+    let mut cmd = Command::new("python3");
+    cmd.arg(helper)
+        .arg("--path")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if smart {
+        cmd.arg("--smart");
+    }
+    cmd.env_clear();
+    for key in [
+        "PATH",
+        "HOME",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        "DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "LD_LIBRARY_PATH",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "PYTHONPATH",
+        "EG_EFHUB_CHROMIUM",
+        "EG_EFHUB_BROWSER_PROXY",
+        "EG_EFHUB_CAPTURE_NO_SANDBOX",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    let run = async {
+        let mut child = cmd
+            .spawn()
+            .map_err(|_| "Could not start optional browser reference helper")?;
+        let mut bytes = Vec::new();
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or("Browser reference result unavailable")?;
+        // JSON escaping may grow the bounded original page; limit pipe too.
+        let cap = 6 * limit + 32768;
+        stdout
+            .take((cap + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| "Browser reference result unavailable")?;
+        if bytes.len() > cap {
+            let _ = child.kill().await;
+            return Err("Browser reference response exceeds bound");
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| "Browser reference helper unavailable")?;
+        Ok((status, bytes))
+    };
+    let result = timeout(Duration::from_secs(45), run).await;
+    let (status, bytes) = match result {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            finish_capture_slot(delay, None).await;
+            return Err(e.into());
+        }
+        Err(_) => {
+            finish_capture_slot(delay, None).await;
+            return Err("Bounded public browser reference timed out; no retry".into());
+        }
+    };
+    if !status.success() {
+        let j: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let cooldown = matches!(j["http_status"].as_u64(), Some(429 | 503))
+            .then(|| j["retry_after"].as_u64().unwrap_or(60).max(60));
+        finish_capture_slot(delay, cooldown).await;
+        return Err(j["error"]
+            .as_str()
+            .filter(|s| s.len() <= 200 && !s.chars().any(char::is_control))
+            .unwrap_or("Optional browser reference unavailable; no retry")
+            .into());
+    }
+    finish_capture_slot(delay, None).await;
+    let page: BrowserPage =
+        serde_json::from_slice(&bytes).map_err(|_| "Invalid bounded public browser response")?;
+    if page.page.len() > limit || smart != page.snapshot.is_some() {
+        return Err("Unexpected public browser response bounds or Smart evidence".into());
+    }
+    Ok(page)
+}
+async fn browser_research(query: Query, smart: bool) -> Result<SportsDataset, String> {
+    let helper = browser_helper_path()?;
+    let robots = browser_fetch(&helper, "/robots.txt", false, MAX_ROBOTS, MIN_DELAY).await?;
+    let policy = parse_robots(&robots.page)?;
+    let (tier, ids, pack_url, community_submissions_observed) = match query {
+        Query::Tier(id) => {
+            let path = format!("{TIER_PREFIX}{id}");
+            if !policy.allows(&path) {
+                return Err("Public robots policy denies this campaign path".into());
+            }
+            let page = browser_fetch(&helper, &path, false, MAX_HTML, policy.delay).await?;
+            let tier = parse_tier(&page.page, &id)?;
+            let ids = tier.items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+            let count = tier.submissions;
+            (Some(tier), ids, Some(canonical_url(&path)), Some(count))
+        }
+        Query::Players(ids) => (None, ids, None, None),
+    };
+    let mut cards = Vec::with_capacity(ids.len());
+    let mut trained_builds = BTreeMap::new();
+    for id in ids {
+        let path = format!("{PLAYER_PREFIX}{id}");
+        if !policy.allows(&path) {
+            return Err("Public robots policy denies exact requested player path".into());
+        }
+        let page = browser_fetch(&helper, &path, smart, MAX_HTML, policy.delay).await?;
+        let item = tier
+            .as_ref()
+            .and_then(|t| t.items.iter().find(|x| x.id == id));
+        let card = parse_player(&page.page, &id, item)
+            .map_err(|e| format!("Exact player {id}: {e}. Use reviewed JSON if markup changed."))?;
+        if let Some(mut value) = page.snapshot {
+            let obj = value.as_object_mut().ok_or("Invalid Smart evidence")?;
+            let heading = obj
+                .remove("heading")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .ok_or("Missing Smart player heading")?;
+            let role = obj
+                .remove("display_role")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .ok_or("Missing Smart player role")?;
+            if normalized(&heading).to_lowercase() != normalized(&card.name).to_lowercase()
+                || role != card.role
+            {
+                return Err("Smart player identity differs from verified base card".into());
+            }
+            let snapshot: crate::sports_build::TrainedSnapshot =
+                serde_json::from_value(value).map_err(|_| "Invalid typed observed Smart build")?;
+            trained_builds.insert(id.clone(), snapshot);
+        }
+        cards.push(card);
+    }
+    let dataset=SportsDataset{
+        checked_date:checked_date()?,
+        condition_note:"Zero progression points, both boosters off, default manager display 70 / no manager selected, Skill FX off for base facts. Optional Smart builds reflect independently observed display after actual site Smart control; no claim of mathematically optimal training. Community tier/submissions are observed and may change.".into(),
+        pack_url,community_submissions_observed,cards,trained_builds,
+    };
+    dataset.validate()?;
+    Ok(dataset)
+}
+
 async fn research(query: Query) -> Result<SportsDataset, String> {
     let client = crate::sources::system_trust(Client::builder())
         .user_agent(UA)
@@ -1087,6 +1352,7 @@ async fn research(query: Query) -> Result<SportsDataset, String> {
         pack_url,
         community_submissions_observed,
         cards,
+        trained_builds:Default::default(),
     };
     dataset.validate()?;
     Ok(dataset)
@@ -1126,9 +1392,22 @@ pub async fn research_endpoint(
         revision: req.revision,
         cancel,
     });
+    let mode = req.mode;
+    let budget = if mode.browser() {
+        Duration::from_secs(420)
+    } else {
+        TOTAL_TIMEOUT
+    };
+    let work = async {
+        if mode.browser() {
+            browser_research(query, mode == ResearchMode::BrowserSmart).await
+        } else {
+            research(query).await
+        }
+    };
     let outcome = tokio::select! {
         _=rx.wait_for(|v|*v)=>Err(conflict("EFHub reference research cancelled")),
-        result=timeout(TOTAL_TIMEOUT,research(query))=>match result{
+        result=timeout(budget,work)=>match result{
             Ok(r)=>r.map_err(err),
             Err(_)=>Err(err("Bounded EFHub reference review timed out; no automatic retry")),
         }
@@ -1141,6 +1420,9 @@ pub async fn research_endpoint(
         *active = None
     }
     drop(active);
+    if mode.browser() && outcome.is_err() {
+        finish_capture_slot(MIN_DELAY, None).await;
+    }
     let dataset = outcome?;
     let i = a.inner.lock().await;
     require_context(&i, &headers)?;
@@ -1150,7 +1432,7 @@ pub async fn research_endpoint(
         ));
     }
     Ok(Json(
-        json!({"project_id":i.active_id,"revision":i.p.revision,"dataset":dataset,"source":"efhub_public_reference","note":"Review dated base-card facts and citations before applying. No media downloaded, no model used."}),
+        json!({"project_id":i.active_id,"revision":i.p.revision,"dataset":dataset,"source":if mode.browser(){"efhub_public_browser_reference"}else{"efhub_public_reference"},"note":"Review dated base facts and any actual Smart build before applying. No image/media download or model input."}),
     ))
 }
 
@@ -1351,7 +1633,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("Exact fixture card {}: {e}", item.id));
                 cards.push(card);
             }
-            let dataset=SportsDataset{checked_date:"2026-12-26".into(),condition_note:"Zero progression points, both boosters off; default manager display 70, Skill FX off, exact base OVR.".into(),pack_url:Some(canonical_url(&format!("{TIER_PREFIX}{T}"))),community_submissions_observed:Some(tier.submissions),cards};
+            let dataset=SportsDataset{checked_date:"2026-12-26".into(),condition_note:"Zero progression points, both boosters off; default manager display 70, Skill FX off, exact base OVR.".into(),pack_url:Some(canonical_url(&format!("{TIER_PREFIX}{T}"))),community_submissions_observed:Some(tier.submissions),cards,trained_builds:Default::default()};
             dataset.validate().unwrap();
             assert_eq!(dataset.cards.len(), 7);
             let serialized = serde_json::to_string(&dataset).unwrap();

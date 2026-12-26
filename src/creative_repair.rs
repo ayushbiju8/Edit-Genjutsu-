@@ -345,6 +345,7 @@ mod tests {
             duration: 0.,
             source: None,
             voiceover: None,
+            efhub_capture: None,
         }
     }
     fn repeated() -> Project {
