@@ -8,6 +8,9 @@ axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# Data-only bounded skill frontmatter and ZIP imports; no include, scripting, encryption or alternate archive codecs.
+serde-saphyr = { version = "=3.2.0", default-features = false, features = ["deserialize"] }
+zip = { version = "=9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # Already used by rustls; Commons publishes original SHA-1 digests for integrity.
 ring = "0.17"

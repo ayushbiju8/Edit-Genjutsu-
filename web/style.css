@@ -188,3 +188,28 @@
 #footagePickerRow[hidden]{display:none}#footagePicker{min-width:0;max-width:100%}
 
 .preview-frame.preview-landscape{aspect-ratio:16/9;max-width:calc((100vh - 160px)*16/9)}
+
+/* Compact local skill library, separate from editing canvas. */
+#skillsDialog{background:#22163f;color:#f2eafb;border:1px solid #77539d;border-radius:10px;width:min(640px,92vw);max-height:90vh;overflow:auto;padding:18px;box-shadow:0 18px 80px #0008}
+#skillsDialog::backdrop{background:#100a1bbb}
+#skillsDialog h2{font-size:17px;margin:0 0 6px}#skillsDialog h3,#skillsDialog h4{font-size:13px;margin:8px 0}
+#skillsDialog p,#skillsDialog label,#skillsStatus{font-size:12px;line-height:1.45}
+.skills-import{padding:10px;border:1px solid #594476;background:#2a1c45;border-radius:7px;margin:10px 0}
+.skills-file-row,.skill-row,.skill-label{display:flex;align-items:center;gap:8px}
+#skillsFileInfo{font-size:11px;color:#c5b6df}
+.skills-check{display:flex;gap:6px;align-items:flex-start;margin:8px 0}
+#skillsSearch{width:100%;box-sizing:border-box;padding:7px}
+#skillsStatus{margin:8px 0}#skillsStatus.skills-error,.skills-error{color:#ff9ab8}
+#skillsSelection{max-height:32vh;overflow:auto}
+.skill-row{padding:7px;border:1px solid #594476;border-radius:5px;margin:5px 0}
+.skill-label{flex:1;min-width:0}
+.skill-label strong,.skill-label small{display:block;overflow-wrap:anywhere}
+.skill-label small{color:#c5b6df;font-size:11px}
+.skill-row:has(input:checked){background:#38284f;border-color:#c1e970}
+#skillsPreview{max-height:35vh;overflow:auto;overflow-wrap:anywhere}
+#skillsPreview pre{white-space:pre-wrap;background:#170f2b;color:#eee1ff;padding:9px;border-radius:5px;font:11px/1.45 monospace;overflow-wrap:anywhere}
+.skills-consent{font-size:10px;line-height:1.35;gap:5px;align-items:flex-start}
+.skills-consent span{flex:1}.skills-consent[hidden]{display:none}
+#skillsButton{color:#e1c9ff;font-size:10px}
+.skills-file-row{flex-wrap:wrap}#skillsReplace{max-width:100%;margin:4px 6px 4px 0}
+.skill-label small.skill-match{color:#c1e970;font-size:10px;margin-top:2px}

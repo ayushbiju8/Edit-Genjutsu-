@@ -9,6 +9,7 @@ mod graphics;
 mod footage;
 mod footage_audio;
 mod semantic;
+mod skill_library;
 mod shot_quality;
 mod keyframes;
 mod mcp;
@@ -245,6 +246,9 @@ async fn snapshot(State(a): State<App>, Query(q): Query<SnapshotQuery>) -> Json<
         project_id: i.active_id.clone(),
         project_label: i.label.clone(),
     })
+}
+async fn skill_js_module() -> impl IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/skills.mjs"))
 }
 async fn gate(
     State(a): State<App>,
@@ -621,6 +625,22 @@ struct Generate {
     sports_media: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     sports_media_confirmed: bool,
+    #[serde(default)]
+    skill_selections: Vec<skill_library::SkillRevision>,
+    #[serde(default)]
+    share_skills: bool,
+}
+
+/// Explicit per-job snapshot only. Imported instruction text is never added
+/// to the durable project brief or worker events. Only the structured chat
+/// provider is supported, not a CLI with potentially enabled shell/MCP tools.
+fn job_skills(root: &FsPath, provider: &str, selections: &[skill_library::SkillRevision], share: bool) -> Result<Vec<skill_library::SelectedSkill>, String> {
+    if selections.is_empty() { return Ok(Vec::new()); }
+    if provider != "freellm" {
+        return Err("Imported skills require the configured FreeLLMAPI structured planner. The local rule planner cannot interpret arbitrary SKILL.md, and CLI skill injection is not enabled.".into());
+    }
+    if !share { return Err("Confirm sharing the reviewed skill instructions with your configured planner for this run.".into()); }
+    skill_library::selected_context(root, selections)
 }
 async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Generate>) -> Api<Value> {
     if (g.brief.trim().is_empty() && !matches!(g.local_design, typography::LocalDesign::Sports | typography::LocalDesign::Highlights) && g.footage_asset_id.is_none())
@@ -645,6 +665,7 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
     if g.provider != "local" && g.local_design != typography::LocalDesign::Classic {
         return Err(err("Local design preset requires the local planner"));
     }
+    let skills = job_skills(&a.root, &g.provider, &g.skill_selections, g.share_skills).map_err(err)?;
     let footage = highlight_source(&i.p.assets, &g).map_err(err)?;
     if g.local_design == typography::LocalDesign::Sports {
         if g.visual_asset_ids.is_some() {
@@ -696,11 +717,12 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
         if footage.is_some() { "Preparing a local edit of the imported footage" } else { "Reading brief and requesting creative plan" },
         None,
     );
+    if !skills.is_empty() { event(&mut i, "Director", "planning", &format!("Loaded {} explicitly approved skill guide(s) for the structured planner", skills.len()), None); }
     drop(i);
     tokio::spawn(async move {
         let r = match footage {
             Some(asset) => run_highlight_workers(&a, g, asset).await,
-            None => run_workers(&a, g).await,
+            None => run_workers(&a, g, &skills).await,
         };
         let mut i = a.inner.lock().await;
         if let Err(e) = r {
@@ -719,6 +741,10 @@ struct Revise {
     provider: String,
     #[serde(default)]
     clip_id: Option<String>,
+    #[serde(default)]
+    skill_selections: Vec<skill_library::SkillRevision>,
+    #[serde(default)]
+    share_skills: bool,
 }
 async fn revise(State(a): State<App>, headers: HeaderMap, Json(r): Json<Revise>) -> Api<Value> {
     if r.brief.trim().is_empty() || r.brief.len() > 3000 {
@@ -741,6 +767,7 @@ async fn revise(State(a): State<App>, headers: HeaderMap, Json(r): Json<Revise>)
     {
         return Err(conflict("Finish the active job or media import first"));
     }
+    let skills = job_skills(&a.root, &r.provider, &r.skill_selections, r.share_skills).map_err(err)?;
     let scope = revision::Scope::new(&i.p, r.clip_id.as_deref()).map_err(err)?;
     let snapshot = i.p.clone();
     i.running = true;
@@ -752,9 +779,10 @@ async fn revise(State(a): State<App>, headers: HeaderMap, Json(r): Json<Revise>)
         "Planning revisions to the existing timeline",
         None,
     );
+    if !skills.is_empty() { event(&mut i, "Director", "planning", &format!("Loaded {} explicitly approved skill guide(s) for the structured revision", skills.len()), None); }
     drop(i);
     tokio::spawn(async move {
-        let result = run_revision(&a, r, snapshot, scope).await;
+        let result = run_revision(&a, r, snapshot, scope, &skills).await;
         let mut i = a.inner.lock().await;
         if let Err(e) = result {
             event(&mut i, "Director", "failed", &e, None);
@@ -768,11 +796,12 @@ async fn run_revision(
     r: Revise,
     snapshot: Project,
     scope: revision::Scope,
+    skills: &[skill_library::SelectedSkill],
 ) -> Result<(), String> {
     let plan = if r.provider == "local" {
         revision::local_plan(&snapshot, &scope, &r.brief)?
     } else {
-        let prompt = scope.prompt(&snapshot, &r.brief);
+        let prompt = provider::with_skill_guidance(scope.prompt(&snapshot, &r.brief), skills)?;
         let raw = provider::request_plan_json(&prompt, &r.provider).await?;
         revision::parse(&raw)?
     };
@@ -1684,7 +1713,7 @@ mod footage_workflow_tests {
 
 }
 
-async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
+async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkill]) -> Result<(), String> {
     if g.local_design == typography::LocalDesign::Sports {
         return run_sports_workers(a, g).await;
     }
@@ -1700,7 +1729,7 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         .find(|(_, r)| *r == audio::AudioRole::Narration)
         .map(|(a, _)| *a);
     let photo_montage=provider::is_scoped_photo_montage(&g.provider,g.visual_asset_ids.is_some(),&visuals);
-    let (mut plan, used) = provider::plan(
+    let (mut plan, used) = provider::plan_with_skills(
         &g.brief,
         &g.provider,
         duration,
@@ -1708,6 +1737,7 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         g.share_asset_labels,
         g.visual_asset_ids.is_some(),
         g.local_design == typography::LocalDesign::Cinema,
+        skills,
     )
     .await?;
     if g.provider == "local" && !photo_montage {
@@ -3066,6 +3096,12 @@ async fn main() {
         .route("/sources.mjs", get(sources::module))
         .route("/youtube.mjs", get(youtube::module))
         .route("/api/sources/youtube", post(youtube::search))
+        .route("/skills.mjs", get(skill_js_module))
+        .route("/api/skills", get(skill_library::list))
+        .route("/api/skills/detail", post(skill_library::detail))
+        .route("/api/skills/delete", post(skill_library::delete))
+        .route("/api/skills/import", post(skill_library::import).layer(DefaultBodyLimit::max(512 * 1024)))
+        .route("/api/skills/import-zip", post(skill_library::import_zip).layer(DefaultBodyLimit::max(12 * 1024 * 1024)))
         .route("/api/sources/search", post(sources::search))
         .route("/api/sources/import", post(sources::import))
         .route("/api/stock-video/search", post(stock_video::search))

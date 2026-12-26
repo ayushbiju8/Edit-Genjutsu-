@@ -60,3 +60,27 @@ it does not modify the foreground or add a second Media clip. Explicit
 cover fit, insets, legacy compositions and video do not use the matte.
 Existing ordinary unscoped and mixed/video/model-provider planning remain
 unchanged. Source attribution continues in the export's credits sidecar.
+
+## v0.19 — local skill library
+
+Workspace-local skills remain data, separate from projects and media. A
+bounded YAML frontmatter parser validates standard name/description fields
+and informational metadata. The JSON and ZIP import paths require an
+explicit authorized-copy confirmation; ZIP inspection validates the raw
+directory, headers, sizes, paths and single manifest without extracting
+files. Only supported text references are retained with Markdown; other
+members are inventory metadata, never executed. Atomic local storage holds
+bounded records with a monotonic revision and content digest, and a
+metadata-only list supports cheap discovery by brief token overlap.
+
+A selected skill is an immutable per-job snapshot with explicit consent.
+Only the FreeLLMAPI tool-free chat planner can receive imported skill text
+and bounded text references. No internal IDs, unavailable assets, scripts,
+provider secrets or unsolicited library entries are added to the prompt.
+The generated plan and revision remain subject to the existing typed
+validation and transaction boundaries. Local deterministic planning cannot
+interpret arbitrary instructions; the Antigravity CLI's independently
+configured tool environment is not used for in-app untrusted skill
+injection. Skill guides never confer execution privileges. External
+authorized agents can use their own skill loader and opt into the existing
+Genjutsu stdio MCP bridge; marketplace sign-in/content delivery is separate.
