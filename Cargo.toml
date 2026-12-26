@@ -9,6 +9,8 @@ tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Already used by rustls; Commons publishes original SHA-1 digests for integrity.
+ring = "0.17"
 tower-http = { version = "0.6", features = ["fs", "limit"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 [profile.release]

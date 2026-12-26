@@ -1,0 +1,13 @@
+# Native creative quality roadmap
+
+The target is professional output, not parity-by-feature-count. Preserve the lightweight Rust/Axum backend and existing Canvas compositor, with no HyperFrames or Node runtime dependency. Build original implementations of useful general capabilities rather than copying another product's code, generated showreels, visuals, or audio. HyperFrames' [official overview](https://hyperframes.heygen.com/developers/overview) documents the broader professional category; no external engine benchmark has been run.
+
+1. Editable kinetic typography and project design identity: validated font styles, deterministic stagger/enter/exit motion, measured wrapping and no silent truncation, safe-area and contrast warnings.
+2. Parametric full-frame layouts and original reusable motion graphic primitives: cards, callouts, charts, editable layer placement/masks/z-order, consistent palette and typography. Make them genuine timeline properties and real worker events.
+3. Native composition quality/repair loop: bounded frame samples around scene boundaries, overflow/safe-area, overlap and readable text checks, useful diagnostic evidence. Never treat a static or black frame as automatically wrong.
+4. Expressive speech captions using actual supplied or local Whisper timestamps, original audio timing, readable groups and explicit fallback. No invented word alignment.
+5. Richer validated transitions and reusable project presets. Preserve actual frame-relative keyframes and durable undo/redo.
+
+## Proposed acceptance rubric
+
+Use original synthetic, no-account fixtures: geometric product launch (8 s), data-driven explainer (12 s), and instructional caption short (8 s). Compare against an exact pre-change baseline on the same machine. Check complete decoded output and exact expected frame count, deterministic repeated/out-of-order frame capture, no unintended safe-area breach (portrait normalized to x=72–1008 and y=148–1680 on 1080×1920), no silent loss of supplied text, contrast ≥4.5:1 where ordinary text needs a legible plate, and inspect transition/motion boundary frames. Where practical, compare matched original tasks with documented competitor output categories without importing their demos or bundling their engine. Independent human review scores hierarchy, readability, motion, rhythm and visual coherence; record sample count and rubric. Target no new mandatory dependency, less than 200 KiB binary increase per isolated typography milestone, bounded caches, and no more than 15% p95 fixed-fixture frame-render slowdown measured on the same host. These are targets, not measured current claims. Do not claim equal or superior quality until comparable controls and outputs support that conclusion.

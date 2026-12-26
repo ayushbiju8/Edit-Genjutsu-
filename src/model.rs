@@ -1,5 +1,6 @@
 use crate::effects::MediaEffects;
 use crate::keyframes::{self, Keyframe, Property};
+use crate::transitions::SceneTransition;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -10,6 +11,8 @@ pub struct Asset {
     pub kind: String,
     pub url: String,
     pub duration: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::sources::Provenance>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Clip {
@@ -29,6 +32,8 @@ pub struct Clip {
     pub motion: String,
     #[serde(default)]
     pub effects: MediaEffects,
+    #[serde(default)]
+    pub transition: SceneTransition,
     #[serde(default = "default_layout")]
     pub layout: String,
     #[serde(default)]
@@ -92,6 +97,7 @@ impl Clip {
         r.start += offset;
         r.duration -= offset;
         r.fade_in = 0.;
+        r.transition = SceneTransition::default();
         r.fade_out = r.fade_out.min(r.duration);
         r.motion_offset += offset;
         r.keyframes = rk;
@@ -112,6 +118,7 @@ impl Clip {
             color: "#c2ef54".into(),
             motion: "rise".into(),
             effects: MediaEffects::default(),
+            transition: SceneTransition::default(),
             layout: default_layout(),
             source_in: 0.,
             volume: 1.,
@@ -236,6 +243,7 @@ impl Project {
             {
                 return Err("Invalid clip properties or time range".into());
             }
+            c.transition.validate(c.track == "Scenes")?;
             c.effects.validate()?;
             if c.track != "Media" && c.effects != MediaEffects::default() {
                 return Err("Media effects require a Media clip".into());
@@ -329,6 +337,7 @@ impl Project {
                     c = l
                 }
                 c.id = id;
+                c.transition = original.transition;
                 p.clips[idx] = c;
             }
             Command::Reset {
@@ -374,6 +383,7 @@ pub struct Creative {
     pub motion: String,
     pub sticker: String,
     pub effects: MediaEffects,
+    pub transition: SceneTransition,
 }
 impl Default for Creative {
     fn default() -> Self {
@@ -386,6 +396,7 @@ impl Default for Creative {
             motion: "drift".into(),
             sticker: String::new(),
             effects: MediaEffects::default(),
+            transition: SceneTransition::default(),
         }
     }
 }
@@ -407,6 +418,7 @@ pub fn valid_color(value: &str) -> bool {
 }
 impl Creative {
     pub fn validate(&self, visuals: usize) -> Result<(), String> {
+        self.transition.validate(true)?;
         self.effects.validate()?;
         let visual_ok = self.visual == "auto"
             || SHAPES.contains(&self.visual.as_str())
@@ -597,6 +609,7 @@ mod tests {
             kind: "image".into(),
             url: String::new(),
             duration: 0.,
+            source: None,
         };
         let assets = vec![a("forest.jpg"), a("ocean-wave.jpg")];
         let mut scene = rule_plan("Ocean waves. Second. Third.").scenes.remove(0);

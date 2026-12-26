@@ -12,7 +12,7 @@ ROOT=pathlib.Path(__file__).resolve().parents[1]
 PORT=int(os.environ.get("EG_TEST_PORT","17903"));BASE=f"http://127.0.0.1:{PORT}"
 binary=pathlib.Path(os.environ.get("EG_TEST_BINARY",os.environ.get("EG_BINARY",str(ROOT/"target/debug/edit-genjutsu"))))
 sizes=[(1366,768),(1280,720),(1024,600)]
-selectors=["#run","#refine","#stop","#export","#newProject","#projectPicker","#timelineZoom","#timelineFit","#timelineSnap","#previewPlay","#scrub",".assets label.small-btn"]
+selectors=["#run","#refine","#stop","#export","#newProject","#projectPicker","#timelineZoom","#timelineFit","#timelineSnap","#previewPlay","#scrub",".assets label.small-btn","#findWebMedia"]
 with tempfile.TemporaryDirectory(prefix="eg-desktop-layout-") as temp:
     tmp=pathlib.Path(temp);video=tmp/"desktop-marker.webm";tone=tmp/"technical-tone.wav"
     subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","testsrc2=s=320x180:r=30:d=1","-c:v","libvpx","-threads","1","-deadline","realtime",str(video)],check=True)
@@ -73,6 +73,35 @@ with tempfile.TemporaryDirectory(prefix="eg-desktop-layout-") as temp:
             assert page.locator(".worker.active").count()==0
             assert not page.locator("#refine").is_disabled()
             inspect(1024,600,"manual",("#audioRolesButton","#proxyAsset","#proxyMake","#proxyUse"))
+            # More than the header's center: actual dialogs and chooser must
+            # remain clickable when an expanded inspection causes asset scrolling.
+            for w,h in sizes:
+                page.set_viewport_size({"width":w,"height":h})
+                page.evaluate("window.scrollTo(0,0); document.querySelector('.assets').scrollTop=0")
+                page.locator("#visualInspectionPanel summary").scroll_into_view_if_needed()
+                page.locator("#visualInspectionPanel summary").click()
+                page.evaluate("document.querySelector('.assets').scrollTop=document.querySelector('.assets').scrollHeight")
+                page.wait_for_timeout(150)
+                for sel in [".assets label.small-btn","#audioRolesButton","#findWebMedia"]:
+                    assert page.locator(sel).evaluate("""e=>{const r=e.getBoundingClientRect(),h=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);return !!h&&(e===h||e.contains(h))}"""),(w,h,sel)
+                page.locator("#findWebMedia").click()
+                assert page.locator("#webSourceDialog").evaluate("e=>e.open")
+                page.locator("#sourceClose").click()
+                page.locator("#audioRolesButton").click()
+                assert page.locator("#audioRolesDialog").evaluate("e=>e.open")
+                page.locator("#audioRolesDialog button.primary").click()
+                # Real native chooser through the visible Import label, no
+                # synthetic file-selection bypass. Cancel without extra media.
+                with page.expect_file_chooser() as chooser:
+                    page.locator(".assets label.small-btn").click()
+                chooser.value.set_files([])
+                page.evaluate("document.querySelector('.assets').scrollTop=0")
+                page.locator("#visualInspectionPanel summary").scroll_into_view_if_needed()
+                page.locator("#visualInspectionPanel summary").click()
+                page.evaluate("document.querySelector('.assets').scrollTop=0")
+                print(f"PASS {w}x{h} scrolled tool panel: real web/audio dialogs and import chooser",flush=True)
+            page.set_viewport_size({"width":1024,"height":600})
+            page.evaluate("window.scrollTo(0,0);document.querySelector('.assets').scrollTop=0")
             page.locator("#videoProxyPanel summary").click()
             page.locator("#brief").fill("Desktop clearance. Accessible controls. A clean preview.")
             page.locator("#duration").select_option("15")

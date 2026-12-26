@@ -8,8 +8,13 @@ mod provider;
 mod proxy;
 mod quality;
 mod revision;
+mod sources;
+mod stock_video;
 mod transcribe;
+mod transitions;
+mod visual;
 mod workspace_lock;
+mod youtube;
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -59,6 +64,9 @@ struct App {
     cancel: Arc<AtomicBool>,
     uploads: Arc<AtomicUsize>,
     proxies: Arc<proxy::Manager>,
+    visual_inspector: Arc<visual::Inspector>,
+    sources: Arc<sources::Manager>,
+    stock_video: Arc<stock_video::Manager>,
 }
 struct Inner {
     p: Project,
@@ -349,8 +357,14 @@ async fn agent_export(State(a): State<App>, Json(e): Json<RequestExport>) -> Api
 async fn undo(State(a): State<App>, Path(dir): Path<String>, headers: HeaderMap) -> Api<Value> {
     let mut i = a.inner.lock().await;
     require_context(&i, &headers)?;
-    if busy(&i) || a.uploads.load(Ordering::SeqCst) != 0 || a.proxies.is_busy() {
-        return Err(conflict("Wait for active jobs, imports or video proxies"));
+    if busy(&i)
+        || a.uploads.load(Ordering::SeqCst) != 0
+        || a.proxies.is_busy()
+        || a.visual_inspector.is_busy()
+    {
+        return Err(conflict(
+            "Wait for active jobs, imports, inspection or video proxies",
+        ));
     }
     let mut history = i.history.clone();
     let mut redo = i.redo.clone();
@@ -407,9 +421,13 @@ fn install_project(i: &mut Inner, id: String, saved: projects::Saved) {
 }
 fn idle_workspace(a: &App, i: &Inner, headers: &HeaderMap) -> Result<(), ErrApi> {
     require_context(i, headers)?;
-    if busy(i) || a.uploads.load(Ordering::SeqCst) != 0 || a.proxies.is_busy() {
+    if busy(i)
+        || a.uploads.load(Ordering::SeqCst) != 0
+        || a.proxies.is_busy()
+        || a.visual_inspector.is_busy()
+    {
         return Err(conflict(
-            "Finish or cancel active jobs, imports and video proxies before switching projects",
+            "Finish or cancel active jobs, imports, visual inspection and video proxies before switching projects",
         ));
     }
     Ok(())
@@ -465,9 +483,9 @@ async fn upload(State(a): State<App>, headers: HeaderMap, mut multipart: Multipa
     let _upload = {
         let i = a.inner.lock().await;
         require_context(&i, &headers)?;
-        if busy(&i) || a.proxies.is_busy() {
+        if busy(&i) || a.proxies.is_busy() || a.visual_inspector.is_busy() {
             return Err(conflict(
-                "Finish active jobs and video proxies before importing",
+                "Finish active jobs and inspection before importing",
             ));
         }
         a.uploads.fetch_add(1, Ordering::SeqCst);
@@ -539,6 +557,7 @@ async fn upload(State(a): State<App>, headers: HeaderMap, mut multipart: Multipa
         kind: kind.into(),
         url: format!("/media/{filename}"),
         duration,
+        source: None,
     };
     let mut i = a.inner.lock().await;
     if busy(&i) {
@@ -568,6 +587,8 @@ struct Generate {
     audio_roles: Option<audio::Assignments>,
     #[serde(default)]
     caption_mode: transcribe::CaptionMode,
+    #[serde(default)]
+    visual_asset_ids: Option<Vec<String>>,
 }
 async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Generate>) -> Api<Value> {
     if g.brief.trim().is_empty()
@@ -580,12 +601,17 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
     }
     let mut i = a.inner.lock().await;
     require_context(&i, &headers)?;
-    if busy(&i) || a.uploads.load(Ordering::SeqCst) != 0 || a.proxies.is_busy() {
+    if busy(&i)
+        || a.uploads.load(Ordering::SeqCst) != 0
+        || a.proxies.is_busy()
+        || a.visual_inspector.is_busy()
+    {
         return Err(conflict(
-            "Finish the active job, media import or video proxy first",
+            "Finish the active job, media import, inspection or video proxy first",
         ));
     }
     audio::assignments(&i.p.assets, g.audio_roles.as_ref()).map_err(err)?;
+    sources::scoped_visuals(&i.p.assets, g.visual_asset_ids.as_deref()).map_err(err)?;
     i.running = true;
     a.cancel.store(false, Ordering::SeqCst);
     event(
@@ -630,7 +656,11 @@ async fn revise(State(a): State<App>, headers: HeaderMap, Json(r): Json<Revise>)
             "Project or revision changed; refresh before refining",
         ));
     }
-    if busy(&i) || a.uploads.load(Ordering::SeqCst) != 0 || a.proxies.is_busy() {
+    if busy(&i)
+        || a.uploads.load(Ordering::SeqCst) != 0
+        || a.proxies.is_busy()
+        || a.visual_inspector.is_busy()
+    {
         return Err(conflict("Finish the active job or media import first"));
     }
     let scope = revision::Scope::new(&i.p, r.clip_id.as_deref()).map_err(err)?;
@@ -746,12 +776,7 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
     let total_frames = (g.duration * fps).round() as u32;
     let duration = total_frames as f64 / fps;
     let assets = snapshot.assets;
-    let visuals: Vec<_> = assets
-        .iter()
-        .filter(|x| x.kind == "image" || x.kind == "video")
-        .take(30)
-        .cloned()
-        .collect();
+    let visuals = sources::scoped_visuals(&assets, g.visual_asset_ids.as_deref())?;
     let assigned_audio = audio::assignments(&assets, g.audio_roles.as_ref())?;
     let narration = assigned_audio
         .iter()
@@ -763,10 +788,60 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         duration,
         &visuals,
         g.share_asset_labels,
+        g.visual_asset_ids.is_some(),
     )
     .await?;
+    if g.visual_asset_ids.is_some() && !sources::plan_uses_scoped_visual(&plan, &visuals) {
+        return Err("The requested planner did not use any selected web visuals; try local planner or refine your brief".into());
+    }
     for s in &plan.scenes {
         s.creative.validate(visuals.len())?;
+    }
+    // Local fit decisions use explicit cached inspections first, then at most
+    // three metadata-only probes for distinct selected unknown sources. This
+    // does not decode samples or send media metrics to external providers.
+    let local_fit_override = (g.provider == "local")
+        .then(|| visual::explicit_fit(&g.brief))
+        .flatten();
+    let mut local_fits: HashMap<String, Option<(visual::Fit, &'static str)>> = HashMap::new();
+    if g.provider == "local" && visual::permits_automatic_fit(&g.brief) {
+        let mut probes = 0;
+        for (k, scene) in plan.scenes.iter().enumerate() {
+            if scene.creative.effects.fit != "cover" {
+                continue;
+            }
+            let Some(asset) = match_visual(scene, &visuals, k)
+                .and_then(|idx| visuals.get(idx))
+                .filter(|asset| asset.kind != "video" || asset.duration >= 1. / fps)
+            else {
+                continue;
+            };
+            if local_fits.contains_key(&asset.id) {
+                continue;
+            }
+            if let Some(fit) = a.visual_inspector.cached_fit(&a.root, asset) {
+                local_fits.insert(asset.id.clone(), Some((fit, "local source inspection")));
+            } else if probes < 3 {
+                probes += 1;
+                job_event(
+                    a,
+                    "Assets",
+                    "editing",
+                    "Measuring selected source aspect locally (metadata only)",
+                )
+                .await;
+                let measured = tokio::select! {
+                    result=visual::quick_fit(&a.root,asset)=>result.ok(),
+                    _=async {while !a.cancel.load(Ordering::SeqCst) {sleep(Duration::from_millis(50)).await;}}=>return Err("Editing cancelled before source metadata completed".into()),
+                };
+                local_fits.insert(
+                    asset.id.clone(),
+                    measured.map(|fit| (fit, "bounded local source metadata")),
+                );
+            } else {
+                local_fits.insert(asset.id.clone(), None);
+            }
+        }
     }
     let spans = scene_spans(&plan, total_frames);
     job_commit(
@@ -802,13 +877,15 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         c.layout = s.creative.layout.clone();
         c.color = s.creative.accent.clone();
         c.motion = "none".into();
-        job_commit(
-            a,
-            "Script",
-            Command::Add { clip: c },
-            "Created editable story beat",
-        )
-        .await?;
+        if k > 0 {
+            c.transition = s.creative.transition;
+        }
+        let message = match c.transition.kind {
+            transitions::TransitionKind::Cut => "Created editable story beat",
+            transitions::TransitionKind::DipBlack => "Created story beat with dip to black",
+            transitions::TransitionKind::DipWhite => "Created story beat with dip to white",
+        };
+        job_commit(a, "Script", Command::Add { clip: c }, message).await?;
     }
     job_event(a, "Script", "done", "All scene beats created").await;
     job_event(
@@ -848,13 +925,33 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         c.motion = s.creative.motion.clone();
         // Persist validated creative media effects in actual clips.
         c.effects = s.creative.effects.clone();
+        let mut fit_note = String::new();
+        if usable.is_some()
+            && let Some(mode) = local_fit_override
+        {
+            c.effects.fit = mode.into();
+            fit_note = format!("; explicit local {mode} fit request");
+        } else if c.effects.fit == "cover" {
+            if let Some((hint, basis)) = usable
+                .and_then(|asset| local_fits.get(&asset.id))
+                .and_then(Option::as_ref)
+            {
+                if hint.mode == "contain" {
+                    c.effects.fit = "contain".into();
+                    fit_note = format!(
+                        "; contain from {basis} (estimated cover crop {:.0}%)",
+                        hint.cover_crop_pct
+                    );
+                }
+            }
+        }
         let remaining = dur - c.duration;
         let next_start = start + c.duration;
         job_commit(
             a,
             "Assets",
             Command::Add { clip: c },
-            &format!("Scene {}: selected {}", k + 1, visual_name),
+            &format!("Scene {}: selected {}{}", k + 1, visual_name, fit_note),
         )
         .await?;
         if remaining >= 1. / fps - 1e-6 {
@@ -1248,9 +1345,9 @@ fn spawn_encoder(
 
 async fn start_export(State(a): State<App>, Json(x): Json<StartExport>) -> Api<Value> {
     let mut i = a.inner.lock().await;
-    if a.proxies.is_busy() {
+    if a.proxies.is_busy() || a.visual_inspector.is_busy() {
         return Err(conflict(
-            "Finish or cancel the video proxy before exporting",
+            "Finish or cancel video proxy / visual inspection before exporting",
         ));
     }
     if i.running || a.uploads.load(Ordering::SeqCst) != 0 || i.p.revision != x.revision {
@@ -1495,7 +1592,31 @@ async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
         .get_mut(&id)
         .ok_or_else(|| err("Unknown export"))?;
     let was_cancelled = *rx.borrow() || job.status == "cancelling";
+    let credits = sources::credits(&i.p);
+    let credits_path = a.root.join("exports").join(format!("{id}.credits.txt"));
+    let mut credits_created = false;
+    if verified && !was_cancelled {
+        if let Some(text) = &credits {
+            use std::io::Write;
+            verified = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&credits_path)
+                .and_then(|mut f| {
+                    credits_created = true;
+                    f.write_all(text.as_bytes())
+                })
+                .is_ok();
+        }
+    }
     verified = verified && !was_cancelled && std::fs::rename(&tmp, &out).is_ok();
+    if !verified && credits_created {
+        let _ = std::fs::remove_file(&credits_path);
+    }
+    let job = i
+        .exports
+        .get_mut(&id)
+        .ok_or_else(|| err("Unknown export"))?;
     job.status = if verified {
         "done"
     } else if was_cancelled {
@@ -1534,7 +1655,7 @@ async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
         event(&mut i, "QA", "done", &report.summary(), None);
     }
     Ok(Json(
-        json!({"url":format!("/exports/{id}.mp4"),"frames":exp.expected,"width":exp.width,"height":exp.height,"quality":audit}),
+        json!({"url":format!("/exports/{id}.mp4"),"frames":exp.expected,"width":exp.width,"height":exp.height,"quality":audit,"credits_url":credits_created.then(||format!("/exports/{id}.credits.txt"))}),
     ))
 }
 async fn video_proxy_status(State(a): State<App>) -> Api<Value> {
@@ -1552,9 +1673,9 @@ async fn start_video_proxy(
 ) -> Api<Value> {
     let i = a.inner.lock().await;
     require_context(&i, &headers)?;
-    if busy(&i) || a.uploads.load(Ordering::SeqCst) != 0 {
+    if busy(&i) || a.uploads.load(Ordering::SeqCst) != 0 || a.visual_inspector.is_busy() {
         return Err(conflict(
-            "Finish active jobs and imports before creating a proxy",
+            "Finish active jobs, inspection and imports before creating a proxy",
         ));
     }
     let asset =
@@ -1577,6 +1698,39 @@ async fn cancel_video_proxy(
     }
     let status = a.proxies.cancel(&id).await.map_err(err)?;
     Ok(Json(json!(status)))
+}
+async fn inspect_visual_asset(
+    State(a): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Api<Value> {
+    let (asset, project_id, _lease) = {
+        let i = a.inner.lock().await;
+        require_context(&i, &headers)?;
+        if busy(&i) || a.uploads.load(Ordering::SeqCst) != 0 || a.proxies.is_busy() {
+            return Err(conflict(
+                "Finish active jobs and imports before inspecting media",
+            ));
+        }
+        let asset =
+            i.p.assets
+                .iter()
+                .find(|x| x.id == id && ["image", "video"].contains(&x.kind.as_str()))
+                .cloned()
+                .ok_or_else(|| err("Unknown visual asset"))?;
+        let lease = a.visual_inspector.try_begin().map_err(|e| conflict(&e))?;
+        (asset, i.active_id.clone(), lease)
+    };
+    let (report, cached) = a
+        .visual_inspector
+        .inspect(&a.root, &asset)
+        .await
+        .map_err(err)?;
+    let i = a.inner.lock().await;
+    if i.active_id != project_id || !i.p.assets.iter().any(|x| x.id == id && x.url == asset.url) {
+        return Err(conflict("Project or source changed; reopen its inspection"));
+    }
+    Ok(Json(json!({"report":report,"cached":cached})))
 }
 async fn audio_waveform(
     State(a): State<App>,
@@ -1639,6 +1793,15 @@ async fn effects_module() -> impl IntoResponse {
         include_str!("../web/effects.mjs"),
     )
 }
+async fn transitions_module() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("../web/transitions.mjs"),
+    )
+}
 async fn presence_module() -> impl IntoResponse {
     (
         [(
@@ -1664,6 +1827,15 @@ async fn proxy_module() -> impl IntoResponse {
             "application/javascript; charset=utf-8",
         )],
         include_str!("../web/proxy.mjs"),
+    )
+}
+async fn visual_module() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("../web/visual.mjs"),
     )
 }
 #[tokio::main]
@@ -1712,6 +1884,9 @@ async fn main() {
         cancel: Arc::new(AtomicBool::new(false)),
         uploads: Arc::new(AtomicUsize::new(0)),
         proxies: Arc::new(proxy::Manager::new(&root)),
+        visual_inspector: Arc::new(visual::Inspector::new()),
+        sources: Arc::new(sources::Manager::new()),
+        stock_video: Arc::new(stock_video::Manager::new()),
     };
     let app = Router::new()
         .route("/", get(index))
@@ -1719,10 +1894,20 @@ async fn main() {
         .route("/app.js", get(js))
         .route("/motion.mjs", get(motion_module))
         .route("/effects.mjs", get(effects_module))
+        .route("/transitions.mjs", get(transitions_module))
         .route("/presence.mjs", get(presence_module))
         .route("/timeline.mjs", get(timeline_module))
         .route("/audio.mjs", get(audio_module))
         .route("/proxy.mjs", get(proxy_module))
+        .route("/visual.mjs", get(visual_module))
+        .route("/api/visual/{id}/inspect", post(inspect_visual_asset))
+        .route("/sources.mjs", get(sources::module))
+        .route("/youtube.mjs", get(youtube::module))
+        .route("/api/sources/youtube", post(youtube::search))
+        .route("/api/sources/search", post(sources::search))
+        .route("/api/sources/import", post(sources::import))
+        .route("/api/stock-video/search", post(stock_video::search))
+        .route("/api/stock-video/import", post(stock_video::import))
         .route("/api/video/proxies", get(video_proxy_status))
         .route("/api/video/{id}/proxy", post(start_video_proxy))
         .route("/api/video/{id}/proxy/cancel", post(cancel_video_proxy))

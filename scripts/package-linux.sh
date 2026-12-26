@@ -29,6 +29,8 @@ name="edit-genjutsu-$version-linux-$arch$variant"
 mkdir -p "$stage/$name"
 install -m 755 "$target_root/release/edit-genjutsu" "$stage/$name/edit-genjutsu"
 install -m 755 run.sh "$stage/$name/run.sh"
+mkdir -p "$stage/$name/scripts"
+install -m 755 scripts/headless-export.py "$stage/$name/scripts/headless-export.py"
 install -m 644 README.md LICENSE "$stage/$name/"
 cp -R docs "$stage/$name/docs"
 command -v python3 >/dev/null || { echo "Python 3 is needed on the build computer to collect third-party notices." >&2; exit 1; }

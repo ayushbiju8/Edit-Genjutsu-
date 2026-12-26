@@ -240,6 +240,7 @@ mod tests {
             kind: "audio".into(),
             url: format!("/media/{id}.wav"),
             duration,
+            source: None,
         }
     }
     #[test]

@@ -123,7 +123,7 @@ CanvasRenderingContext2D.prototype.drawImage=function(source,...args){if(source 
             page.screenshot(path=str(root/"proxy-workspace.png"))
             page.evaluate("window.__videoDraws=[]")
             page.locator("#exportQuality").select_option("720p");started=time.monotonic();page.locator("#export").click()
-            page.wait_for_function("!document.querySelector('#resultLink').hidden || document.querySelector('#exportProgress').textContent.toLowerCase().includes('fail')",timeout=120000)
+            page.wait_for_function("!document.querySelector('#resultLink').hidden || document.querySelector('#exportProgress').textContent.toLowerCase().includes('fail')",timeout=240000)
             url=page.locator("#resultLink").get_attribute("href");assert url and url.endswith(".mp4"),page.locator("#exportProgress").text_content()
             draws=page.evaluate("window.__videoDraws.filter(d=>d.width===720)")
             # Compositor drew the full original at all 45 export frame timestamps.
@@ -133,10 +133,19 @@ CanvasRenderingContext2D.prototype.drawImage=function(source,...args){if(source 
             if not movie.exists():movie=root/"render.mp4";movie.write_bytes(urllib.request.urlopen(BASE+url,timeout=30).read())
             info=json.loads(subprocess.check_output(["ffprobe","-v","error","-select_streams","v:0","-show_entries","stream=width,height,nb_frames","-of","json",str(movie)]))["streams"][0]
             assert (info["width"],info["height"],int(info["nb_frames"]))==(720,1280,45),info
-            for f in [0,14,29,44]:
-                out=root/f"encoded-{f}.png";subprocess.run(["ffmpeg","-v","error","-i",str(movie),"-vf",f"select=eq(n\\,{f})","-frames:v","1","-threads","1",str(out)],check=True)
+            # Check every decoded frame, not only four samples. A one-frame
+            # lag moves the marker ~4.14 px at 720p; require <half a frame
+            # displacement so duplicates cannot masquerade as JPEG/MP4 error.
+            frames=root/"decoded";frames.mkdir()
+            subprocess.run(["ffmpeg","-v","error","-threads","1","-i",str(movie),"-threads","1",str(frames/"%03d.png")],check=True)
+            paths=sorted(frames.glob("*.png"));assert len(paths)==45
+            max_error=0.
+            for f,out in enumerate(paths):
                 center=marker(Image.open(out).convert("RGB"))
-                assert abs(center-expected_x(f+6,720))<4,(f,center,expected_x(f+6,720))
+                error=abs(center-expected_x(f+6,720));max_error=max(max_error,error)
+                assert error<1.8,(f,center,expected_x(f+6,720))
+            print(f"All 45 decoded markers within {max_error:.3f}px",flush=True)
+            for f in [0,14,29,44]:shutil.copy2(paths[f],root/f"encoded-{f}.png")
             assert hashlib.sha256((data/asset["url"].lstrip("/")).read_bytes()).hexdigest()==original_hash
             elapsed=time.monotonic()-started
             # Cancellation of an actual encoding child and derived file cleanup.

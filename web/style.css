@@ -83,3 +83,32 @@
  .preview{position:sticky;top:62px;height:calc(100vh - 67px);min-height:320px}
  .assets,.brief{min-height:0}
 }
+#sceneTransition{border:1px solid var(--line,#40335e);border-radius:7px;padding:6px;margin:5px 0;background:rgba(141,113,210,.06)}
+#sceneTransition[hidden]{display:none}
+#sceneTransition summary{cursor:pointer;padding:3px 2px;font-size:11px;font-weight:600;color:#cbb9e9}
+#sceneTransition label{margin-top:4px}
+
+#visualInspectionPanel{margin:4px 7px;padding:5px 7px;border:1px solid #513e76;border-radius:7px;font-size:10px;color:#d2bfef;background:#211638}#visualInspectionPanel[hidden],#visualResult[hidden]{display:none}#visualInspectionPanel summary{cursor:pointer;font-weight:600;margin:2px 0}.visual-controls{display:flex;align-items:center;gap:5px;margin:4px 0}.visual-controls select{flex:1;min-width:0;background:#110b26;border:1px solid #4c3770;border-radius:4px;color:#f4eaf9;padding:3px;font-size:10px}.visual-controls button{white-space:nowrap;font-size:10px;padding:3px 5px}#visualStatus,.visual-note{display:block;font-size:10px;line-height:1.25;color:#b5a5ce}.visual-note{color:#a192bc;margin:4px 0 1px}.visual-dimensions{margin:5px 0;color:#e2d3f8}.visual-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;margin:4px 0}.visual-metrics div{padding:4px;border:1px solid #3a2b55;border-radius:4px}.visual-metrics dt{color:#a99ac7}.visual-metrics dd{margin:1px 0 0;color:#eae1fc;font-weight:600}.visual-fit{margin:4px 0;color:#c2ef60}.visual-samples{display:flex;gap:3px;margin:4px 0}.visual-sample{display:block;flex:1;min-width:10px;height:15px;border:1px solid #6b5887;border-radius:3px}
+/* Explicit, local-first web sourcing. Modal avoids displacing editing controls. */
+#findWebMedia{padding:4px 6px;white-space:nowrap;flex:1.6;font-size:10px}
+#webSourceDialog{width:min(550px,92vw);max-height:90vh;overflow:auto;border:1px solid #674b8c;border-radius:12px;background:#22163f;color:var(--txt);padding:20px;box-shadow:0 20px 72px #070410bd}#webSourceDialog::backdrop{background:#090512bd}#webSourceDialog h2{margin:0 0 7px;font-size:18px}#webSourceDialog h3{margin:14px 0 6px;font-size:12px}#webSourceDialog label[for=sourceTopic]{display:block;margin:10px 0 4px;font-weight:600}#sourceTopic{width:100%;padding:8px;background:#180f2b;border:1px solid #624b85;border-radius:6px;color:var(--txt)}.source-actions{display:flex;gap:7px;justify-content:flex-end;margin-top:10px;flex-wrap:wrap}.source-results{display:grid;gap:6px;max-height:240px;overflow:auto}.source-result{display:flex;align-items:flex-start;padding:7px;gap:8px;border:1px solid #4a3672;background:#26183f;border-radius:6px}.source-result input{accent-color:var(--lime);flex:none}.source-result strong,.source-result span,.source-credits strong,.source-credits span{display:block;overflow-wrap:anywhere}.source-result span,.source-credits span{font-size:10px;color:var(--muted)}.source-links{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:4px}.source-links a,.source-credits a,#sourceExportLink{color:#c7fa6f;text-decoration:underline;font-size:11px}.source-credits{max-height:100px;overflow:auto;padding-left:18px;margin:0}.source-credits li{margin-bottom:5px}.source-credits a{padding-right:8px}#sourceStatus{padding:4px 0;font-size:11px;color:#d1c1e6}.source-error{color:#ffa2bc!important}.asset-card[data-web-source=true]::after{content:"WEB";position:absolute;top:1px;right:2px;color:#e7d8ff;background:#523378;font-size:7px;padding:1px 3px;border-radius:3px}
+.youtube-reference{border-top:1px solid #543e76;margin-top:12px;padding-top:4px}
+.youtube-reference h3{display:flex;align-items:center;gap:10px}.youtube-reference h3 a{display:inline-flex;padding:3px;background:#22163f}.youtube-reference h3 img{display:block;width:29px;height:21px}
+#youtubeReferenceStatus{padding:6px 0;font-size:11px;color:#d1c1e6}.youtube-reference-results{padding:0;list-style:none;display:grid;gap:5px;max-height:180px;overflow:auto}
+.youtube-reference-result{border:1px solid #4a3672;border-radius:6px;padding:7px;background:#26183f;overflow-wrap:anywhere}.youtube-reference-result a{color:#c7fa6f;text-decoration:underline;font-size:12px}.youtube-reference-result span{display:block;font-size:10px;color:var(--muted);margin-top:3px}
+
+/* Asset tools stay reachable when selecting a card scrolls an overflowing
+   desktop asset panel. Keep a complete card row even with both tool sections. */
+.assets{overflow:auto;scrollbar-width:thin;scrollbar-color:#624a85 #1b1234;--asset-head-height:34px}
+.assets>.panelhead,.assets>.pills,.assets>#videoProxyPanel,.assets>#visualInspectionPanel{flex:none}
+.assets>.panelhead{position:sticky;top:0;z-index:5;height:var(--asset-head-height)}
+.assets>.pills{position:sticky;top:var(--asset-head-height);z-index:4;background:#211539}
+.assets>.asset-grid{flex:1 0 65px;min-height:65px;align-content:start}
+@media(max-height:750px){.assets{--asset-head-height:29px}}
+/* A short laptop viewport has room for a larger workspace when a proxy
+   inspector is expanded; normal editing keeps the earlier compact layout. */
+@media(max-height:650px) and (min-width:760px){
+ .left-space:has(#videoProxyPanel[open]:not([hidden])){grid-template-rows:496px 215px 62px}
+ .workspace:has(#videoProxyPanel[open]:not([hidden])){height:496px}
+ .workspace:has(#videoProxyPanel[open]:not([hidden]))>.middle{grid-template-rows:minmax(292px,1fr) minmax(196px,1fr)}
+}

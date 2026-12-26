@@ -136,16 +136,30 @@ export async function loadVisualAsset(asset,strict,cache){
  }
  return null;
 }
+// HTMLMediaElement seeked means the decoder has settled, not that the new
+// video frame has reached the compositor. In Chromium an immediate drawImage
+// can still read the previous frame, despite currentTime already being correct.
+// Observe presentation before drawing. The rAF fallback covers seeks inside
+// the same VFR/source-frame interval (which may emit no new-frame callback).
+const presentedPts=new WeakMap();
 export async function seekVideo(video,t){
  const target=seekTarget(video.duration,t);
  if(Math.abs(video.currentTime-target)<.0001&&!video.seeking&&video.readyState>=2)return;
  await new Promise((resolve,reject)=>{
-  const cleanup=()=>{clearTimeout(timer);for(const name of ['seeked','loadeddata','canplay'])video.removeEventListener(name,ready);for(const name of ['error','abort','emptied'])video.removeEventListener(name,bad)};
-  const ready=()=>{if(!video.seeking&&video.readyState>=2&&Math.abs(video.currentTime-target)<.05){cleanup();resolve()}};
+  let frameHandle=null,raf=null,settled=false,presented=false,turns=0;
+  const previous=presentedPts.get(video);
+  const cleanup=()=>{clearTimeout(timer);if(raf!==null)cancelAnimationFrame(raf);if(frameHandle!==null)video.cancelVideoFrameCallback?.(frameHandle);for(const name of ['seeked','loadeddata','canplay'])video.removeEventListener(name,ready);for(const name of ['error','abort','emptied'])video.removeEventListener(name,bad)};
+  const precise=()=>!video.seeking&&video.readyState>=2&&Math.abs(video.currentTime-target)<.002;
+  const done=()=>{if(!precise())return;cleanup();resolve()};
+  const barrier=()=>{raf=null;if(!settled||!precise())return;if(presented||++turns>=2){done();return}raf=requestAnimationFrame(barrier)};
+  const ready=()=>{if(!precise()||settled)return;settled=true;if(presented){done();return}raf=requestAnimationFrame(barrier)};
+  const onFrame=(_now,metadata)=>{frameHandle=null;presentedPts.set(video,metadata.mediaTime);if(previous===undefined||metadata.mediaTime!==previous){presented=true;if(settled&&precise()){done();return}}
+   if(frameHandle===null&&typeof video.requestVideoFrameCallback==='function')frameHandle=video.requestVideoFrameCallback(onFrame);
+  };
   const bad=()=>{cleanup();reject(Error('Video seek failed'))};
-  const timer=setTimeout(()=>{cleanup();reject(Error('Video seek exceeded 8 seconds'))},8000);
+  const timer=setTimeout(()=>{cleanup();reject(Error('Video seek/presentation exceeded 8 seconds'))},8000);
   for(const name of ['seeked','loadeddata','canplay'])video.addEventListener(name,ready);
   for(const name of ['error','abort','emptied'])video.addEventListener(name,bad);
-  try{video.currentTime=target;queueMicrotask(ready)}catch(e){cleanup();reject(e)}
+  try{if(typeof video.requestVideoFrameCallback==='function')frameHandle=video.requestVideoFrameCallback(onFrame);video.currentTime=target;queueMicrotask(ready)}catch(e){cleanup();reject(e)}
  });
 }
