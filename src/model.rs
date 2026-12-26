@@ -15,6 +15,8 @@ pub struct Asset {
     pub duration: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<crate::sources::Provenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voiceover: Option<crate::voiceover::Provenance>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Clip {
@@ -212,6 +214,25 @@ impl Project {
         }
         if ![24, 25, 30].contains(&self.fps) || self.width != 1080 || self.height != 1920 {
             return Err("Unsupported project format".into());
+        }
+        for asset in &self.assets {
+            if let Some(v) = &asset.voiceover {
+                if asset.kind != "audio"
+                    || asset.source.is_some()
+                    || !v.synthetic
+                    || !asset.duration.is_finite()
+                    || !(8000..=48000).contains(&v.sample_rate)
+                    || !matches!(v.channels, 1 | 2)
+                    || v.original_samples == 0
+                    || v.original_samples > 60 * v.sample_rate as u64
+                    || v.padded_samples < v.original_samples
+                    || v.padded_samples > v.original_samples + v.sample_rate as u64 / 24 + 2
+                    || (asset.duration - v.padded_samples as f64 / v.sample_rate as f64).abs()
+                        > 1e-6
+                {
+                    return Err("Invalid synthetic local voiceover provenance".into());
+                }
+            }
         }
         let mut seen = std::collections::HashSet::new();
         for c in &self.clips {
@@ -435,6 +456,8 @@ pub struct Creative {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graphic: Option<GraphicPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagram: Option<crate::diagram::DiagramPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typography: Option<crate::typography::Typography>,
 }
 impl Default for Creative {
@@ -451,6 +474,7 @@ impl Default for Creative {
             transition: SceneTransition::default(),
             presentation: ScenePresentation::Legacy,
             graphic: None,
+            diagram: None,
             typography: None,
         }
     }
@@ -476,6 +500,15 @@ impl Creative {
         self.transition.validate(true)?;
         if let Some(g) = &self.graphic {
             g.validate()?;
+        }
+        if let Some(d) = &self.diagram {
+            if self.graphic.is_some()
+                || !self.sticker.trim().is_empty()
+                || self.presentation != ScenePresentation::Clean
+            {
+                return Err("A model diagram requires clean presentation and no competing Motion card or sticker".into());
+            }
+            d.validate()?;
         }
         if let Some(t) = &self.typography {
             t.validate()?;
@@ -773,6 +806,7 @@ mod tests {
             url: String::new(),
             duration: 0.,
             source: None,
+            voiceover: None,
         };
         let assets = vec![a("forest.jpg"), a("ocean-wave.jpg")];
         let mut scene = rule_plan("Ocean waves. Second. Third.").scenes.remove(0);

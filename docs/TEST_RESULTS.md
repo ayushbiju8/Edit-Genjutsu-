@@ -158,3 +158,17 @@ The release extends the existing Rust data model and Canvas renderer, without im
 | Package | Static x86-64 musl final runtime 7,809,552 bytes, no dynamic NEEDED libraries. Pre-documentation archive 3,521,731 bytes, extracted and launched without Cargo in 0.015 s, generated 12 editable clips. System browser/FFmpeg remain required. |
 
 Diagram labels and chart source strings are supplied content and must not be treated as verified facts by the editor. The diagram authoring surface is native and editable; this version does not claim an unbounded model can create arbitrary engineering drawings. The proof cases are original controlled fixtures, not live-provider benchmark comparisons.
+
+## v0.10 native factual diagram planning, measured review repair and optional offline narration
+
+The core remains Rust/Canvas with no bundled model, browser or new mandatory dependency.
+
+| Check | Verified result |
+|---|---|
+| Root units | 67 optimized Rust tests and 44 JavaScript tests passed. |
+| Model-directed conceptual diagram | Actual one-request local mock model produced a guarded, editable 12-primitive conceptual diagram with explicit disclosure and actual Motion worker target. Inspector modified the node; strict actual 150-frame 720p decoded output preserved the edit and disclosure. Six invalid responses (unprovided label, competing card, geometry, HTML-like unsupported primitive, excess count, unsupported verified intent) were atomically rejected before existing timeline mutation. Local deterministic planning does not invent diagrams. No live model claim or independent verification of technical relationships. |
+| Explicit review-guided repair | Actual user selected an unused already-imported still and applied one revision: dominant scheduled still 100→75%, hold 4→2 s, one undo. Decoded output red (214,36,30) → selected blue (24,56,221) → unchanged red (214,36,30); all unrelated project fields retained. Stale, cross-project, invalid and unauthenticated preview/apply rejected. No model calls or new media fetch. This is a user-selected structural improvement, not semantic relevance or aesthetic verification. |
+| Optional local Piper | Real configured local English executable and model produced PCM mono 22,050 Hz; native waveform and saved local synthetic provenance, exact frame-grid duration, one atomic asset+Voice clip revision, undo/redo, overlap/stale/too-long/cancel rejection without mutation, restart exact bytes. Actual 150-frame H.264/AAC 5s decode, no external request or paid account. Same test on actual static executable passed with 39,168 original /39,690 padded samples, measured waveform peak .977. No bundled voice weights. |
+| Static package | Initial 8,043,024-byte x86_64 musl static ELF, no dynamic NEEDED dependencies, 3,618,727-byte compressed archive. Actual clean extraction/launcher without Cargo, 0.069s, 12 generated editable local clips. System browser, FFmpeg and optional configured executable/voice model remain separate. |
+
+Actual speech is user-supplied text, not voice cloning or automatic fact verification. Creative Repair requires an explicit human choice and does not imply an unused image is semantically appropriate. These original fixtures provide bounded functional evidence rather than full autonomous editorial or commercial quality parity.

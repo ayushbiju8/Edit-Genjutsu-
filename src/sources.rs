@@ -1100,6 +1100,7 @@ pub async fn import(
             url: format!("/media/{filename}"),
             duration: 0.,
             source: Some(d.source),
+            voiceover: None,
         });
     }
     let mut i = a.inner.lock().await;
@@ -1377,6 +1378,7 @@ mod tests {
                 url: format!("/media/{idx}.png"),
                 duration: 0.,
                 source: Some(c.source),
+                voiceover: None,
             })
         }
         assert!(credits(&p).is_none());
@@ -1510,6 +1512,7 @@ mod tests {
             proxies: Arc::new(crate::proxy::Manager::new(&root)),
             sources: manager.clone(),
             stock_video: Arc::new(crate::stock_video::Manager::new()),
+            voiceover: Arc::new(crate::voiceover::Manager::new()),
             visual_inspector: Arc::new(crate::visual::Inspector::new()),
         };
         let search_req = || SearchRequest {

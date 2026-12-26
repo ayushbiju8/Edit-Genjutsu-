@@ -494,6 +494,7 @@ pub async fn import(
             url: format!("/media/{filename}"),
             duration,
             source: Some(c.source),
+            voiceover: None,
         });
     }
     let mut i = a.inner.lock().await;
@@ -664,6 +665,7 @@ mod tests {
             visual_inspector: Arc::new(crate::visual::Inspector::new()),
             sources: Arc::new(sources::Manager::new()),
             stock_video: manager.clone(),
+            voiceover: Arc::new(crate::voiceover::Manager::new()),
         };
         let f = json!({"videos":[fixture(LINK)]});
         // Audio track and oversize each fail before durable project mutation.

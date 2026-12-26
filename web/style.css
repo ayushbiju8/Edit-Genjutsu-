@@ -139,3 +139,22 @@
 #diagramPanel label{display:flex;align-items:center;justify-content:space-between;gap:6px;}
 #diagramPanel label input,#diagramPanel label select{min-width:80px;max-width:58%;}
 .diagram-buttons{display:grid;grid-template-columns:1fr 1fr;gap:4px;margin:6px 0;}
+
+/* Explicit current-revision creative repair; no automatic changes. */
+#improveEdit{margin-left:auto;padding:3px 7px;font-size:10px;white-space:nowrap}
+#creativeRepairDialog{background:#21173d;color:#f3e8ff;border:1px solid #76559d;border-radius:12px;padding:20px;width:min(550px,93vw);max-height:85vh;overflow:auto;box-shadow:0 18px 80px #0009}
+#creativeRepairDialog::backdrop{background:#100a1bbb}
+#creativeRepairDialog h2{font-size:17px;margin:0 0 6px}
+#repairStatus{margin:12px 0;font-size:11px}
+.repair-current,.repair-choice{display:flex;align-items:center;gap:10px}
+.repair-current{background:#30244e;padding:9px;border-radius:7px}
+.repair-current img,.repair-choice img{width:66px;height:62px;object-fit:contain;background:#110e20;border-radius:4px}
+.repair-current strong,.repair-current span{display:block;overflow-wrap:anywhere;font-size:11px}
+.repair-current span{color:#c5b6df;margin-top:4px}
+.repair-comparison{padding:8px 0}
+.repair-comparison>div{display:flex;justify-content:space-between;gap:5px;border-bottom:1px solid #4a365f;padding:5px 0}
+.repair-comparison strong{color:#d9f38c;white-space:nowrap}
+.repair-choices{max-height:35vh;overflow:auto;margin:8px 0}
+.repair-choice{padding:6px;border:1px solid #594379;border-radius:6px;margin:5px 0;cursor:pointer}
+.repair-choice span{overflow-wrap:anywhere}
+.repair-choice:has(input:checked){border-color:#c6ed73;background:#37294e}

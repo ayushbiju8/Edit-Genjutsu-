@@ -1,5 +1,6 @@
 mod audio;
 mod creative_qa;
+mod creative_repair;
 mod diagram;
 mod effects;
 mod graphics;
@@ -18,6 +19,7 @@ mod transcribe;
 mod transitions;
 mod typography;
 mod visual;
+mod voiceover;
 mod workspace_lock;
 mod youtube;
 use axum::{
@@ -72,6 +74,7 @@ struct App {
     visual_inspector: Arc<visual::Inspector>,
     sources: Arc<sources::Manager>,
     stock_video: Arc<stock_video::Manager>,
+    voiceover: Arc<voiceover::Manager>,
 }
 struct Inner {
     p: Project,
@@ -208,7 +211,7 @@ fn commit(
 }
 async fn info(State(a): State<App>) -> Json<Value> {
     Json(
-        json!({"token":*a.token,"mcp":std::env::var("EG_ALLOW_MCP").as_deref()==Ok("1"),"providers":{"local":true,"freellm":std::env::var("EG_LLM_KEY").is_ok()&&std::env::var("EG_LLM_MODEL").is_ok(),"antigravity":std::env::var("EG_ALLOW_AGY").as_deref()==Ok("1")}}),
+        json!({"token":*a.token,"voiceover":voiceover::available(),"mcp":std::env::var("EG_ALLOW_MCP").as_deref()==Ok("1"),"providers":{"local":true,"freellm":std::env::var("EG_LLM_KEY").is_ok()&&std::env::var("EG_LLM_MODEL").is_ok(),"antigravity":std::env::var("EG_ALLOW_AGY").as_deref()==Ok("1")}}),
     )
 }
 async fn snapshot(State(a): State<App>, Query(q): Query<SnapshotQuery>) -> Json<Snapshot> {
@@ -564,6 +567,7 @@ async fn upload(State(a): State<App>, headers: HeaderMap, mut multipart: Multipa
         url: format!("/media/{filename}"),
         duration,
         source: None,
+        voiceover: None,
     };
     let mut i = a.inner.lock().await;
     if busy(&i) {
@@ -1170,6 +1174,26 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
                 }
             }
             for (k, scene) in plan.scenes.iter().enumerate() {
+                if let Some(diagram) = &scene.creative.diagram {
+                    let (start, dur) = span(k);
+                    let frames = (dur * fps).round() as u32;
+                    // Use the whole scene and editable primitive reveals.
+                    // No generic clip pop/scale/opacity: it would shrink
+                    // labels and make the conceptual disclosure disappear.
+                    let mut c = Clip::new("Graphics", start, dur, &diagram.title);
+                    c.style = "diagram".into();
+                    c.color = scene.creative.accent.clone();
+                    c.motion = "none".into();
+                    c.diagram = Some(diagram.materialize(frames));
+                    job_commit(
+                        a,
+                        "Motion",
+                        Command::Add { clip: c },
+                        "Created editable conceptual diagram from supplied labels and frame-relative primitive reveals",
+                    )
+                    .await?;
+                    continue;
+                }
                 if !scene.creative.presentation.is_legacy()
                     && scene.creative.sticker.trim().is_empty()
                     && scene.creative.graphic.is_none()
@@ -2045,12 +2069,16 @@ async fn main() {
         visual_inspector: Arc::new(visual::Inspector::new()),
         sources: Arc::new(sources::Manager::new()),
         stock_video: Arc::new(stock_video::Manager::new()),
+        voiceover: Arc::new(voiceover::Manager::new()),
     };
     let app = Router::new()
         .route("/", get(index))
         .route("/style.css", get(css))
         .route("/app.js", get(js))
         .route("/creative-qa.mjs", get(creative_qa_module))
+        .route("/creative-repair.mjs", get(creative_repair::module))
+        .route("/api/creative-repair/preview", post(creative_repair::preview))
+        .route("/api/creative-repair/apply", post(creative_repair::apply))
         .route("/motion.mjs", get(motion_module))
         .route("/effects.mjs", get(effects_module))
         .route("/graphics.mjs", get(graphics_module))
@@ -2061,6 +2089,7 @@ async fn main() {
         .route("/presence.mjs", get(presence_module))
         .route("/timeline.mjs", get(timeline_module))
         .route("/audio.mjs", get(audio_module))
+        .route("/voiceover.mjs", get(voiceover::module))
         .route("/proxy.mjs", get(proxy_module))
         .route("/visual.mjs", get(visual_module))
         .route("/api/visual/{id}/inspect", post(inspect_visual_asset))
@@ -2075,6 +2104,8 @@ async fn main() {
         .route("/api/video/{id}/proxy", post(start_video_proxy))
         .route("/api/video/{id}/proxy/cancel", post(cancel_video_proxy))
         .route("/api/audio/{id}/waveform", get(audio_waveform))
+        .route("/api/voiceover", post(voiceover::generate).layer(DefaultBodyLimit::max(4096)))
+        .route("/api/voiceover/cancel", post(voiceover::cancel).layer(DefaultBodyLimit::max(4096)))
         .route("/api/projects", get(project_list).post(create_project))
         .route("/api/projects/open", post(open_project))
         .route("/api/session", get(info))

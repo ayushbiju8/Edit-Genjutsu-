@@ -241,6 +241,7 @@ mod tests {
             url: format!("/media/{id}.wav"),
             duration,
             source: None,
+            voiceover: None,
         }
     }
     #[test]

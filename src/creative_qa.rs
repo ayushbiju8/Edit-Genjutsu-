@@ -44,6 +44,7 @@ pub struct TimelineMetrics {
     pub dominant_base_import_pct: f64,
     pub dominant_base_still_pct: f64,
     pub dominant_base_still_name: Option<String>,
+    pub dominant_base_still_id: Option<String>,
     pub scheduled_base_still_pct: f64,
     pub scheduled_base_video_pct: f64,
     pub scheduled_any_video_pct: f64,
@@ -89,14 +90,14 @@ fn rounded(n: f64) -> f64 {
 fn percent(n: usize, total: usize) -> f64 {
     rounded(100. * n as f64 / total.max(1) as f64)
 }
-fn span(c: &Clip, fps: f64, frames: usize) -> std::ops::Range<usize> {
+pub(crate) fn span(c: &Clip, fps: f64, frames: usize) -> std::ops::Range<usize> {
     // Canvas uses half-open frameContains with a small epsilon; ceil reproduces
     // those exact frame starts even for imported non-grid clip time ranges.
     let begin = ((c.start - 1e-7) * fps).ceil().max(0.) as usize;
     let end = ((c.start + c.duration - 1e-7) * fps).ceil().max(0.) as usize;
     begin.min(frames)..end.min(frames)
 }
-fn scheduled_visible(c: &Clip) -> bool {
+pub(crate) fn scheduled_visible(c: &Clip) -> bool {
     c.opacity > 0.
         || c.keyframes
             .iter()
@@ -493,6 +494,7 @@ pub fn assess(p: &Project) -> CreativeReport {
         reused_base_import_runs: repeated_runs,
         dominant_base_import_pct: percent(dominant_import, frames),
         dominant_base_still_pct: percent(dominant_still.map(|(_, n)| n).unwrap_or(0), frames),
+        dominant_base_still_id: dominant_still.map(|(id, _)| id.to_owned()),
         dominant_base_still_name: dominant_still
             .and_then(|(id, _)| asset.get(id))
             .map(|a| a.name.chars().take(120).collect()),
@@ -562,6 +564,7 @@ mod tests {
             url: format!("/media/{id}"),
             duration: if kind == "video" { 30. } else { 0. },
             source: None,
+            voiceover: None,
         }
     }
     fn clip(track: &str, start: f64, duration: f64, id: &str) -> Clip {
