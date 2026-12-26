@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "platform": "CPython 3.12, Linux x86_64, glibc >= 2.27",
+  "models": [
+    {
+      "filename": "movinet_a0_stream_int8.tflite",
+      "sha256": "6125b36e2485eeb5cc1fd6206cf5e5d70235593fbc84610d1dce97fe3aa9c2ac",
+      "bytes": 3276048,
+      "source": "https://tfhub.dev/tensorflow/lite-model/movinet/a0/stream/kinetics-600/classification/tflite/int8/1?lite-format=tflite",
+      "model_card": "https://github.com/tensorflow/tfhub.dev/blob/master/assets/docs/tensorflow/models/movinet/a0/stream/kinetics-600/classification/tflite/int8/lite/1.md",
+      "redistribution": "Weight-specific license not verified; direct user download only."
+    },
+    {
+      "filename": "kinetics_600_labels.txt",
+      "sha256": "8dfca4202520ea8291ce0242ef33b006d0a0772b409663c090a2876bc1978dcf",
+      "bytes": 9209,
+      "source": "https://raw.githubusercontent.com/tensorflow/models/f8af2291cced43fc9f1d9b41ddbf772ae7b0d7d2/official/projects/movinet/files/kinetics_600_labels.txt",
+      "license": "Apache-2.0"
+    }
+  ],
+  "wheels": [
+    {
+      "name": "ai-edge-litert",
+      "version": "2.5.0",
+      "filename": "ai_edge_litert-2.5.0-cp312-cp312-manylinux_2_27_x86_64.whl",
+      "bytes": 20433151,
+      "sha256": "6d3ece7af6b2bb80442740f0c7f65da4947501528ff34bce819abe1ac0f8300c",
+      "source": "https://pypi.org/project/ai-edge-litert/2.5.0/"
+    },
+    {
+      "name": "backports.strenum",
+      "version": "1.2.8",
+      "filename": "backports_strenum-1.2.8-py3-none-any.whl",
+      "bytes": 7862,
+      "sha256": "fc297cb26971f7d5e15a478a06a78575197f81daea47975771b1aae996dcccf4",
+      "source": "https://pypi.org/project/backports.strenum/1.2.8/"
+    },
+    {
+      "name": "flatbuffers",
+      "version": "26.12.11",
+      "filename": "flatbuffers-26.12.11-py3-none-any.whl",
+      "bytes": 30962,
+      "sha256": "d66fbef33012bcb895eed8254f91ced8c3d5ef4ed6019ae3fe96195edd53e6b3",
+      "source": "https://pypi.org/project/flatbuffers/26.12.11/"
+    },
+    {
+      "name": "ml_dtypes",
+      "version": "0.7.0",
+      "filename": "ml_dtypes-0.7.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "bytes": 463670,
+      "sha256": "3c4e47f553a04d33886160a9600e2313e5bee8c1c3da997baa23c8fecbfab189",
+      "source": "https://pypi.org/project/ml_dtypes/0.7.0/"
+    },
+    {
+      "name": "numpy",
+      "version": "2.3.5",
+      "filename": "numpy-2.3.5-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "bytes": 16606086,
+      "sha256": "0d8163f43acde9a73c2a33605353a4f1bc4798745a8b1d73183b28e5b435ae28",
+      "source": "https://pypi.org/project/numpy/2.3.5/"
+    },
+    {
+      "name": "protobuf",
+      "version": "7.37.1",
+      "filename": "protobuf-7.37.1-cp310-abi3-manylinux2014_x86_64.whl",
+      "bytes": 360691,
+      "sha256": "bd78ca54d30a0569dafd4230d20891906145c06a98343e83bf71b186fca81417",
+      "source": "https://pypi.org/project/protobuf/7.37.1/"
+    },
+    {
+      "name": "tqdm",
+      "version": "4.70.2",
+      "filename": "tqdm-4.70.2-py3-none-any.whl",
+      "bytes": 80326,
+      "sha256": "5420da0446299e28e4ffacbf567e78f76c304202c830ce2d8333284137ec592e",
+      "source": "https://pypi.org/project/tqdm/4.70.2/"
+    },
+    {
+      "name": "typing_extensions",
+      "version": "4.16.0",
+      "filename": "typing_extensions-4.16.0-py3-none-any.whl",
+      "bytes": 45571,
+      "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+      "source": "https://pypi.org/project/typing_extensions/4.16.0/"
+    }
+  ],
+  "label_license": {
+    "filename": "TENSORFLOW_MODELS_LICENSE.txt",
+    "source": "https://raw.githubusercontent.com/tensorflow/models/f8af2291cced43fc9f1d9b41ddbf772ae7b0d7d2/LICENSE",
+    "bytes": 11512,
+    "sha256": "5b17814bf0de8cf65069bc6d7cc38cff19fcaa864d243423ad3ef3db01b52385"
+  }
+}

@@ -26,6 +26,8 @@ out="$(realpath "$out")"
 stage="$(mktemp -d)"
 trap 'rm -rf -- "$stage"' EXIT
 name="edit-genjutsu-$version-linux-$arch$variant"
+if [[ -n "${EG_ACTION_ASSET_DIR:-}" ]]; then name="$name-action"; fi
+if [[ -n "${EG_CLIP_ASSET_DIR:-}" ]]; then name="$name-clip"; fi
 mkdir -p "$stage/$name"
 install -m 755 "$target_root/release/edit-genjutsu" "$stage/$name/edit-genjutsu"
 install -m 755 run.sh "$stage/$name/run.sh"
@@ -33,6 +35,24 @@ mkdir -p "$stage/$name/scripts"
 install -m 755 scripts/headless-export.py "$stage/$name/scripts/headless-export.py"
 install -m 755 scripts/efhub-capture.py "$stage/$name/scripts/efhub-capture.py"
 install -m 755 scripts/efhub-browser-research.py "$stage/$name/scripts/efhub-browser-research.py"
+install -m 755 scripts/setup-local-action.py "$stage/$name/scripts/setup-local-action.py"
+install -m 644 scripts/action-assets.json scripts/action-requirements.txt "$stage/$name/scripts/"
+install -m 755 scripts/setup-local-clip.py "$stage/$name/scripts/setup-local-clip.py"
+install -m 644 scripts/clip-assets.json scripts/clip-requirements.txt "$stage/$name/scripts/"
+if [[ -f scripts/local-clip-analysis.py ]]; then
+  install -m 755 scripts/local-clip-analysis.py "$stage/$name/scripts/local-clip-analysis.py"
+fi
+if [[ -f scripts/local-action-analysis.py ]]; then
+  install -m 755 scripts/local-action-analysis.py "$stage/$name/scripts/local-action-analysis.py"
+fi
+if [[ -n "${EG_ACTION_ASSET_DIR:-}" ]]; then
+  [[ -f scripts/local-action-analysis.py ]] || { echo 'Local action helper missing' >&2; exit 1; }
+  python3 -I scripts/setup-local-action.py --stage-models "$EG_ACTION_ASSET_DIR" "$stage/$name"
+fi
+if [[ -n "${EG_CLIP_ASSET_DIR:-}" ]]; then
+  [[ -f scripts/local-clip-analysis.py ]] || { echo 'Local TinyCLIP helper missing' >&2; exit 1; }
+  python3 -I scripts/setup-local-clip.py --stage-models "$EG_CLIP_ASSET_DIR" "$stage/$name"
+fi
 install -m 644 README.md LICENSE "$stage/$name/"
 cp -R docs "$stage/$name/docs"
 command -v python3 >/dev/null || { echo "Python 3 is needed on the build computer to collect third-party notices." >&2; exit 1; }

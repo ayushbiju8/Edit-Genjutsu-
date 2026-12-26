@@ -22,6 +22,31 @@ fi
 if [[ "${EG_ENABLE_EFHUB_BROWSER_RESEARCH:-0}" == 1 && -z "${EG_EFHUB_BROWSER_RESEARCH_HELPER:-}" ]]; then
   export EG_EFHUB_BROWSER_RESEARCH_HELPER="$PWD/scripts/efhub-browser-research.py"
 fi
+# Prefer verified installed TinyCLIP, then verified MoViNet on default launch.
+# Both require explicit setup first; no startup downloads.
+# A complete operator-supplied environment is always left untouched.
+if [[ -z "${EG_ACTION_PYTHON:-}${EG_ACTION_HELPER:-}${EG_ACTION_MODEL:-}${EG_ACTION_LABELS:-}" ]] &&
+    command -v python3 >/dev/null; then
+  if [[ ( -z "${EG_ACTION_BACKEND:-}" || "${EG_ACTION_BACKEND}" == clip ) &&
+        -f .clip-venv/genjutsu-clip-ready && -f scripts/local-clip-analysis.py &&
+        -f scripts/setup-local-clip.py ]] &&
+      python3 -I scripts/setup-local-clip.py --check-ready >/dev/null 2>&1; then
+    export EG_ACTION_BACKEND=clip
+    export EG_ACTION_PYTHON="$PWD/.clip-venv/bin/python"
+    export EG_ACTION_HELPER="$PWD/scripts/local-clip-analysis.py"
+    export EG_ACTION_MODEL="$PWD/models/model_quantized.onnx"
+    export EG_ACTION_LABELS="$PWD/models/tokenizer.json"
+  elif [[ ( -z "${EG_ACTION_BACKEND:-}" || "${EG_ACTION_BACKEND}" == movinet || "${EG_ACTION_BACKEND}" == action ) &&
+          -f .action-venv/genjutsu-action-ready && -f scripts/local-action-analysis.py &&
+          -f scripts/setup-local-action.py ]] &&
+      python3 -I scripts/setup-local-action.py --check-ready >/dev/null 2>&1; then
+    export EG_ACTION_BACKEND=movinet
+    export EG_ACTION_PYTHON="$PWD/.action-venv/bin/python"
+    export EG_ACTION_HELPER="$PWD/scripts/local-action-analysis.py"
+    export EG_ACTION_MODEL="$PWD/models/movinet_a0_stream_int8.tflite"
+    export EG_ACTION_LABELS="$PWD/models/kinetics_600_labels.txt"
+  fi
+fi
 export EG_DATA="${EG_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/edit-genjutsu}"
 url="http://127.0.0.1:${EG_PORT:-7878}"
 "$binary" &

@@ -8,6 +8,8 @@ mod efhub_capture;
 mod graphics;
 mod footage;
 mod footage_audio;
+mod semantic;
+mod shot_quality;
 mod keyframes;
 mod mcp;
 mod model;
@@ -1301,7 +1303,8 @@ async fn run_highlight_workers(a: &App, g: Generate, asset: Asset) -> Result<(),
         maximum
     };
     job_event(a, "Assets", "editing", "Inspecting local video metadata and bounded frame samples").await;
-    let mut plan = footage::analyze(&a.root, &asset, fps, requested, &a.cancel).await?;
+    let (mut plan, report) = footage::analyze_with_brief(&a.root, &asset, fps, requested, &g.brief, &a.cancel).await?;
+    for message in report.messages() { job_event(a, "Assets", "editing", &message).await; }
     if wants_full_source {
         plan.shots = vec![footage::Shot {source_in_frames: 0, frames: plan.duration_frames, score: 0.}];
     }

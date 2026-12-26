@@ -1,6 +1,6 @@
 //! Bounded local footage-only analysis and chronological highlight selection.
-//! Descriptive pixel/audio energy heuristics, not semantic understanding,
-//! face/object detection, speech recognition or an aesthetic score. The
+//! Descriptive pixel/audio heuristics plus optional local action-model
+//! predictions; no confirmed identity, speech recognition or aesthetic score. The
 //! original imported bytes are never changed or sent to a service.
 use crate::model::Asset;
 use serde_json::Value;
@@ -166,9 +166,6 @@ fn frame_quality(frame:&[u8])->f64{
     let detail=0.65*((grad-0.003)/0.045).clamp(0.,1.)+0.35*((std-0.01)/0.12).clamp(0.,1.);
     light*(0.25+0.75*detail)
 }
-fn change(a:&[u8],b:&[u8])->f64{
-    a.iter().zip(b).map(|(&x,&y)|x.abs_diff(y) as f64).sum::<f64>()/(PIXELS as f64*255.)
-}
 fn energy(audio:&[u8],n:usize,duration:f64)->Vec<f64>{
     // Coarse RMS against timeline-normalized samples; missing/short audio is
     // neutral instead of stretching audio to match the video or inventing data.
@@ -190,24 +187,23 @@ fn energy(audio:&[u8],n:usize,duration:f64)->Vec<f64>{
     rms.into_iter().map(|x|if reference<0.003 {0.5} else{x.map_or(0.5,|v|0.25+0.75*(v/reference).clamp(0.,1.).sqrt())}).collect()
 }
 fn scores(pixels:&[u8],audio:&[u8],duration:f64)->Vec<f64>{
+    signal_analysis(pixels,audio,duration).0
+}
+fn signal_analysis(pixels:&[u8],audio:&[u8],duration:f64)->(Vec<f64>,Vec<f64>,Vec<crate::shot_quality::MotionMetrics>){
     let frames=pixels.chunks_exact(PIXELS).collect::<Vec<_>>();
     let n=frames.len();let rms=energy(audio,n,duration);
-    let diffs=frames.windows(2).map(|w|change(w[0],w[1])).collect::<Vec<_>>();
-    frames.iter().enumerate().map(|(i,f)|{
-        let quality=frame_quality(f);
-        let prev=if i>0{diffs[i-1]}else{diffs.first().copied().unwrap_or(0.)};
-        let next=diffs.get(i).copied().unwrap_or(prev);
-        let movement=(prev+next)*0.5;
-        // Moderate movement is informative; abrupt global changes may be a
-        // cut or rapid camera shake, so do not mistake them for subject action.
-        // This is not optical-flow or shake detection.
-        let motion=if movement<0.10 {0.25+0.75*(movement/0.10)}else{(1.-(movement-0.10)/0.42).clamp(0.,1.)};
-        let abrupt=prev.max(next)>0.45;
-        let score=(0.65*quality+0.23*motion+0.12*rms[i])*(if abrupt{0.78}else{1.});
-        // Never promote black/washed-out featureless footage for audio alone.
+    let metrics=frames.windows(2).map(|w|crate::shot_quality::motion_metrics(w[0],w[1],SIDE).unwrap_or_default()).collect::<Vec<_>>();
+    let qualities=frames.iter().map(|f|frame_quality(f)).collect::<Vec<_>>();
+    let values=qualities.iter().enumerate().map(|(i,&quality)|{
+        let prev=if i>0{metrics[i-1]}else{metrics.first().copied().unwrap_or_default()};
+        let next=metrics.get(i).copied().unwrap_or(prev);
+        let motion=(crate::shot_quality::motion_salience(prev)+crate::shot_quality::motion_salience(next))*0.5;
+        let score=0.65*quality+0.23*motion+0.12*rms[i];
         (score*(0.42+0.58*quality)).clamp(0.,1.)
-    }).collect()
+    }).collect();
+    (values,qualities,metrics)
 }
+
 fn window_score(values:&[f64],source:u32,start:u32,len:u32)->f64{
     let n=values.len() as f64;
     let lo=start as f64*n/source as f64;
@@ -221,6 +217,9 @@ fn window_score(values:&[f64],source:u32,start:u32,len:u32)->f64{
     if weight==0.{0.}else{(sum/weight-0.12*poor/weight).clamp(0.,1.)}
 }
 fn select_windows(values:&[f64],source:u32,target:u32,fps:u32)->Vec<Shot>{
+    select_protected_windows(values,source,target,fps,&[],&[],&[])
+}
+fn select_protected_windows(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics])->Vec<Shot>{
     debug_assert!(target>0&&target<=source&&!values.is_empty());
     if target==source{return vec![Shot{source_in_frames:0,frames:target,score:window_score(values,source,0,target)}];}
     let gap=source-target;
@@ -237,6 +236,15 @@ fn select_windows(values:&[f64],source:u32,target:u32,fps:u32)->Vec<Shot>{
     // a window if its nominal region is black or devoid of usable signal.
     // At most 12 × 9,001 states on the allowed five-minute source.
     let size=source as usize+1;
+    let mut cut_penalty=vec![0.0_f64;size];
+    for &(lo,hi,confidence) in protected {
+        if hi<=lo||hi>source{continue;}
+        for frame in lo+1..hi {
+            let edge_distance=(frame-lo).min(hi-frame) as f64;
+            let penalty=0.25*confidence*(edge_distance/(0.65*fps as f64)).clamp(0.,1.);
+            cut_penalty[frame as usize]=cut_penalty[frame as usize].max(penalty);
+        }
+    }
     let mut previous=vec![f64::NEG_INFINITY;size];
     let mut back=Vec::with_capacity(n as usize);
     let mut used=0u32;let mut bin=0u32;
@@ -249,21 +257,26 @@ fn select_windows(values:&[f64],source:u32,target:u32,fps:u32)->Vec<Shot>{
         let mut best_previous=f64::NEG_INFINITY;let mut best_start=0u32;
         let lo=used;let hi=source-(target-used);
         for start in lo..=hi{
+            let mut chosen_previous=0u32;
             let prior=if i==0{0.}else{
                 let candidate=start-lengths[i-1];
                 // Running maximum of prior disjoint starts; no overlapping
-                // source intervals can enter the recurrence.
+                // source intervals can enter the recurrence. If the two
+                // windows physically touch there is no actual cut in the
+                // final timeline, so refund their shared semantic edge cost.
                 let v=previous[candidate as usize];
                 if v>best_previous{best_previous=v;best_start=candidate;}
-                best_previous
+                let contiguous=v+2.*cut_penalty[start as usize];
+                if contiguous>best_previous {chosen_previous=candidate;contiguous}
+                else{chosen_previous=best_start;best_previous}
             };
             if !prior.is_finite(){continue;}
             let v=window_score(values,source,start,len);
             let displacement=(start as f64+len as f64*0.5-center)/width as f64;
             let diversity_penalty=(0.08*displacement.powi(2)).min(0.13);
             let preference=if i==0&&start==0||i+1==lengths.len()&&start+len==source{0.045}else{0.};
-            next[start as usize]=prior+v-diversity_penalty+preference;
-            if i>0{parent[start as usize]=best_start;}
+            next[start as usize]=prior+v-diversity_penalty+preference-cut_penalty[start as usize]-cut_penalty[(start+len) as usize]-crate::shot_quality::boundary_penalty(quality,motion,source,start,len);
+            if i>0{parent[start as usize]=chosen_previous;}
         }
         previous=next;back.push(parent);used+=len;bin+=width;
     }
@@ -283,6 +296,12 @@ fn select_windows(values:&[f64],source:u32,target:u32,fps:u32)->Vec<Shot>{
     result
 }
 pub async fn analyze(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,cancel:&AtomicBool)->Result<FootagePlan,String>{
+    analyze_inner(root,asset,fps,requested_frames,None,cancel).await.map(|(plan,_)|plan)
+}
+pub async fn analyze_with_brief(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:&str,cancel:&AtomicBool)->Result<(FootagePlan,crate::semantic::Report),String>{
+    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel).await
+}
+async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:Option<&str>,cancel:&AtomicBool)->Result<(FootagePlan,crate::semantic::Report),String>{
     stopped(cancel)?;
     if ![24,25,30].contains(&fps)||requested_frames==0||requested_frames>120*fps{
         return Err("Choose a valid footage duration and project frame rate".into());
@@ -306,11 +325,18 @@ pub async fn analyze(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,cancel
         }
     }else{Vec::new()};
     stopped(cancel)?;
+    let (values,quality,motion)=signal_analysis(&pixels,&audio,duration);
+    let (values,protected,report)=if let Some(brief)=brief{
+        match crate::semantic::infer(&path.canonicalize().map_err(|_|"Original media unavailable")?,duration,cancel).await? {
+            Ok(data)=>{let ranked=crate::semantic::rank(&values,duration,source_frames,brief,data);(ranked.values,ranked.protected,ranked.report)},
+            Err(reason)=>(values,Vec::new(),crate::semantic::Report::SignalOnly(reason)),
+        }
+    }else{(values,Vec::new(),crate::semantic::Report::SignalOnly("not requested"))};
+    stopped(cancel)?;
     let final_meta=std::fs::symlink_metadata(&path).map_err(|_|"Original media unavailable after analysis")?;
     if !final_meta.file_type().is_file()||initial.len()!=final_meta.len()||initial.modified().ok()!=final_meta.modified().ok(){return Err("Original video changed during analysis; review again".into());}
-    let values=scores(&pixels,&audio,duration);
-    let shots=select_windows(&values,source_frames,target,fps);
-    Ok(FootagePlan{shots,source_frames,sample_count:values.len(),has_audio,duration_frames:target,display_aspect,landscape:display_aspect>1.})
+    let shots=select_protected_windows(&values,source_frames,target,fps,&protected,&quality,&motion);
+    Ok((FootagePlan{shots,source_frames,sample_count:values.len(),has_audio,duration_frames:target,display_aspect,landscape:display_aspect>1.},report))
 }
 
 #[cfg(test)]
