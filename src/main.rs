@@ -7,6 +7,8 @@ mod efhub_research;
 mod efhub_capture;
 mod graphics;
 mod footage;
+mod fact_explainer;
+mod topic_research;
 mod footage_audio;
 mod semantic;
 mod skill_library;
@@ -85,6 +87,7 @@ struct App {
     sources: Arc<sources::Manager>,
     stock_video: Arc<stock_video::Manager>,
     voiceover: Arc<voiceover::Manager>,
+    topic_research: Arc<topic_research::Manager>,
 }
 struct Inner {
     p: Project,
@@ -246,6 +249,12 @@ async fn snapshot(State(a): State<App>, Query(q): Query<SnapshotQuery>) -> Json<
         project_id: i.active_id.clone(),
         project_label: i.label.clone(),
     })
+}
+async fn fact_card_js_module() -> impl IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/fact-card.mjs"))
+}
+async fn topic_research_js_module() -> impl IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/topic-research.mjs"))
 }
 async fn skill_js_module() -> impl IntoResponse {
     ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/skills.mjs"))
@@ -629,6 +638,8 @@ struct Generate {
     skill_selections: Vec<skill_library::SkillRevision>,
     #[serde(default)]
     share_skills: bool,
+    #[serde(default)]
+    topic_fact_pack_id: Option<String>,
 }
 
 /// Explicit per-job snapshot only. Imported instruction text is never added
@@ -643,7 +654,7 @@ fn job_skills(root: &FsPath, provider: &str, selections: &[skill_library::SkillR
     skill_library::selected_context(root, selections)
 }
 async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Generate>) -> Api<Value> {
-    if (g.brief.trim().is_empty() && !matches!(g.local_design, typography::LocalDesign::Sports | typography::LocalDesign::Highlights) && g.footage_asset_id.is_none())
+    if (g.brief.trim().is_empty() && !matches!(g.local_design, typography::LocalDesign::Sports | typography::LocalDesign::Highlights | typography::LocalDesign::FactExplainer) && g.footage_asset_id.is_none())
         || g.brief.len() > 8000
         || !g.duration.is_finite()
         || g.duration < 5.
@@ -666,6 +677,17 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
         return Err(err("Local design preset requires the local planner"));
     }
     let skills = job_skills(&a.root, &g.provider, &g.skill_selections, g.share_skills).map_err(err)?;
+    let fact_plan = if g.local_design == typography::LocalDesign::FactExplainer {
+        if g.provider!="local" || !skills.is_empty() || g.footage_asset_id.is_some(){
+            return Err(err("Fact Explainer uses the local source-grounded planner with no external skills or footage-scope override"));
+        }
+        let id=g.topic_fact_pack_id.as_deref().ok_or_else(||err("Research and review a public topic fact pack first"))?;
+        let pack=a.topic_research.selected_pack(&i.active_id,i.p.revision,id).await.map_err(err)?;
+        Some(fact_explainer::compose(&i.p,&pack,g.duration,g.visual_asset_ids.as_deref()).map_err(err)?)
+    } else {
+        if g.topic_fact_pack_id.is_some(){return Err(err("Research pack requires Fact Explainer theme"));}
+        None
+    };
     let footage = highlight_source(&i.p.assets, &g).map_err(err)?;
     if g.local_design == typography::LocalDesign::Sports {
         if g.visual_asset_ids.is_some() {
@@ -714,15 +736,19 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
         &mut i,
         "Director",
         "planning",
-        if footage.is_some() { "Preparing a local edit of the imported footage" } else { "Reading brief and requesting creative plan" },
+        if fact_plan.is_some() { "Preparing native video from the reviewed public fact pack" } else if footage.is_some() { "Preparing a local edit of the imported footage" } else { "Reading brief and requesting creative plan" },
         None,
     );
     if !skills.is_empty() { event(&mut i, "Director", "planning", &format!("Loaded {} explicitly approved skill guide(s) for the structured planner", skills.len()), None); }
     drop(i);
     tokio::spawn(async move {
-        let r = match footage {
-            Some(asset) => run_highlight_workers(&a, g, asset).await,
-            None => run_workers(&a, g, &skills).await,
+        let r = if let Some(plan)=fact_plan {
+            run_fact_workers(&a,plan).await
+        } else {
+            match footage {
+                Some(asset) => run_highlight_workers(&a, g, asset).await,
+                None => run_workers(&a, g, &skills).await,
+            }
         };
         let mut i = a.inner.lock().await;
         if let Err(e) = r {
@@ -877,6 +903,45 @@ async fn job_commit(a: &App, w: &str, cmd: Command, msg: &str) -> Result<(), Str
     sleep(Duration::from_millis(100)).await;
     Ok(())
 }
+async fn run_fact_workers(a:&App,plan:fact_explainer::FactTimeline)->Result<(),String>{
+    job_event(a,"Assets","editing",&format!("Review-bound structured facts: {} rows; {} existing relevant image(s), no synthetic footage claim",plan.selected_facts,plan.visual_count)).await;
+    job_event(a,"Script","editing","Placing exact source values and source-attributed plain narration scripts; no invented factual claims").await;
+    job_event(a,"Motion","editing","Building restrained native factual-card motion and readable opening typography").await;
+    let mut i=a.inner.lock().await;
+    if a.cancel.load(Ordering::SeqCst)||plan.project.revision!=i.p.revision.checked_add(1).ok_or("Revision overflow")? {
+        return Err("Timeline changed or editing was cancelled; previous project preserved".into());
+    }
+    plan.project.validate()?;
+    let mut history=i.history.clone(); history.push(i.p.clone());projects::bound(&mut history);
+    save_current(&a.root,&i,&plan.project,&history,&[])?;
+    i.history=history;i.redo.clear();i.p=plan.project;
+    let clips=i.p.clips.clone();
+    for c in &clips {
+        let (worker,message)=match c.track.as_str(){
+            "Scenes"=>("Script","Placed editable source-grounded scene and narration script"),
+            "Media"=>("Assets","Placed selected local image or original abstract motion"),
+            "Graphics" if c.style=="fact_card"=>("Motion","Placed editable source-attributed fact card"),
+            _=>("Motion","Placed opening source disclosure"),
+        };
+        event(&mut i,worker,"committed",message,Some(c));
+    }
+    event(&mut i,"Script","done","Exact source facts and authored narration scripts saved",None);
+    event(&mut i,"Assets","done","Original local source imagery or abstract motion only",None);
+    event(&mut i,"Motion","done","Source cards and transition timing committed",None);
+    event(&mut i,"Captions","done","Exact source cards are visible; no inferred speech captions",None);
+    event(&mut i,"Colour","done","Coherent native source-card palette applied",None);
+    event(&mut i,"Sound","done","No soundtrack invented; optional authored-script local narration runs after generation",None);
+    if i.p.duration+0.001<plan.requested {
+        let d=i.p.duration;
+        event(&mut i,"Cut","done",&format!("Limited the edit to {d:.1}s of supported source material instead of padding to the requested duration"),None);
+    } else {
+        event(&mut i,"Cut","done","Fact beats cover the requested frame duration",None);
+    }
+    event(&mut i,"QA","done","Validated exact frame coverage, source snapshot, editable factual graphics and script; export checks follow encoding",None);
+    event(&mut i,"Director","done","Reviewed Fact Explainer ready",None);
+    Ok(())
+}
+
 async fn run_sports_workers(a: &App, g: Generate) -> Result<(), String> {
     let dataset = g.sports_dataset.ok_or("Sports dataset missing")?;
     let mapping = g.sports_media;
@@ -3068,6 +3133,7 @@ async fn main() {
         sources: Arc::new(sources::Manager::new()),
         stock_video: Arc::new(stock_video::Manager::new()),
         voiceover: Arc::new(voiceover::Manager::new()),
+        topic_research:Arc::new(topic_research::Manager::new()),
     };
     let app = Router::new()
         .route("/", get(index))
@@ -3096,6 +3162,10 @@ async fn main() {
         .route("/sources.mjs", get(sources::module))
         .route("/youtube.mjs", get(youtube::module))
         .route("/api/sources/youtube", post(youtube::search))
+        .route("/fact-card.mjs", get(fact_card_js_module))
+        .route("/topic-research.mjs", get(topic_research_js_module))
+        .route("/api/topic-research/search", post(topic_research::search).layer(DefaultBodyLimit::max(4096)))
+        .route("/api/topic-research/resolve", post(topic_research::resolve).layer(DefaultBodyLimit::max(4096)))
         .route("/skills.mjs", get(skill_js_module))
         .route("/api/skills", get(skill_library::list))
         .route("/api/skills/detail", post(skill_library::detail))

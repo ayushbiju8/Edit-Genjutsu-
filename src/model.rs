@@ -169,6 +169,8 @@ pub struct Project {
     pub brief: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sports_dataset: Option<crate::sports::SportsDataset>,
+    #[serde(default,skip_serializing_if = "Option::is_none")]
+    pub fact_research: Option<crate::topic_research::FactPack>,
     #[serde(default,skip_serializing_if="crate::sports_build::BuildMode::is_base")]
     pub sports_build_mode:crate::sports_build::BuildMode,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -187,6 +189,7 @@ impl Default for Project {
             height: 1920,
             brief: "".into(),
             sports_dataset: None,
+            fact_research: None,
             sports_build_mode:Default::default(),
             sports_media: Default::default(),
             assets: vec![],
@@ -258,6 +261,10 @@ impl Project {
             || c.diagram.is_some() || c.graphic.is_some()
         )) {
             return Err("Landscape supports Clean/Cinema footage and text, not legacy layouts or sports graphics".into());
+        }
+        if let Some(pack)=&self.fact_research {
+            if self.sports_dataset.is_some(){return Err("Fact research and sports dataset are separate modes".into());}
+            crate::fact_explainer::validate_pack(pack)?;
         }
         if let Some(dataset) = &self.sports_dataset {
             dataset.validate_mode(self.sports_build_mode)?;
@@ -483,6 +490,7 @@ impl Project {
                 p.brief = brief;
                 (p.width,p.height) = (1080,1920);
                 p.sports_dataset = None;
+                p.fact_research = None;
                 p.sports_build_mode=Default::default();
                 p.sports_media.clear();
                 p.clips.clear()
@@ -500,6 +508,7 @@ impl Project {
                 p.brief = brief;
                 (p.width,p.height) = (1080,1920);
                 p.sports_dataset = Some(dataset);
+                p.fact_research = None;
                 p.sports_build_mode=mode;
                 p.sports_media = media;
                 p.clips.clear();

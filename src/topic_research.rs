@@ -1,0 +1,550 @@
+//! Explicit public-topic research against the official Wikidata Action API.
+//! Only bounded structured statements and their provenance are retained. No
+//! arbitrary URL fetching, webpage prose, model inference, or private media.
+use crate::{Api,App,ErrApi,conflict,err,require_context};
+use axum::{Json,extract::State,http::HeaderMap};
+use serde::{Deserialize,Serialize};
+use serde_json::{Value,json};
+use std::{collections::{BTreeSet,HashSet},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
+use tokio::sync::{Mutex,Semaphore};
+use uuid::Uuid;
+
+const API:&str="https://www.wikidata.org/w/api.php";
+const MAX_CANDIDATES:usize=10;
+const MAX_SEARCH_BYTES:usize=256*1024;
+const MAX_ENTITY_BYTES:usize=2*1024*1024;
+const MAX_LABEL_BYTES:usize=256*1024;
+const MAX_FACTS:usize=7;
+const MAX_RAW:usize=16;
+const SEARCH_TTL:Duration=Duration::from_secs(10*60);
+const PACK_TTL:Duration=Duration::from_secs(15*60);
+
+#[derive(Clone,Debug,Serialize)]
+pub struct Candidate{
+    pub id:String,pub entity_id:String,pub label:String,pub description:String,pub source_url:String,
+}
+#[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(rename_all="snake_case")]
+pub enum ValueKind{Entity,Date,Quantity}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Fact{
+    pub id:String,pub property_id:String,pub label:String,pub value:String,
+    #[serde(skip_serializing_if="Option::is_none")]pub unit:Option<String>,
+    pub source_url:String,pub statement_id:String,pub reference_count:usize,pub reference_urls:Vec<String>,
+    pub rank:String,pub value_kind:ValueKind,
+    #[serde(skip_serializing_if="Option::is_none")]pub value_entity_id:Option<String>,
+}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FactPack{
+    pub id:String,pub topic:String,pub entity_id:String,pub label:String,pub source_url:String,
+    pub entity_revision:u64,pub data_url:String,pub license:String,pub retrieved_unix_seconds:u64,
+    pub facts:Vec<Fact>,
+}
+#[derive(Clone)]
+struct Search{
+    id:String,topic:String,project_id:String,revision:u64,created:Instant,
+    candidates:Vec<Candidate>,exact_match_id:Option<String>,
+}
+#[derive(Clone)]
+struct BoundPack{project_id:String,revision:u64,created:Instant,pack:FactPack}
+
+pub struct Manager{
+    permit:Semaphore,search:Mutex<Option<Search>>,pack:Mutex<Option<BoundPack>>,
+    #[cfg(test)]pub(crate) fixture:Mutex<Option<ResearchFixture>>,
+}
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct ResearchFixture{pub search:Value,pub entity:Value,pub labels:Value}
+impl Manager{
+    pub fn new()->Self{
+        Self{permit:Semaphore::new(1),search:Mutex::new(None),pack:Mutex::new(None),
+            #[cfg(test)]fixture:Mutex::new(None)}
+    }
+    /// Only the server-created, unexpired pack for this exact project revision
+    /// may be used for native Explainer generation.
+    pub async fn selected_pack(&self,project_id:&str,revision:u64,pack_id:&str)->Result<FactPack,String>{
+        if !valid_opaque(pack_id){return Err("Invalid research pack ID".into());}
+        let state=self.pack.lock().await;
+        let b=state.as_ref().filter(|b|b.project_id==project_id&&b.revision==revision&&b.pack.id==pack_id
+            &&b.created.elapsed()<PACK_TTL).ok_or("Research pack is missing, expired or stale; research and review again")?;
+        Ok(b.pack.clone())
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchRequest{topic:String,authorized:bool,project_id:String,revision:u64}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveRequest{search_id:String,candidate_id:Option<String>,project_id:String,revision:u64}
+
+fn valid_qid(id:&str)->bool{
+    id.strip_prefix('Q').is_some_and(|n|!n.is_empty()&&n.len()<=12&&n.as_bytes()[0]!=b'0'&&n.bytes().all(|b|b.is_ascii_digit()))
+}
+fn valid_opaque(id:&str)->bool{
+    id.len()==32&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+}
+fn opaque()->String{Uuid::new_v4().simple().to_string()}
+fn source_url(id:&str)->String{format!("https://www.wikidata.org/wiki/{id}")}
+fn normalized(s:&str)->String{s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()}
+fn plain(s:&str,cap:usize)->Option<String>{
+    if s.is_empty()||s.chars().count()>cap||s.chars().any(|c|c.is_control()||matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){return None;}
+    let s=s.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!s.is_empty()).then_some(s)
+}
+fn topic_text(s:&str)->Result<String,String>{
+    let text=plain(s.trim(),120).ok_or("Enter one explicit public topic of 1–120 characters")?;
+    if text.contains("://")||text.contains('@')||text.contains('\\')||text.starts_with('/') {
+        return Err("Enter a public topic name, not a URL, email address or file path".into());
+    }
+    Ok(text)
+}
+fn context(a:&App,i:&crate::Inner,h:&HeaderMap,project_id:&str,revision:u64)->Result<(),ErrApi>{
+    if h.get("x-eg-project").is_none(){return Err(conflict("Refresh the active project before researching"));}
+    require_context(i,h)?;
+    if i.active_id!=project_id||i.p.revision!=revision{return Err(conflict("Project changed; research again"));}
+    crate::sources::web_idle(a,i)
+}
+#[derive(Clone,Copy)]
+enum RequestKind{Search,Entity,Labels}
+async fn request_json(manager:&Manager,kind:RequestKind,params:&[(&str,&str)],limit:usize)->Result<Value,String>{
+    #[cfg(test)]if let Some(f)=manager.fixture.lock().await.as_ref(){
+        return Ok(match kind{RequestKind::Search=>f.search.clone(),RequestKind::Entity=>f.entity.clone(),RequestKind::Labels=>f.labels.clone()});
+    }
+    #[cfg(not(test))]let _=(manager,kind);
+    // Official endpoint only. Existing client enforces HTTPS, trusted CA,
+    // no redirection, no automatic retry and a 25-second total deadline.
+    let c=crate::sources::client().map_err(|_|"Could not initialize Wikidata research")?;
+    let mut r=c.get(API).query(params).send().await.map_err(|_|"Wikidata is unavailable; no automatic retry")?;
+    if !r.status().is_success(){return Err(format!("Wikidata returned HTTP {}; no automatic retry",r.status().as_u16()));}
+    if r.content_length().is_some_and(|n|n>limit as u64){return Err("Wikidata response exceeds the bounded research size".into());}
+    let mut bytes=Vec::new();
+    while let Some(chunk)=r.chunk().await.map_err(|_|"Wikidata response interrupted")?{
+        if chunk.len()>limit.saturating_sub(bytes.len()){return Err("Wikidata response exceeds the bounded research size".into());}
+        bytes.extend_from_slice(&chunk);
+    }
+    let data:Value=serde_json::from_slice(&bytes).map_err(|_|"Wikidata returned invalid structured data")?;
+    if data.get("error").is_some(){return Err("Wikidata reported an API error; no automatic retry".into());}
+    Ok(data)
+}
+fn parse_search(data:&Value,topic:&str)->Result<(Vec<Candidate>,Option<String>),String>{
+    if data.get("error").is_some(){return Err("Wikidata search unavailable".into());}
+    let rows=data.get("search").and_then(Value::as_array).ok_or("Wikidata search results missing")?;
+    if rows.len()>MAX_CANDIDATES{return Err("Wikidata returned too many search results".into());}
+    let mut candidates=Vec::new();let mut seen=HashSet::new();
+    for row in rows{
+        let Some(q)=row["id"].as_str().filter(|q|valid_qid(q))else{continue;};
+        if !seen.insert(q){continue;}
+        let Some(label)=row["label"].as_str().and_then(|s|plain(s,120))else{continue;};
+        // Disambiguation only: descriptions are not materialized as facts.
+        let description=row["description"].as_str().and_then(|s|plain(s,200)).unwrap_or_default();
+        candidates.push(Candidate{id:opaque(),entity_id:q.into(),label,description,source_url:source_url(q)});
+    }
+    // No claim of uniqueness if Wikidata indicates more pages or if any
+    // result could not be interpreted. Aliases/fuzzy matches never auto-resolve.
+    let exact=if !data.get("search-continue").is_some_and(|v|!v.is_null())
+        &&!data.get("continue").is_some_and(|v|!v.is_null())&&candidates.len()==rows.len(){
+        let norm=normalized(topic);
+        let exacts=candidates.iter().filter(|c|normalized(&c.label)==norm).collect::<Vec<_>>();
+        if exacts.len()==1{Some(exacts[0].id.clone())}else{None}
+    }else{None};
+    if candidates.is_empty(){return Err("No supported Wikidata item matches this public topic".into());}
+    Ok((candidates,exact))
+}
+fn choose_candidate<'a>(s:&'a Search,id:Option<&str>)->Result<&'a Candidate,String>{
+    let id=id.or(s.exact_match_id.as_deref()).ok_or("Several or inexact matches; explicitly select a Wikidata item")?;
+    if !valid_opaque(id){return Err("Invalid research candidate ID".into());}
+    s.candidates.iter().find(|c|c.id==id).ok_or("Candidate is not in this research result".into())
+}
+pub async fn search(State(a):State<App>,headers:HeaderMap,Json(req):Json<SearchRequest>)->Api<Value>{
+    if !req.authorized{return Err(err("Confirm that this public topic may be sent to Wikidata"));}
+    let topic=topic_text(&req.topic).map_err(err)?;
+    let manager=&a.topic_research;
+    let _permit=manager.permit.try_acquire().map_err(|_|conflict("Another topic research request is running"))?;
+    {let i=a.inner.lock().await;context(&a,&i,&headers,&req.project_id,req.revision)?;}
+    *manager.search.lock().await=None;*manager.pack.lock().await=None;
+    let data=request_json(manager,RequestKind::Search,&[("action","wbsearchentities"),("search",&topic),("language","en"),
+        ("uselang","en"),("type","item"),("limit","10"),("maxlag","5"),("format","json")],MAX_SEARCH_BYTES).await.map_err(err)?;
+    let (candidates,exact_match_id)=parse_search(&data,&topic).map_err(err)?;
+    let i=a.inner.lock().await;context(&a,&i,&headers,&req.project_id,req.revision)?;
+    let s=Search{id:opaque(),topic,project_id:req.project_id,revision:req.revision,created:Instant::now(),candidates,exact_match_id};
+    let response=json!({"search_id":s.id,"project_id":s.project_id,"revision":s.revision,"candidates":s.candidates,"exact_match_id":s.exact_match_id});
+    *manager.search.lock().await=Some(s);Ok(Json(response))
+}
+
+#[derive(Clone,Copy)]
+struct Property{pid:&'static str,label:&'static str,kind:ValueKind,multi:bool}
+const PROPERTIES:&[Property]=&[
+    Property{pid:"P31",label:"Instance of",kind:ValueKind::Entity,multi:true},
+    Property{pid:"P17",label:"Country",kind:ValueKind::Entity,multi:false},
+    Property{pid:"P131",label:"Administrative area",kind:ValueKind::Entity,multi:false},
+    Property{pid:"P276",label:"Location",kind:ValueKind::Entity,multi:false},
+    Property{pid:"P571",label:"Inception",kind:ValueKind::Date,multi:false},
+    Property{pid:"P577",label:"Publication date",kind:ValueKind::Date,multi:false},
+    Property{pid:"P569",label:"Date of birth",kind:ValueKind::Date,multi:false},
+    Property{pid:"P570",label:"Date of death",kind:ValueKind::Date,multi:false},
+    Property{pid:"P106",label:"Occupation",kind:ValueKind::Entity,multi:true},
+    Property{pid:"P170",label:"Creator",kind:ValueKind::Entity,multi:true},
+    Property{pid:"P50",label:"Author",kind:ValueKind::Entity,multi:true},
+    Property{pid:"P84",label:"Architect",kind:ValueKind::Entity,multi:true},
+    Property{pid:"P495",label:"Country of origin",kind:ValueKind::Entity,multi:false},
+    Property{pid:"P61",label:"Discoverer or inventor",kind:ValueKind::Entity,multi:true},
+    Property{pid:"P176",label:"Manufacturer",kind:ValueKind::Entity,multi:true},
+    Property{pid:"P287",label:"Designer",kind:ValueKind::Entity,multi:true},
+    Property{pid:"P2048",label:"Height",kind:ValueKind::Quantity,multi:false},
+    Property{pid:"P2044",label:"Elevation above sea level",kind:ValueKind::Quantity,multi:false},
+    Property{pid:"P2046",label:"Area",kind:ValueKind::Quantity,multi:false},
+    Property{pid:"P2043",label:"Length",kind:ValueKind::Quantity,multi:false},
+    Property{pid:"P2049",label:"Width",kind:ValueKind::Quantity,multi:false},
+    Property{pid:"P2067",label:"Mass",kind:ValueKind::Quantity,multi:false},
+    Property{pid:"P361",label:"Part of",kind:ValueKind::Entity,multi:true},
+    Property{pid:"P279",label:"Subclass of",kind:ValueKind::Entity,multi:true},
+    Property{pid:"P101",label:"Field of work",kind:ValueKind::Entity,multi:true},
+];
+#[derive(Clone,Debug,PartialEq,Eq,Hash)]
+enum RawValue{Entity(String),Date(String),Quantity(String,String)}
+#[derive(Clone)]
+struct RawFact{prop:Property,value:RawValue,statement_id:String,rank:String,reference_count:usize,reference_urls:Vec<String>}
+
+fn entity_id(v:&Value)->Option<String>{
+    if v["entity-type"].as_str()!=Some("item"){return None;}
+    let id=v["id"].as_str().filter(|q|valid_qid(q))?;
+    if let Some(n)=v.get("numeric-id"){
+        if n.as_u64()!=id[1..].parse::<u64>().ok(){return None;}
+    }
+    Some(id.into())
+}
+fn wikidata_uri_id(uri:&str)->Option<&str>{
+    let q=uri.strip_prefix("http://www.wikidata.org/entity/").or_else(||uri.strip_prefix("https://www.wikidata.org/entity/"))?;
+    valid_qid(q).then_some(q)
+}
+fn date_value(v:&Value)->Option<String>{
+    if wikidata_uri_id(v["calendarmodel"].as_str()?)!=Some("Q1985727")
+        ||v["timezone"].as_i64()!=Some(0)||v["before"].as_i64()!=Some(0)||v["after"].as_i64()!=Some(0){return None;}
+    let precision=v["precision"].as_u64()?;
+    if !(9..=11).contains(&precision){return None;}
+    let date=v["time"].as_str()?.strip_prefix('+')?.strip_suffix("T00:00:00Z")?;
+    let mut parts=date.split('-');
+    let y=parts.next()?;let m=parts.next()?;let d=parts.next()?;
+    if parts.next().is_some()||y.len()>12||m.len()!=2||d.len()!=2||!y.bytes().chain(m.bytes()).chain(d.bytes()).all(|b|b.is_ascii_digit()){return None;}
+    let y=y.parse::<u32>().ok()?;let m=m.parse::<u32>().ok()?;let d=d.parse::<u32>().ok()?;
+    if y==0||y>9999||m>12||d>31{return None;}
+    if precision==9{return Some(format!("{y:04}"));}
+    if m==0{return None;}
+    if precision==10{return Some(format!("{y:04}-{m:02}"));}
+    let leap=y%4==0&&(y%100!=0||y%400==0);
+    let max=match m{2 if leap=>29,2=>28,4|6|9|11=>30,_=>31};
+    if d==0||d>max{return None;}
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+fn decimal(s:&str)->Option<String>{
+    if s.is_empty()||s.len()>24||s.starts_with("+-")||s.starts_with("-+"){return None;}
+    let stripped=s.strip_prefix('+').unwrap_or(s);
+    let unsigned=stripped.strip_prefix('-').unwrap_or(stripped);
+    let (whole,frac)=unsigned.split_once('.').unwrap_or((unsigned,""));
+    if whole.is_empty()||!whole.bytes().all(|b|b.is_ascii_digit())||!frac.bytes().all(|b|b.is_ascii_digit())
+        ||unsigned.ends_with('.')||whole.len()>15||frac.len()>8{return None;}
+    let whole=whole.trim_start_matches('0');let whole=if whole.is_empty(){"0"}else{whole};
+    let frac=frac.trim_end_matches('0');let sign=if stripped.starts_with('-')&&(whole!="0"||!frac.is_empty()){"-"}else{""};
+    Some(if frac.is_empty(){format!("{sign}{whole}")}else{format!("{sign}{whole}.{frac}")})
+}
+fn unit_for(pid:&str,q:&str)->Option<&'static str>{
+    // Explicit unit IDs from Wikidata; do not infer units from labels or
+    // convert, round, interpolate, or accept dimensionless quantities.
+    match (pid,q){
+        ("P2048"|"P2044"|"P2043"|"P2049","Q11573")=>Some("m"),
+        ("P2048"|"P2043"|"P2049","Q174728")=>Some("cm"),
+        ("P2048"|"P2043"|"P2049","Q174789")=>Some("mm"),
+        ("P2044"|"P2043","Q828224")=>Some("km"),
+        ("P2046","Q712226")=>Some("km²"),
+        ("P2046","Q25343")=>Some("m²"),
+        ("P2046","Q35852")=>Some("ha"),
+        ("P2067","Q11570")=>Some("kg"),
+        ("P2067","Q41803")=>Some("g"),
+        _=>None,
+    }
+}
+fn quantity_value(pid:&str,v:&Value)->Option<RawValue>{
+    let amount=decimal(v["amount"].as_str()?)?;
+    // Only explicitly equal exact bounds. Missing or unequal uncertainty
+    // intervals are not silently converted into precise numeric claims.
+    let lower=decimal(v["lowerBound"].as_str()?)?;
+    let upper=decimal(v["upperBound"].as_str()?)?;
+    if lower!=amount||upper!=amount{return None;}
+    if amount.starts_with('-')&&pid!="P2044"{return None;}
+    let unit=unit_for(pid,wikidata_uri_id(v["unit"].as_str()?)?)?;
+    // Retain the original decimal's significant digits without the leading
+    // plus sign; normalized decimal above is only used for equality.
+    let display=v["amount"].as_str()?.trim_start_matches('+').to_owned();
+    Some(RawValue::Quantity(display,unit.into()))
+}
+fn statement_id(entity:&str,s:&str)->bool{
+    s.split_once('$').is_some_and(|(prefix,tail)|prefix.eq_ignore_ascii_case(entity)
+        &&(8..=64).contains(&tail.len())&&tail.bytes().all(|b|b.is_ascii_hexdigit()||b==b'-'))
+}
+fn safe_reference_url(s:&str)->Option<String>{
+    if s.len()>512||s.chars().any(char::is_control){return None;}
+    let u=reqwest::Url::parse(s).ok()?;
+    let domain=u.domain()?.trim_end_matches('.');
+    if u.scheme()!="https"||!u.username().is_empty()||u.password().is_some()
+        ||u.port().is_some()||!domain.contains('.')||domain.ends_with(".local")||domain.ends_with(".localhost")
+        ||domain=="localhost"||domain.ends_with(".internal")||domain.ends_with(".lan")||domain.ends_with(".home"){return None;}
+    Some(u.to_string())
+}
+fn references(v:&Value)->(usize,Vec<String>){
+    let Some(rows)=v.as_array()else{return (0,Vec::new());};
+    let mut urls=Vec::new();
+    for r in rows.iter().take(32){
+        if let Some(entries)=r["snaks"]["P248"].as_array(){
+            for s in entries.iter().take(4){
+                if s["snaktype"].as_str()==Some("value")&&s["property"].as_str()==Some("P248")
+                    &&s["datavalue"]["type"].as_str()==Some("wikibase-entityid")
+                    &&let Some(q)=entity_id(&s["datavalue"]["value"]){
+                    let link=source_url(&q);if !urls.contains(&link)&&urls.len()<4{urls.push(link);}
+                }
+            }
+        }
+        if let Some(entries)=r["snaks"]["P854"].as_array(){
+            for s in entries.iter().take(4){
+                if s["snaktype"].as_str()==Some("value")&&s["property"].as_str()==Some("P854")
+                    &&s["datavalue"]["type"].as_str()==Some("string")
+                    &&let Some(link)=s["datavalue"]["value"].as_str().and_then(safe_reference_url){
+                    if !urls.contains(&link)&&urls.len()<4{urls.push(link);}
+                }
+            }
+        }
+    }
+    (rows.len(),urls)
+}
+fn parse_statement(entity:&str,p:Property,s:&Value)->Option<RawFact>{
+    if s["type"].as_str()!=Some("statement"){return None;}
+    if s.get("qualifiers").is_some_and(|q|!q.as_object().is_some_and(|m|m.is_empty())){return None;}
+    // Qualifier context (time, method, place, scope) can change meaning.
+    // Reject qualified statements instead of dropping their qualifiers.
+    let rank=s["rank"].as_str()?;
+    if !matches!(rank,"normal"|"preferred"){return None;}
+    let id=s["id"].as_str().filter(|s|statement_id(entity,s))?;
+    let snak=&s["mainsnak"];
+    if snak["property"].as_str()!=Some(p.pid)||snak["snaktype"].as_str()!=Some("value"){return None;}
+    let dv=&snak["datavalue"];
+    let v=&dv["value"];
+    let value=match p.kind{
+        ValueKind::Entity if snak["datatype"].as_str()==Some("wikibase-item")&&dv["type"].as_str()==Some("wikibase-entityid")=>RawValue::Entity(entity_id(v)?),
+        ValueKind::Date if snak["datatype"].as_str()==Some("time")&&dv["type"].as_str()==Some("time")=>RawValue::Date(date_value(v)?),
+        ValueKind::Quantity if snak["datatype"].as_str()==Some("quantity")&&dv["type"].as_str()==Some("quantity")=>quantity_value(p.pid,v)?,
+        _=>return None,
+    };
+    let (reference_count,reference_urls)=references(&s["references"]);
+    Some(RawFact{prop:p,value,statement_id:id.into(),rank:rank.into(),reference_count,reference_urls})
+}
+fn raw_facts(entity:&str,claims:&Value)->Vec<RawFact>{
+    let mut out=Vec::new();let mut extra=Vec::new();
+    for p in PROPERTIES{
+        let Some(rows)=claims[p.pid].as_array()else{continue;};
+        if rows.is_empty()||rows.len()>128||rows.iter().any(|s|!matches!(s["rank"].as_str(),Some("preferred"|"normal"|"deprecated"))){continue;}
+        let rank=if rows.iter().any(|s|s["rank"].as_str()==Some("preferred")){"preferred"}else{"normal"};
+        let chosen=rows.iter().filter(|s|s["rank"].as_str()==Some(rank)).collect::<Vec<_>>();
+        if chosen.is_empty(){continue;}
+        let Some(parsed)=chosen.iter().map(|s|parse_statement(entity,*p,s)).collect::<Option<Vec<_>>>()else{continue;};
+        let mut seen=HashSet::new();let distinct=parsed.into_iter().filter(|r|seen.insert(r.value.clone())).collect::<Vec<_>>();
+        if !p.multi&&distinct.len()!=1{continue;}
+        // Prioritize diverse properties. Additional values from genuinely
+        // multi-valued categories follow the primary rows; never claim an
+        // exhaustive list of categories, occupations or creators.
+        for (index,f) in distinct.into_iter().take(if p.multi{2}else{1}).enumerate(){
+            if index==0{if out.len()<MAX_RAW{out.push(f);}}
+            else if extra.len()<MAX_RAW{extra.push(f);}
+        }
+        if out.len()>=MAX_RAW{break;}
+    }
+    let left=MAX_RAW.saturating_sub(out.len());out.extend(extra.into_iter().take(left));out
+}
+fn read_entity(data:&Value,q:&str,expected_label:&str)->Result<(String,u64,Vec<RawFact>),String>{
+    let entity=&data["entities"][q];
+    if entity["id"].as_str()!=Some(q)||entity.get("missing").is_some()||entity["type"].as_str()!=Some("item"){
+        return Err("Wikidata item missing or changed; search again".into());
+    }
+    let label=entity["labels"]["en"]["value"].as_str().and_then(|s|plain(s,120)).ok_or("Wikidata item has no supported English label")?;
+    if normalized(&label)!=normalized(expected_label){return Err("Wikidata label changed; research and select again".into());}
+    let rev=entity["lastrevid"].as_u64().filter(|n|*n>0).ok_or("Wikidata item revision missing")?;
+    let claims=entity.get("claims").filter(|v|v.is_object()).ok_or("Wikidata item statements missing")?;
+    Ok((label,rev,raw_facts(q,claims)))
+}
+fn materialize(s:&Search,c:&Candidate,label:String,revision:u64,raw:Vec<RawFact>,labels:&Value)->Result<FactPack,String>{
+    let mut facts=Vec::new();
+    for r in raw{
+        let (value,unit,value_entity_id)=match r.value{
+            RawValue::Entity(q)=>{
+                let e=&labels["entities"][&q];
+                if e["id"].as_str()!=Some(q.as_str())||e.get("missing").is_some(){continue;}
+                let Some(text)=e["labels"]["en"]["value"].as_str().and_then(|s|plain(s,120))else{continue;};
+                (text,None,Some(q))
+            }
+            RawValue::Date(d)=>(d,None,None),
+            RawValue::Quantity(n,u)=>(n,Some(u),None),
+        };
+        facts.push(Fact{id:format!("fact_{}",facts.len()+1),property_id:r.prop.pid.into(),label:r.prop.label.into(),
+            value,unit,source_url:format!("{}#{}",source_url(&c.entity_id),r.prop.pid),
+            statement_id:r.statement_id,reference_count:r.reference_count,reference_urls:r.reference_urls,
+            rank:r.rank,value_kind:r.prop.kind,value_entity_id});
+        if facts.len()>=MAX_FACTS{break;}
+    }
+    if facts.is_empty(){return Err("No supported, unambiguous structured statements for this item; choose another topic".into());}
+    Ok(FactPack{id:opaque(),topic:s.topic.clone(),entity_id:c.entity_id.clone(),label,source_url:source_url(&c.entity_id),
+        entity_revision:revision,data_url:format!("https://www.wikidata.org/wiki/Special:EntityData/{}.json?revision={revision}",c.entity_id),
+        license:"CC0".into(),retrieved_unix_seconds:SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),facts})
+}
+async fn resolve_pack(manager:&Manager,s:&Search,c:&Candidate)->Result<FactPack,String>{
+    if !valid_qid(&c.entity_id){return Err("Invalid Wikidata item".into());}
+    let data=request_json(manager,RequestKind::Entity,&[("action","wbgetentities"),("ids",&c.entity_id),
+        ("props","info|labels|claims"),("languages","en"),("maxlag","5"),("format","json")],MAX_ENTITY_BYTES).await?;
+    let (label,revision,raw)=read_entity(&data,&c.entity_id,&c.label)?;
+    let ids=raw.iter().filter_map(|r|match &r.value{RawValue::Entity(q)=>Some(q.as_str()),_=>None})
+        .collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join("|");
+    let labels=if ids.is_empty(){json!({})}else{
+        request_json(manager,RequestKind::Labels,&[("action","wbgetentities"),("ids",&ids),
+            ("props","labels"),("languages","en"),("maxlag","5"),("format","json")],MAX_LABEL_BYTES).await?
+    };
+    materialize(s,c,label,revision,raw,&labels)
+}
+pub async fn resolve(State(a):State<App>,headers:HeaderMap,Json(req):Json<ResolveRequest>)->Api<Value>{
+    if !valid_opaque(&req.search_id){return Err(err("Invalid topic research search ID"));}
+    let manager=&a.topic_research;
+    let _permit=manager.permit.try_acquire().map_err(|_|conflict("Another topic research request is running"))?;
+    {let i=a.inner.lock().await;context(&a,&i,&headers,&req.project_id,req.revision)?;}
+    let s=manager.search.lock().await.clone().filter(|s|s.id==req.search_id&&s.project_id==req.project_id
+        &&s.revision==req.revision&&s.created.elapsed()<SEARCH_TTL).ok_or_else(||conflict("Research search is stale or expired; research again"))?;
+    let candidate=choose_candidate(&s,req.candidate_id.as_deref()).map_err(err)?.clone();
+    *manager.pack.lock().await=None;
+    let pack=tokio::time::timeout(Duration::from_secs(40),resolve_pack(manager,&s,&candidate)).await
+        .map_err(|_|err("Wikidata research exceeded its time limit"))?.map_err(err)?;
+    let i=a.inner.lock().await;context(&a,&i,&headers,&req.project_id,req.revision)?;
+    *manager.pack.lock().await=Some(BoundPack{project_id:req.project_id.clone(),revision:req.revision,created:Instant::now(),pack:pack.clone()});
+    Ok(Json(json!({"fact_pack":pack,"project_id":req.project_id,"revision":req.revision})))
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn candidate(q:&str,name:&str)->Value{json!({"id":q,"label":name,"description":"Disambiguation only, not a fact"})}
+    fn search_fixture(rows:Vec<Value>)->Value{json!({"search":rows,"success":1})}
+    fn state(topic:&str,rows:Vec<Value>)->Search{
+        let (candidates,exact_match_id)=parse_search(&search_fixture(rows),topic).unwrap();
+        Search{id:opaque(),topic:topic.into(),project_id:"fixture-project".into(),revision:3,created:Instant::now(),candidates,exact_match_id}
+    }
+    fn statement(pid:&str,rank:&str,datatype:&str,kind:&str,v:Value)->Value{
+        json!({"id":"Q243$ab123456-1234-1234-1234-ab1234567890","type":"statement","rank":rank,
+            "mainsnak":{"property":pid,"snaktype":"value","datatype":datatype,"datavalue":{"type":kind,"value":v}}})
+    }
+    fn item(q:&str)->Value{json!({"entity-type":"item","id":q,"numeric-id":q[1..].parse::<u64>().unwrap()})}
+    fn object(pid:&str,rank:&str,q:&str)->Value{statement(pid,rank,"wikibase-item","wikibase-entityid",item(q))}
+    fn time(precision:u64,iso:&str)->Value{json!({"time":iso,"precision":precision,"before":0,"after":0,"timezone":0,
+        "calendarmodel":"http://www.wikidata.org/entity/Q1985727"})}
+    fn amount(n:&str,lo:&str,hi:&str,unit:&str)->Value{json!({"amount":n,"lowerBound":lo,"upperBound":hi,"unit":format!("http://www.wikidata.org/entity/{unit}")})}
+    fn labels_fixture()->Value{json!({"entities":{"Q142":{"id":"Q142","labels":{"en":{"value":"France"}}},
+        "Q999":{"id":"Q999","labels":{"en":{"value":"Fixture category"}}},"Q42":{"id":"Q42","labels":{"en":{"value":"Fixture designer"}}}}})}
+    fn entity_fixture()->Value{
+        let mut reference=object("P17","preferred","Q142");
+        // Wikidata's older public statements may use lowercase q-prefixes.
+        reference["id"]=json!("q243$6032A251-115E-4835-B758-361FB095D13C");
+        reference["references"]=json!([{"snaks":{"P248":[{"property":"P248","snaktype":"value","datavalue":{"type":"wikibase-entityid","value":item("Q42")}}],
+            "P854":[{"property":"P854","snaktype":"value","datavalue":{"type":"string","value":"https://example.org/reference"}}]}}]);
+        let mut qualified=object("P276","normal","Q42");qualified["qualifiers"]=json!({"P585":[{}]});
+        json!({"entities":{"Q243":{"id":"Q243","type":"item","lastrevid":1234,"labels":{"en":{"value":"Eiffel Tower"}},
+          "claims":{
+            "P31":[object("P31","normal","Q999")],
+            "P17":[object("P17","deprecated","Q42"),object("P17","normal","Q999"),reference],
+            "P131":[object("P131","normal","Q42"),object("P131","normal","Q999")],
+            "P276":[qualified],
+            "P571":[statement("P571","normal","time","time",time(9,"+1889-00-00T00:00:00Z"))],
+            "P577":[statement("P577","normal","time","time",time(8,"+1880-00-00T00:00:00Z"))],
+            "P2048":[statement("P2048","normal","quantity","quantity",amount("+330","+330.0","+330","Q11573"))],
+            "P2043":[statement("P2043","normal","quantity","quantity",amount("+3","+2","+4","Q11573"))],
+            "P2067":[statement("P2067","normal","quantity","quantity",amount("+3","+3","+3","Q999"))],
+            "P999":[object("P999","normal","Q42")]
+          }}}})
+    }
+    #[test]
+    fn exact_public_topic_search_and_ambiguity(){
+        for s in ["","https://example.org/private","a@b.example","/home/user","a\nb"]{assert!(topic_text(s).is_err());}
+        assert_eq!(topic_text("  Eiffel Tower  ").unwrap(),"Eiffel Tower");
+        let s=state("eiffel tower",vec![candidate("Q243","Eiffel Tower"),candidate("Q42","Other")]);
+        assert_eq!(choose_candidate(&s,None).unwrap().entity_id,"Q243");
+        assert_eq!(choose_candidate(&s,Some(&s.candidates[1].id)).unwrap().entity_id,"Q42");
+        assert!(choose_candidate(&s,Some(&opaque())).is_err());
+        let s=state("Eiffel Tower",vec![candidate("Q243","Eiffel Tower"),candidate("Q42","Eiffel Tower")]);
+        assert!(choose_candidate(&s,None).is_err());
+        let mut paged=search_fixture(vec![candidate("Q243","Eiffel Tower")]);paged["search-continue"]=json!(10);
+        assert!(parse_search(&paged,"Eiffel Tower").unwrap().1.is_none());
+        assert!(parse_search(&search_fixture(vec![candidate("Q243","Eiffel Tower")]),"Eiffel").unwrap().1.is_none());
+        assert!(parse_search(&search_fixture(vec![candidate("https://bad","bad")]),"bad").is_err());
+    }
+    #[test]
+    fn precise_dates_and_units_not_guesswork(){
+        assert_eq!(date_value(&time(9,"+1889-00-00T00:00:00Z")).as_deref(),Some("1889"));
+        assert_eq!(date_value(&time(10,"+1889-03-00T00:00:00Z")).as_deref(),Some("1889-03"));
+        assert_eq!(date_value(&time(11,"+2000-02-29T00:00:00Z")).as_deref(),Some("2000-02-29"));
+        for v in [time(8,"+1880-00-00T00:00:00Z"),time(11,"+1900-02-29T00:00:00Z"),time(9,"-0044-00-00T00:00:00Z")]{
+            assert!(date_value(&v).is_none());
+        }
+        let mut unsupported=time(11,"+1889-01-01T00:00:00Z");unsupported["calendarmodel"]=json!("http://www.wikidata.org/entity/Q1985786");
+        assert!(date_value(&unsupported).is_none());
+        assert_eq!(quantity_value("P2048",&amount("+330.00","+330","+330.0","Q11573")),Some(RawValue::Quantity("330.00".into(),"m".into())));
+        assert!(quantity_value("P2048",&amount("+330","+329","+331","Q11573")).is_none());
+        assert!(quantity_value("P2048",&amount("+330","+330","+330","Q999")).is_none());
+        assert!(quantity_value("P2067",&amount("+3","+3","+3","Q11573")).is_none());
+        for url in ["http://example.org/ref","https://127.0.0.1/a","https://localhost/a","https://user:pw@example.org/a","https://test.local/a"]{
+            assert!(safe_reference_url(url).is_none());
+        }
+    }
+    #[test]
+    fn claims_skip_conflicting_qualified_unknown_and_deprecated_values(){
+        let s=state("Eiffel Tower",vec![candidate("Q243","Eiffel Tower")]);
+        let c=choose_candidate(&s,None).unwrap();
+        let (label,rev,raw)=read_entity(&entity_fixture(),"Q243","Eiffel Tower").unwrap();
+        assert_eq!(rev,1234);
+        let pack=materialize(&s,c,label,rev,raw,&labels_fixture()).unwrap();
+        assert_eq!(pack.facts.iter().map(|f|f.property_id.as_str()).collect::<Vec<_>>(),vec!["P31","P17","P571","P2048"]);
+        let country=&pack.facts[1];assert_eq!(country.value,"France");assert_eq!(country.rank,"preferred");
+        assert_eq!(country.reference_count,1);assert_eq!(country.reference_urls.len(),2);
+        assert_eq!(country.source_url,"https://www.wikidata.org/wiki/Q243#P17");
+        assert_eq!(pack.facts[2].value,"1889");assert_eq!(pack.facts[3].unit.as_deref(),Some("m"));
+        assert!(!serde_json::to_string(&pack).unwrap().contains("Disambiguation only"));
+        assert!(read_entity(&entity_fixture(),"Q243","Different label").is_err());
+        let mut no_facts=entity_fixture();no_facts["entities"]["Q243"]["claims"]=json!({});
+        let (l,r,f)=read_entity(&no_facts,"Q243","Eiffel Tower").unwrap();
+        assert!(materialize(&s,c,l,r,f,&labels_fixture()).is_err());
+    }
+    #[tokio::test]
+    async fn mock_transport_and_server_bound_pack_snapshot(){
+        let manager=Manager::new();let s=state("Eiffel Tower",vec![candidate("Q243","Eiffel Tower")]);
+        *manager.fixture.lock().await=Some(ResearchFixture{search:search_fixture(vec![candidate("Q243","Eiffel Tower")]),
+            entity:entity_fixture(),labels:labels_fixture()});
+        let c=choose_candidate(&s,None).unwrap();
+        let pack=resolve_pack(&manager,&s,c).await.unwrap();assert_eq!(pack.facts.len(),4);
+        assert!(manager.selected_pack(&s.project_id,s.revision,&pack.id).await.is_err());
+        *manager.pack.lock().await=Some(BoundPack{project_id:s.project_id.clone(),revision:s.revision,created:Instant::now(),pack:pack.clone()});
+        assert_eq!(manager.selected_pack(&s.project_id,s.revision,&pack.id).await.unwrap(),pack);
+        assert!(manager.selected_pack(&s.project_id,s.revision+1,&pack.id).await.is_err());
+        assert!(manager.selected_pack("other",s.revision,&pack.id).await.is_err());
+        assert!(manager.selected_pack(&s.project_id,s.revision,&opaque()).await.is_err());
+    }
+    #[tokio::test]
+    #[ignore="explicit live public-topic Wikidata API check; not part of offline regression suite"]
+    async fn live_public_topic_eiffel_tower(){
+        let manager=Manager::new();
+        let data=request_json(&manager,RequestKind::Search,&[("action","wbsearchentities"),("search","Eiffel Tower"),
+            ("language","en"),("uselang","en"),("type","item"),("limit","10"),("format","json")],MAX_SEARCH_BYTES).await.unwrap();
+        let (candidates,exact_match_id)=parse_search(&data,"Eiffel Tower").unwrap();
+        let s=Search{id:opaque(),topic:"Eiffel Tower".into(),project_id:"public-test".into(),revision:0,created:Instant::now(),candidates,exact_match_id};
+        // Test explicitly chooses the public monument's actual QID, not an
+        // ambiguous similarly titled painting or photograph.
+        let candidate=s.candidates.iter().find(|c|c.entity_id=="Q243").unwrap();
+        let pack=resolve_pack(&manager,&s,candidate).await.unwrap();
+        assert!(!pack.facts.is_empty());assert_eq!(pack.entity_id,"Q243");
+        assert!(pack.facts.iter().any(|f|f.property_id=="P17"&&f.value=="France"));
+        println!("Live verified structured Wikidata response: {}",serde_json::to_string(&pack).unwrap());
+    }
+
+}

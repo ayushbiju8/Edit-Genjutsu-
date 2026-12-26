@@ -84,3 +84,20 @@ configured tool environment is not used for in-app untrusted skill
 injection. Skill guides never confer execution privileges. External
 authorized agents can use their own skill loader and opt into the existing
 Genjutsu stdio MCP bridge; marketplace sign-in/content delivery is separate.
+
+## v0.20 — public fact explainer
+
+A bounded fixed-host Wikidata research manager resolves an exact reviewed
+entity into an opaque, expiring project/revision-bound fact pack. It
+materializes only supported structured values with statement and source
+revision metadata, rejecting qualified/conflicting/unsupported values.
+The local Fact Explainer planner validates and atomically replaces the
+timeline using a source-backed duration budget, exact editable factual
+cards, restrained native motion and plain source-derived narration scripts.
+Credits persist the actual selected research rows and are exported even
+without a web photo. Existing ordinary reset removes research provenance.
+Optional explicit Commons photo lookup is revision-aware and rechecks
+the same complete entity snapshot before generating with imported image
+IDs. Optional local Piper authored-script narration runs after the native
+generation commits and before auto-export; measured batch-fit failure,
+cancel or stale snapshot prevents a misleading silent narrated export.

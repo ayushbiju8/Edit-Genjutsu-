@@ -1,8 +1,10 @@
+import {factCardStyle,drawFactCard,factCardAnchor} from './fact-card.mjs';
+import {initTopicResearch,syncTopicResearch,topicResearchBusy,factPackForGeneration} from "./topic-research.mjs";
 import {initSkills,syncSkills,skillsPayload,skillsBusy,resetRevisionSkillsConsent} from "./skills.mjs";
 import {installSportsCapture,setEfhubCaptureAvailable,efhubCaptureBusy} from "./sports-capture.mjs";
 import {installSportsResearch} from "./sports-research.mjs";
 import {installSports,syncSportsProject,sportsDatasetForGeneration,sportsMediaForGeneration,sportsBuildModeForGeneration} from "./sports.mjs";
-import {initVoiceoverControls,setVoiceoverAvailable,syncVoiceoverControls} from "./voiceover.mjs";
+import {initVoiceoverControls,setVoiceoverAvailable,syncVoiceoverControls,AutoNarrationCoordinator,setAutoNarrationAvailable,syncAutoNarrationControl,takeAutoNarrationIntent} from "./voiceover.mjs";
 import {showCreativeReview} from "./creative-qa.mjs";
 import {initCreativeRepair,syncCreativeRepair,creativeRepairBusy} from "./creative-repair.mjs";
 import {drawDiagram,diagramAnchor,diagramPreset,installDiagramInspector,syncDiagramInspector,readDiagram,refreshDiagramLegibility} from './diagram.mjs';
@@ -32,6 +34,14 @@ for(const [name,color] of Object.entries(roles)){const d=document.createElement(
 const presence=new WorkerPresence({roles,timelineLayer:$('timelineCursors'),previewLayer:$('cursorLayer'),timelineScroll:$('timelineScroll'),trackLabels:$('trackLabels'),canvas:$('canvas'),locate:id=>[...$('tracks').querySelectorAll('.clip')].find(el=>el.dataset.id===id),resolvePreview:resolvePreviewAnchor});
 const timelineNav=new TimelineNavigator({scroll:$('timelineScroll'),area:$('trackArea'),labels:$('trackLabels'),ruler:$('ruler'),guide:$('snapGuide'),slider:$('timelineZoom'),zoomIn:$('timelineZoomIn'),zoomOut:$('timelineZoomOut'),fit:$('timelineFit'),readout:$('timelineZoomValue'),snapButton:$('timelineSnap'),onGeometry:()=>presence.refreshTimeline(),onManual:()=>manualFocus(),getTime:()=>time,isDragging:()=>!!drag||scrubbing});
 initAudioControls(()=>project,()=>projectId);
+const autoNarration=new AutoNarrationCoordinator({
+ context:()=>({project,projectId,running}),
+ narrate:(body,mayStart)=>generateLocalVoiceover(body,true,mayStart),
+ exportVideo:quality=>doExport(quality),
+ cancel:body=>api('/api/voiceover/cancel',body),
+ notice:(msg,error)=>{$('status').textContent=msg;toast(msg,error)},
+ change:()=>showStatus()
+});
 initVoiceoverControls({
  context:()=>({project,projectId,time,selected:currentClip(),blocked:running||exporting||saving||proxyBusy()||visualInspectionBusy()||sourceBusy()||creativeRepairBusy()}),
  generate:generateLocalVoiceover,generateBatch:body=>generateLocalVoiceover(body,true),
@@ -49,6 +59,8 @@ initCreativeRepair({api,getContext:()=>({project,projectId,blocked:running||expo
 
 initSkills({api,getContext:()=>({projectId,blocked:running||exporting||saving||proxyBusy()||visualInspectionBusy()||sourceBusy()||creativeRepairBusy()||efhubCaptureBusy()}),changed:()=>showStatus()});
 
+initTopicResearch({api,getContext:()=>({project,projectId,blocked:running||exporting||saving||proxyBusy()||visualInspectionBusy()||sourceBusy()||creativeRepairBusy()||efhubCaptureBusy()||skillsBusy()}),changed:()=>showStatus(),refresh:async()=>{while(polling)await new Promise(r=>setTimeout(r,10));const s=await api('/api/state');acceptProjectSnapshot(s,true);processEvents(s.events);showStatus();},notice:msg=>toast(msg),generate:async(label,packId,visualIds)=>{$('brief').value=label;await runGeneration(visualIds||null);}});
+
 function setFollow(enabled){const b=$('followWorkers');b.setAttribute('aria-pressed',String(enabled));b.title=enabled?'Follow real worker edits in the composition':'Stay at your current playhead';}
 const followEnabled=()=>$('followWorkers').getAttribute('aria-pressed')==='true';
 function manualFocus(){if(running||presence.workers.size)setFollow(false)}
@@ -60,13 +72,13 @@ const framesnap=x=>Math.round(x*project.fps)/project.fps;
 const framecode=(t,fps)=>{const f=Math.max(0,Math.floor(t*fps+1e-6));return [Math.floor(f/(fps*60)),Math.floor(f/fps)%60,f%fps].map(n=>String(n).padStart(2,'0')).join(':')};
 function setTime(t,syncKey=true){if(!project)return;time=clamp(playing?t:framesnap(t),0,Math.max(0,project.duration-1/project.fps));const frame=Math.floor(time*project.fps+1e-6);if(frame!==displayFrame||!playing){displayFrame=frame;$('timecode').textContent=framecode(time,project.fps);$('previewTime').textContent=framecode(time,project.fps)+" / "+framecode(project.duration,project.fps);$('scrub').value=time;$('playhead').style.left=`${100*time/project.duration}%`;if(!playing&&selected){if(syncKey)syncKeyInspector();refreshDiagramLegibility(time,project.fps);}presence.requestedFrame(project,time);if(playing||(running&&followEnabled()))timelineNav.reveal(time);if(!exporting)requestPreview();}}
 function setPlaying(next){if(playing===next)return;playing=next;clockLast=performance.now();$('play').textContent=$('previewPlay').textContent=playing?'Ⅱ':'▶︎';if(playing){manualFocus();audioLast=0;playRaf=requestAnimationFrame(tick)}else{cancelAnimationFrame(playRaf);for(const e of audioCache.values())e.pause();}}
-function showStatus(){const proxy=proxyBusy(),inspection=visualInspectionBusy(),sourcing=sourceBusy(),heavy=proxy||inspection||sourcing||creativeRepairBusy()||efhubCaptureBusy()||skillsBusy();syncVoiceoverControls(!project||running||exporting||saving||heavy);const n=(running||exporting)?Object.entries(workerState).filter(([name,phase])=>Object.hasOwn(roles,name)&&['editing','planning','committed','validating','rendering'].includes(phase)).length:0;$('workCount').textContent=`${n} / 9`;$('run').disabled=running||exporting||saving||heavy;$('refine').disabled=running||exporting||saving||heavy||!project?.clips.length;$('stop').disabled=!running;$('export').disabled=$('exportQuality').disabled=running||exporting||saving||heavy;$('undo').disabled=$('redo').disabled=running||exporting||saving||heavy;$('newProject').disabled=$('projectPicker').disabled=running||exporting||saving||heavy;if(project)refreshAudioControls(project,running||exporting||saving);$('import').disabled=running||exporting||saving||heavy;syncProxyControls(project,projectId,running||exporting||saving||inspection||sourcing);syncVisualControls(project,projectId,running||exporting||saving||proxy||sourcing);syncSources();syncYoutubeReference();syncCreativeRepair();syncFootagePicker();syncSkills();}
+function showStatus(){const proxy=proxyBusy(),inspection=visualInspectionBusy(),sourcing=sourceBusy(),heavy=proxy||inspection||sourcing||creativeRepairBusy()||efhubCaptureBusy()||skillsBusy()||topicResearchBusy();syncVoiceoverControls(!project||running||exporting||saving||heavy);const n=(running||exporting)?Object.entries(workerState).filter(([name,phase])=>Object.hasOwn(roles,name)&&['editing','planning','committed','validating','rendering'].includes(phase)).length:0;$('workCount').textContent=`${n} / 9`;$('run').disabled=running||exporting||saving||heavy;$('refine').disabled=running||exporting||saving||heavy||!project?.clips.length;$('stop').disabled=!running&&!autoNarration.canCancelNarration;$('export').disabled=$('exportQuality').disabled=running||exporting||saving||heavy;$('undo').disabled=$('redo').disabled=running||exporting||saving||heavy;$('newProject').disabled=$('projectPicker').disabled=running||exporting||saving||heavy;if(project)refreshAudioControls(project,running||exporting||saving);$('import').disabled=running||exporting||saving||heavy;syncProxyControls(project,projectId,running||exporting||saving||inspection||sourcing);syncVisualControls(project,projectId,running||exporting||saving||proxy||sourcing);syncSources();syncYoutubeReference();syncCreativeRepair();syncFootagePicker();syncSkills();syncTopicResearch();syncAutoNarrationControl(!project||running||exporting||saving||heavy);}
 function processEvents(events){
  let followTarget=null;
  for(const e of events.filter(e=>e.seq>seq)){
   seq=e.seq;const w=widgets[e.worker],c=roles[e.worker]||'#fff';if(w)workerState[e.worker]=e.phase;
   if(w){const activePhase=['editing','planning','committed','validating','rendering'].includes(e.phase);w.classList.toggle('active',activePhase);w.classList.toggle('done',e.phase==='done');w.querySelector('.state').textContent=e.phase==='committed'?'EDIT':e.phase.toUpperCase();w.querySelector('.desc').textContent=e.message;const dot=$('workerDots').querySelector(`[data-worker="${e.worker}"]`);dot?.classList.toggle('active',activePhase);dot?.classList.toggle('done',e.phase==='done')}
-  const line=document.createElement('div');line.dataset.seq=e.seq;const name=document.createElement('b');name.style.setProperty('--w',c);name.textContent=e.worker+' ';line.append(name,document.createTextNode(e.message));$('eventLog').append(line);if($('eventLog').children.length>120)$('eventLog').firstChild.remove();$('eventLog').scrollTop=$('eventLog').scrollHeight;$('status').textContent=e.message;if(e.phase==='failed')lastFailure=true;if(!headlessMode&&e.phase==='export_requested'&&hasSnapshot&&!running&&!exporting)void doExport('1080p');
+  const line=document.createElement('div');line.dataset.seq=e.seq;const name=document.createElement('b');name.style.setProperty('--w',c);name.textContent=e.worker+' ';line.append(name,document.createTextNode(e.message));$('eventLog').append(line);if($('eventLog').children.length>120)$('eventLog').firstChild.remove();$('eventLog').scrollTop=$('eventLog').scrollHeight;$('status').textContent=e.message;if(e.phase==='failed')lastFailure=true;if(!headlessMode&&e.phase==='export_requested'&&hasSnapshot&&!running&&!exporting&&!autoNarration.busy)void doExport('1080p');
   // The initial snapshot may contain historical commits; log them without replaying.
   if(hasSnapshot&&e.phase==='committed'&&roles[e.worker]&&e.target){
    const clip=project?.clips.find(x=>x.id===e.target);
@@ -112,7 +124,7 @@ function acceptProjectSnapshot(s,force=false){
    project=s.project;$('projectTitle').textContent=project.title;$('revision').textContent=`r${project.revision} · Saved locally`;
    $('scrub').max=Math.max(0,project.duration-1/project.fps);$('scrub').step=1/project.fps;time=clamp(time,0,Math.max(0,project.duration-1/project.fps));
    if(switched||first){if(switched||project.brief)$('brief').value=project.brief||'';const duration=$('duration'),v=String(project.duration);if(![...duration.options].some(o=>o.value===v))duration.add(new Option(project.duration+' sec',v));duration.value=v;}
-   syncSportsProject(project,projectId);
+   syncSportsProject(project,projectId);syncTopicResearch();
    syncFootagePicker(switched||first||s.reset);
    assetGrid();timeline();syncInspector();setTime(time);requestPreview();
  }
@@ -125,9 +137,13 @@ $('projectDialogForm').onsubmit=async e=>{e.preventDefault();if(e.submitter?.val
 let pollTimer=null;
 async function poll(){if(saving){clearTimeout(pollTimer);pollTimer=setTimeout(poll,150);return}if(polling)return;clearTimeout(pollTimer);polling=true;try{
  const s=await api(project?`/api/state?since=${seq}&revision=${project.revision}&project_id=${encodeURIComponent(projectId)}`:'/api/state');
- previousRunning=running;running=s.running;const switched=acceptProjectSnapshot(s);processEvents(s.events);hasSnapshot=true;
+ previousRunning=running;running=s.running;const switched=acceptProjectSnapshot(s);autoNarration.observe(s.events);processEvents(s.events);hasSnapshot=true;
  if(previousRunning&&!running)syncInspector();
- if(!headlessMode&&!switched&&previousRunning&&!running&&!lastFailure&&$('autoExport').checked&&!exporting&&project.clips.length){void doExport($('exportQuality').value)}
+ if(!headlessMode&&previousRunning&&!running&&autoNarration.awaitingGeneration){
+  // Consume the one-shot request before ordinary auto-export can fire.
+  // generateLocalVoiceover sets saving synchronously then waits for this poll.
+  void autoNarration.complete({projectId,project,failed:lastFailure,switched});
+ }else if(!headlessMode&&!switched&&previousRunning&&!running&&!lastFailure&&!autoNarration.busy&&$('autoExport').checked&&!exporting&&project.clips.length){void doExport($('exportQuality').value)}
  showStatus();
  }catch(e){$('status').textContent='Disconnected from local service'}finally{polling=false;pollTimer=setTimeout(poll,running?130:650)}}
 function updateClipDrag(clientX){
@@ -229,11 +245,12 @@ $('framePrev').onclick=()=>seekByFrames(-1);
 $('frameNext').onclick=()=>seekByFrames(1);
 function seekByFrames(n){if(!project)return;manualFocus();setPlaying(false);setTime(time+n/project.fps);timelineNav.reveal(time)}
 async function saveChange(path,body){if(saving||running||exporting)return false;saving=true;showStatus();syncInspector();try{while(polling)await new Promise(r=>setTimeout(r,10));if(path.startsWith('/api/projects'))while(previewBusy)await new Promise(r=>setTimeout(r,20));await api(path,body);let s=await api('/api/state');running=s.running;acceptProjectSnapshot(s,true);processEvents(s.events);hasSnapshot=true;return true}catch(e){toast(e.message,true);return false}finally{saving=false;showStatus();syncInspector();}}
-async function generateLocalVoiceover(body,batch=false){
+async function generateLocalVoiceover(body,batch=false,mayStart=null){
  if(saving||running||exporting||proxyBusy()||visualInspectionBusy()||sourceBusy()||creativeRepairBusy())throw Error('Finish active edits and jobs first');
  setPlaying(false);saving=true;showStatus();syncInspector();
  try{
   while(polling)await new Promise(r=>setTimeout(r,10));
+  if(mayStart&&!mayStart())throw Error('Automatic narration cancelled before synthesis');
   const result=await api(batch?'/api/voiceover/scenes':'/api/voiceover',body);
   const state=await api('/api/state');acceptProjectSnapshot(state,true);processEvents(state.events);hasSnapshot=true;
   activeTab='Media';document.querySelector('[data-tab=Media]').click();
@@ -294,9 +311,30 @@ $('revisionForm').onsubmit=async e=>{
   workerState={};running=true;$('revisionDialog').close();
  }catch(e){toast(e.message,true)}finally{saving=false;$('revisionApply').disabled=false;showStatus()}
 };
-async function runGeneration(visualAssetIds=null){try{const skillOptions=skillsPayload($('provider').value);const sportsDataset=sportsDatasetForGeneration(),sportsMedia=sportsMediaForGeneration();setPlaying(false);lastFailure=false;presence.reset();presence.updateProject(project);setFollow(true);lastPreviewKey='';for(const d of $('workerDots').children)d.classList.remove('active','done');for(const w of Object.values(widgets)){w.classList.remove('done','active');w.querySelector('.state').textContent='QUEUED';w.querySelector('.desc').textContent='Awaiting task'}workerState={};await api('/api/generate',{...skillOptions,brief:$('brief').value,provider:$('provider').value,duration:Number($('duration').value),local_design:$('provider').value==='local'?$('localDesign').value:'classic',share_asset_labels:$('shareLabels').checked,audio_roles:audioRoles(project),caption_mode:audioCaptionMode(),...(sportsDataset?{sports_dataset:sportsDataset,sports_build_mode:sportsBuildModeForGeneration(),sports_media:sportsMedia,sports_media_confirmed:Object.keys(sportsMedia).length>0}:{}),...(visualAssetIds?{visual_asset_ids:visualAssetIds}:$('footagePicker').value?{footage_asset_id:$('footagePicker').value}:{})});running=true;showStatus()}catch(e){toast(e.message,true)}}
+async function runGeneration(visualAssetIds=null){
+ let ownsAutoSubmission=false,armed=false;
+ try{
+  const factPackId=factPackForGeneration();
+  const narrate=takeAutoNarrationIntent(!headlessMode&&$('provider').value==='local'&&$('localDesign').value==='fact_explainer'&&!!factPackId);
+  if(narrate){
+   if(saving||running||exporting||autoNarration.busy)throw Error('Finish the existing workflow before auto-narrating.');
+   saving=true;ownsAutoSubmission=true;showStatus();
+   while(polling)await new Promise(r=>setTimeout(r,10));
+   autoNarration.begin({projectId,project,seq,exportAfter:$('autoExport').checked,quality:$('exportQuality').value});armed=true;
+  }
+  const skillOptions=skillsPayload($('provider').value);const sportsDataset=sportsDatasetForGeneration(),sportsMedia=sportsMediaForGeneration();setPlaying(false);lastFailure=false;presence.reset();presence.updateProject(project);setFollow(true);lastPreviewKey='';for(const d of $('workerDots').children)d.classList.remove('active','done');for(const w of Object.values(widgets)){w.classList.remove('done','active');w.querySelector('.state').textContent='QUEUED';w.querySelector('.desc').textContent='Awaiting task'}workerState={};await api('/api/generate',{...skillOptions,...(factPackId?{topic_fact_pack_id:factPackId}:{}),brief:$('brief').value,provider:$('provider').value,duration:Number($('duration').value),local_design:$('provider').value==='local'?$('localDesign').value:'classic',share_asset_labels:$('shareLabels').checked,audio_roles:audioRoles(project),caption_mode:audioCaptionMode(),...(sportsDataset?{sports_dataset:sportsDataset,sports_build_mode:sportsBuildModeForGeneration(),sports_media:sportsMedia,sports_media_confirmed:Object.keys(sportsMedia).length>0}:{}),...(visualAssetIds?{visual_asset_ids:visualAssetIds}:$('footagePicker').value?{footage_asset_id:$('footagePicker').value}:{})});running=true;showStatus()
+ }catch(e){if(armed)autoNarration.abandon();toast(e.message,true)}
+ finally{if(ownsAutoSubmission){saving=false;showStatus()}}
+}
 $('run').onclick=()=>runGeneration();
-$('stop').onclick=async()=>{await api('/api/cancel',{});toast('Cancellation requested')};$('play').onclick=$('previewPlay').onclick=()=>setPlaying(!playing);$('restart').onclick=()=>{manualFocus();setTime(0)};$('scrub').oninput=()=>{manualFocus();setTime(Number($('scrub').value))};document.addEventListener('keydown',e=>{
+$('stop').onclick=async()=>{
+ if(autoNarration.canCancelNarration){
+  const accepted=await autoNarration.stopNarration();
+  toast(accepted?'Local narration cancellation requested':'Automatic export stopped; check whether narration had already finished');return
+ }
+ autoNarration.markGenerationCancelled();
+ try{await api('/api/cancel',{});toast('Cancellation requested')}catch(e){toast(e.message,true)}
+};$('play').onclick=$('previewPlay').onclick=()=>setPlaying(!playing);$('restart').onclick=()=>{manualFocus();setTime(0)};$('scrub').oninput=()=>{manualFocus();setTime(Number($('scrub').value))};document.addEventListener('keydown',e=>{
  if(!project||e.defaultPrevented||e.target.isContentEditable||['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)||document.querySelector('dialog[open]'))return;
  const mod=e.ctrlKey||e.metaKey,key=e.key.toLowerCase();
  if(mod&&key==='z'){e.preventDefault();$(e.shiftKey?'redo':'undo').click();return}
@@ -334,7 +372,7 @@ function resolvePreviewAnchor(c,p,t){
  let x,y,offX=0,offY=0,scale=m.s,angle=m.rotation;
  if(c.track==='Scenes'){if(scene?.id!==c.id||(spec.fullBleed&&(!spec.showTitle||!c.text?.trim())))return null;x=spec.titleX;y=spec.titleY;offX=spec.align==='left'?38:-Math.min(270,spec.width*.3);offY=-35;}
  else if(c.track==='Media'){const g=mediaGeometry(spec,c);x=g.x;y=g.y;offX=g.anchorX;offY=g.anchorY;scale*=g.scale;angle+=g.tilt;}
- else if(c.track==='Graphics'){if(celebrationStyle(c))return celebrationAnchor(c,t,p.fps,spec);if(c.diagram)return diagramAnchor(c,t,p.fps);if(c.graphic)return graphicAnchor(c,t,p.fps);x=(spec.canvasW||1080)/2;y=spec.graphicY;offX=115;angle-=.05;}
+ else if(c.track==='Graphics'){if(factCardStyle(c))return factCardAnchor(c,t,p.fps,spec);if(celebrationStyle(c))return celebrationAnchor(c,t,p.fps,spec);if(c.diagram)return diagramAnchor(c,t,p.fps);if(c.graphic)return graphicAnchor(c,t,p.fps);x=(spec.canvasW||1080)/2;y=spec.graphicY;offX=115;angle-=.05;}
  else if(c.track==='Captions'){x=(spec.canvasW||1080)/2;y=spec.captionY;offX=-240;}
  else return null;
  return {x:(x+m.x+scale*(offX*Math.cos(angle)-offY*Math.sin(angle)))/(spec.canvasW||1080),y:(y+m.y+scale*(offX*Math.sin(angle)+offY*Math.cos(angle)))/(spec.canvasH||1920)};
@@ -358,7 +396,7 @@ async function renderComposition(canvas,p,t,strict=false){
  }
  if(!layers.length&&!scene&&!spec.fullBleed){shape(ctx,{style:'orbit',start:0,motion:'drift',scale:1},t,accent,p.fps,spec)}
  if(spec.fullBleed)drawCinemaHeadline(ctx,scene,t,p.fps,spec,strict);
- for(const c of graphicLayers(p.clips,t)){if(celebrationStyle(c)){drawCelebration(ctx,c,t,p.fps,spec);continue}if(c.diagram){drawDiagram(ctx,c,t,p.fps,strict);continue}if(c.graphic){drawGraphic(ctx,c,t,p.fps,strict);continue}let m=motion(c,t,p.fps);ctx.save();ctx.globalAlpha=m.alpha;ctx.translate((spec.canvasW||1080)/2+m.x,spec.graphicY+m.y);ctx.scale(m.s,m.s);ctx.rotate(-.05+m.rotation);if(c.typography){drawTypography(ctx,c,t,p.fps,spec,0,0,strict);ctx.restore();continue}ctx.fillStyle=c.color||accent;round(ctx,-220,-42,440,84,7);ctx.fill();ctx.fillStyle='#2b1c44';ctx.font='800 35px system-ui';ctx.textAlign='center';const lines=textWrap(ctx,c.text,400);ctx.fillText(lines[0]||'✦',0,13);ctx.restore()}
+ for(const c of graphicLayers(p.clips,t)){if(factCardStyle(c)){drawFactCard(ctx,c,t,p.fps,spec);continue}if(celebrationStyle(c)){drawCelebration(ctx,c,t,p.fps,spec);continue}if(c.diagram){drawDiagram(ctx,c,t,p.fps,strict);continue}if(c.graphic){drawGraphic(ctx,c,t,p.fps,strict);continue}let m=motion(c,t,p.fps);ctx.save();ctx.globalAlpha=m.alpha;ctx.translate((spec.canvasW||1080)/2+m.x,spec.graphicY+m.y);ctx.scale(m.s,m.s);ctx.rotate(-.05+m.rotation);if(c.typography){drawTypography(ctx,c,t,p.fps,spec,0,0,strict);ctx.restore();continue}ctx.fillStyle=c.color||accent;round(ctx,-220,-42,440,84,7);ctx.fill();ctx.fillStyle='#2b1c44';ctx.font='800 35px system-ui';ctx.textAlign='center';const lines=textWrap(ctx,c.text,400);ctx.fillText(lines[0]||'✦',0,13);ctx.restore()}
  for(const c of active(p,'Captions',t)){let m=motion(c,t,p.fps);ctx.save();ctx.globalAlpha=m.alpha;ctx.translate((spec.canvasW||1080)/2+m.x,spec.captionY+m.y);ctx.scale(m.s,m.s);ctx.rotate(m.rotation);if(c.typography){drawTypography(ctx,c,t,p.fps,spec,0,0,strict);ctx.restore();continue}let fs=48,lines,maxLines=spec.canvasH?2:3;do{ctx.font=`700 ${fs}px system-ui`;lines=textWrap(ctx,c.text,860);if(lines.length<=maxLines)break;fs-=4}while(fs>=28);lines=lines.slice(0,maxLines);const dy=fs*1.25,h=lines.length*dy+44;ctx.fillStyle='#2c1948';round(ctx,-465,-30,930,h,17);ctx.fill();ctx.fillStyle='#fff4de';ctx.textAlign='center';lines.forEach((l,i)=>ctx.fillText(l,0,20+i*dy));ctx.restore()}
  if(!spec.fullBleed){ctx.fillStyle=ink?'#dac3f0':'#624332';ctx.font='600 25px system-ui';ctx.textAlign='left';ctx.fillText('CREATED WITH CARE',74,1840);ctx.textAlign='right';ctx.fillText(`${String(Math.floor(t)).padStart(2,'0')}s`,1005,1840);ctx.textAlign='left';}
  return valid;
@@ -445,4 +483,4 @@ if(headlessMode){
 }
 $('provider').addEventListener('change',()=>{$('localDesign').disabled=$('provider').value!=='local';syncFootagePicker()});
 $('localDesign').addEventListener('change',()=>syncFootagePicker());
-async function boot(){try{let s=await api('/api/session');token=s.token;setVoiceoverAvailable(s.voiceover,s.elevenlabs_voiceover);setEfhubCaptureAvailable(s.efhub_capture);for(const o of $('provider').options){if(!s.providers[o.value]){o.disabled=true;o.textContent+=' (configure first)'}}await poll()}catch(e){toast(e.message,true)}}boot();
+async function boot(){try{let s=await api('/api/session');token=s.token;setVoiceoverAvailable(s.voiceover,s.elevenlabs_voiceover);setAutoNarrationAvailable(s.voiceover);setEfhubCaptureAvailable(s.efhub_capture);for(const o of $('provider').options){if(!s.providers[o.value]){o.disabled=true;o.textContent+=' (configure first)'}}await poll()}catch(e){toast(e.message,true)}}boot();

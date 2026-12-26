@@ -73,6 +73,10 @@ Antigravity receives the brief and returns a constrained scene-plan JSON. Both o
 
 Sources: [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi), [Antigravity headless mode](https://antigravity.google/docs/cli/headless/), [FFmpeg](https://ffmpeg.org/documentation.html).
 
+## Research a public topic into an editable Fact Explainer
+
+Select the local **Fact Explainer** theme and **Research public topic**. Review the exact Wikidata entity and supported source values; the native planner creates source-attributed, editable cards and exact narration scripts without inventing facts. Optional licensed Commons photos and configured local Piper narration can run before automatic export. Source credits are saved alongside the MP4. See [Fact Explainer](docs/FACT_EXPLAINER.md) for source limits, review and optional voice setup.
+
 ## Extend editing with local skills
 
 Open **Skills** beside Creative direction to add an authorized Agent Skills-style `SKILL.md`, folder or ZIP. Search/review the local library, select up to two instruction guides, choose the configured FreeLLMAPI planner and explicitly approve sharing their reviewed text for that run. Generate and Refine still accept only validated native edit plans. Scripts/other binary assets are inventoried, not executed; arbitrary imported instructions are not supported by the deterministic Local planner or Antigravity CLI. Use an authorized external agent's own connector for marketplace-only skills. See [Skills library](docs/SKILLS.md) for compatibility and safe import.

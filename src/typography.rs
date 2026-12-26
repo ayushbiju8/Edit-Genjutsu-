@@ -75,13 +75,14 @@ pub enum LocalDesign {
     Technical,
     Sports,
     Highlights,
+    FactExplainer,
 }
 impl LocalDesign {
     /// Explicit deterministic local design direction. It does not infer facts,
     /// speech offsets or external model decisions from a user's text.
     pub fn apply(self, creative: &mut crate::model::Creative) {
         let (typography, theme, accent) = match self {
-            Self::Classic | Self::Sports | Self::Highlights => return,
+            Self::Classic | Self::Sports | Self::Highlights | Self::FactExplainer => return,
             Self::Editorial => (
                 Typography {
                     size: 110,

@@ -1359,6 +1359,10 @@ pub fn credits(project: &Project) -> Option<String> {
             out.push_str("User explicitly mapped local full card-screen captures (including contextual page captures when present) to player IDs; no isolated artwork was fetched or extracted. Verify publishing rights for these captures.\n");
         }
     }
+    if let Some(pack)=&project.fact_research{
+        count+=1;
+        out.push_str(&crate::fact_explainer::credits(pack));
+    }
     (count > 0).then_some(out)
 }
 pub async fn module() -> impl IntoResponse {
@@ -1727,6 +1731,7 @@ mod tests {
             sources: manager.clone(),
             stock_video: Arc::new(crate::stock_video::Manager::new()),
             voiceover: Arc::new(crate::voiceover::Manager::new()),
+            topic_research:Arc::new(crate::topic_research::Manager::new()),
             visual_inspector: Arc::new(crate::visual::Inspector::new()),
         };
         let search_req = || SearchRequest {

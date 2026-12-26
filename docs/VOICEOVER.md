@@ -71,3 +71,36 @@ job. The release is tested against an isolated localhost fake provider
 (synthetic PCM, invalid content, auth/limit, redirect, timeout, cancellation).
 No real paid ElevenLabs API request or specific cloud voice quality is
 claimed by those tests.
+
+## Optional one-run Fact Explainer narration and export
+
+After reviewing an exact public Fact Explainer fact pack, the unchecked
+**Automatically narrate the generated scenes with configured local Piper**
+option is available only when the local Piper engine is configured.
+It authorizes exactly that Generate run. When setup is missing, the
+option stays unavailable; the existing local Piper setup instructions
+above apply. Selecting this option does not authorize ElevenLabs,
+automatic music, any new external provider, or rewriting the authored
+scene scripts.
+
+If the current timeline contains Voice clips, the auto-narration run
+refuses before replacing it. A new Fact Explainer generation must finish
+with a real QA completion and a newer saved revision. The editor then
+uses the native atomic batch Voiceover endpoint for every exact authored
+Scene script, under the same limits, overlap checks and audio-duration
+validation as manual batch narration. A missing script or conflicting
+Voice clip blocks the automated narration. No speech is cut to fit.
+
+If **Automatically export after editing** was selected when Generate
+started, export waits for the durable, verified local Voice batch and
+uses that exact new narrated revision. The checkbox is read once, not
+rechecked after the work starts. No automatic silent export substitutes
+for narration if a script does not fit, Piper fails, a cancellation
+arrives, the project changes, or the result is incomplete. The editor
+reports the issue; the user can review the timeline, adjust scene/script
+duration, use manual Voiceover, or explicitly export without narration.
+Stop during synthesis requests cancellation of the exact native job;
+if the batch committed before cancellation, the saved Voice clips remain
+editable, but automated export does not start. Existing assets and
+other tracks remain available. Ordinary Generate/Refine/Export without
+this explicit option follow their existing workflows.

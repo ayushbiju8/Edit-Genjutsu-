@@ -672,6 +672,7 @@ mod tests {
             sources: Arc::new(sources::Manager::new()),
             stock_video: manager.clone(),
             voiceover: Arc::new(crate::voiceover::Manager::new()),
+            topic_research:Arc::new(crate::topic_research::Manager::new()),
         };
         let f = json!({"videos":[fixture(LINK)]});
         // Audio track and oversize each fail before durable project mutation.

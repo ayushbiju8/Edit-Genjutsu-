@@ -213,3 +213,25 @@
 #skillsButton{color:#e1c9ff;font-size:10px}
 .skills-file-row{flex-wrap:wrap}#skillsReplace{max-width:100%;margin:4px 6px 4px 0}
 .skill-label small.skill-match{color:#c1e970;font-size:10px;margin-top:2px}
+
+/* Local factual research: compact discovery, source review, no external media. */
+#topicResearchButton{align-self:flex-start;margin:1px 8px 4px;color:#b9edf0;font-size:10px;max-width:calc(100% - 16px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#topicResearchDialog{background:#22163f;color:#f2eafb;border:1px solid #77539d;border-radius:10px;width:min(620px,92vw);max-height:90vh;overflow:auto;padding:18px;box-shadow:0 18px 80px #0008}
+#topicResearchDialog::backdrop{background:#100a1bbb}
+#topicResearchDialog h2{font-size:18px;margin:0 0 8px}#topicResearchDialog h3{font-size:15px;margin:12px 0 6px}
+#topicResearchDialog p,#topicResearchDialog label,#topicResearchStatus{font-size:12px;line-height:1.45}
+#topicResearchQuery{width:100%;margin:5px 0;padding:8px}
+.topic-check{display:flex;align-items:flex-start;gap:7px;margin:8px 0}
+.topic-check input{flex:none;margin:3px 0}
+#topicResearchStatus{margin:10px 0;color:#c8b8e3}#topicResearchStatus.topic-error{color:#ff9ab8}
+#topicResearchCandidates{max-height:27vh;overflow:auto}
+.topic-candidate{display:flex;align-items:flex-start;gap:8px;padding:8px;border:1px solid #594476;border-radius:6px;margin:5px 0}
+.topic-candidate>div{min-width:0;overflow-wrap:anywhere}.topic-candidate p{margin:3px 0}
+.topic-candidate:has(input:checked){border-color:#c1e970;background:#38284f}
+#topicResearchDialog a{color:#a6e7ef;font-size:11px;text-decoration:underline}
+.topic-source{display:flex;align-items:center;flex-wrap:wrap;gap:10px;color:#c7b4e0;font-size:11px}
+.topic-fact-list{max-height:32vh;overflow:auto;display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:7px}
+.topic-fact{display:flex;flex-direction:column;gap:3px;padding:10px;background:#2e204a;border:1px solid #5b4777;border-radius:7px;overflow-wrap:anywhere}
+.topic-fact span,.topic-fact small{font-size:11px;color:#c7b4e0}.topic-fact strong{font-size:15px;color:#e6f8bd}
+
+#clipText{box-sizing:border-box;width:58%;min-width:0;resize:vertical;background:#110b26;border:1px solid #4c3770;border-radius:4px;color:#f4eaf9;padding:4px;font:11px/1.35 system-ui,sans-serif}

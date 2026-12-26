@@ -133,3 +133,121 @@ export function initVoiceoverControls(opts){
 }
 export function setVoiceoverAvailable(value,cloud=false){available=value===true;cloudAvailable=cloud===true;if(button)button.title=available||cloudAvailable?'Generate synthetic narration from exact text with the explicitly selected engine':'Configure local Piper or ElevenLabs BYOK first'}
 export function syncVoiceoverControls(blocked){if(button)button.disabled=!!blocked||!!active}
+
+// One-shot explicit autonomous narration for the reviewed Fact Explainer.
+// This is deliberately separate from the manual Voiceover dialog and does
+// not persist cloud consent or invoke ElevenLabs. The server's existing
+// batch endpoint is the authoritative atomic mutation/duration validator.
+let localAutoAvailable=false;
+export function setAutoNarrationAvailable(value){
+ localAutoAvailable=value===true;syncAutoNarrationControl(false);
+}
+export function syncAutoNarrationControl(blocked){
+ const box=$('factAutoNarrate');
+ if(!box)return;
+ box.disabled=!!blocked||!localAutoAvailable;
+ box.title=localAutoAvailable?'After the reviewed edit, synthesize exact scene scripts with offline Piper. If narration fails, automatic export stops.':'Configure local Piper first (EG_PIPER_BIN and EG_PIPER_MODEL). No cloud fallback.';
+ if(!localAutoAvailable)box.checked=false;
+}
+export function takeAutoNarrationIntent(isFact){
+ const box=$('factAutoNarrate');
+ if(!box?.checked)return false;
+ if(!isFact){box.checked=false;return false;}
+ box.checked=false; // authorization is for this generation only
+ if(!localAutoAvailable)throw Error('Local Piper is not configured; automatic narration was not started.');
+ return true;
+}
+export function exactSceneScripts(p){
+ const scenes=(p?.clips||[]).filter(c=>c.track==='Scenes').sort((a,b)=>a.start-b.start);
+ if(!scenes.length||scenes.some(c=>typeof c.narration!=='string'||!c.narration.trim()))
+  throw Error('Every Fact Explainer scene needs an authored narration script. Review the edit or export manually.');
+ for(const c of scenes){
+  if(!Number.isFinite(c.start)||!Number.isFinite(c.duration)||c.duration<=0)throw Error('Invalid authored scene timing.');
+  if((p.clips||[]).some(v=>v.track==='Voice'&&v.start<c.start+c.duration-1e-6&&v.start+v.duration>c.start+1e-6))
+   throw Error('Existing Voice clips intersect the authored scenes; no narration will overwrite them.');
+ }
+ return scenes.map(c=>({id:c.id,text:c.narration,start:c.start,duration:c.duration}));
+}
+function verifyBatch(before,scripts,result,latest,projectId){
+ if(latest.projectId!==projectId||!latest.project||latest.running||result?.revision!==latest.project.revision||result.revision!==before.revision+1)
+  throw Error('The narrated project revision changed. No automatic export was started.');
+ const p=latest.project,clips=result.clips,assets=result.assets;
+ if(!Array.isArray(clips)||!Array.isArray(assets)||clips.length!==scripts.length||assets.length!==scripts.length)
+  throw Error('The narration result did not contain every exact scene. No automatic export was started.');
+ if(new Set(clips.map(c=>c.id)).size!==clips.length||new Set(assets.map(a=>a.id)).size!==assets.length)
+  throw Error('The narration result contained duplicate assets or clips.');
+ for(const s of scripts){
+  const original=p.clips.find(c=>c.id===s.id&&c.track==='Scenes');
+  if(!original||original.narration!==s.text||original.start!==s.start||original.duration!==s.duration)
+   throw Error('An authored scene changed during narration.');
+  const matching=clips.filter(v=>v.track==='Voice'&&v.text===s.text&&Math.abs(v.start-s.start)<1e-6&&v.duration>0&&v.duration<=s.duration+1e-6);
+  if(matching.length!==1)throw Error('A narration cue does not fit its original scene.');
+  const voice=matching[0],committed=p.clips.find(c=>c.id===voice.id),asset=p.assets.find(a=>a.id===voice.asset_id);
+  if(!committed||committed.track!=='Voice'||committed.text!==voice.text||committed.asset_id!==voice.asset_id||committed.start!==voice.start||committed.duration!==voice.duration
+     ||!asset||asset.kind!=='audio'||asset.voiceover?.engine!=='piper'||asset.voiceover?.synthetic!==true||!assets.some(a=>a.id===asset.id))
+   throw Error('A verified local Piper Voice clip is missing from the saved timeline.');
+ }
+ // Original assets, other tracks, and any nonintersecting Voice remain untouched.
+ if(before.assets.some(a=>!p.assets.some(b=>b.id===a.id))||before.clips.some(c=>!p.clips.some(b=>b.id===c.id)))
+  throw Error('The saved narration changed existing project assets or clips unexpectedly.');
+ return clips.length;
+}
+
+export class AutoNarrationCoordinator {
+ constructor({context,narrate,exportVideo,notice,cancel,change=()=>{},id=()=>crypto.randomUUID().replaceAll('-','')}){
+  Object.assign(this,{context,narrate,exportVideo,notice,cancel,change,id});this.job=null;
+ }
+ get busy(){return !!this.job}
+ get awaitingGeneration(){return this.job?.phase==='generation'}
+ get canCancelNarration(){return this.job?.phase==='narrating'&&!this.job.cancelled}
+ begin({projectId,project,seq,exportAfter,quality}){
+  if(this.job||!projectId||!project||!Number.isInteger(project.revision))throw Error('Another auto-narration workflow is active.');
+  if((project.clips||[]).some(c=>c.track==='Voice'))
+   throw Error('Existing Voice clips are present. Auto-narration will not replace them; remove them explicitly or leave auto-narration off.');
+  this.job={projectId,revision:project.revision,seq,exportAfter:exportAfter===true,quality,phase:'generation',cancelled:false,failed:false,qaDone:false};
+ }
+ observe(events){
+  const j=this.job;if(j?.phase!=='generation')return;
+  for(const e of events||[]){if(e.seq<=j.seq)continue;if(e.phase==='failed'||e.phase==='cancelled')j.failed=true;if(e.worker==='QA'&&e.phase==='done')j.qaDone=true;}
+ }
+ abandon(){
+  if(this.job?.phase==='generation'){this.job=null;this.change();}
+ }
+ markGenerationCancelled(){if(this.awaitingGeneration)this.job.cancelled=true}
+ async stopNarration(){
+  const j=this.job;if(j?.phase!=='narrating')return false;
+  j.cancelled=true;this.change();
+  // A click before the request is sent is also handled by mayStart().
+  // A bounded cancellation retry closes the brief request-acceptance race.
+  let accepted=false;
+  for(let n=0;n<3&&this.job===j;n++){
+   try{const r=await this.cancel({request_id:j.requestId,project_id:j.projectId});if(r?.cancelled){accepted=true;break}}catch{}
+   if(n<2)await new Promise(r=>setTimeout(r,100));
+  }
+  return accepted;
+ }
+ async complete({projectId,project,failed=false,switched=false}){
+  const j=this.job;if(j?.phase!=='generation')return false;
+  try{
+   if(switched||projectId!==j.projectId||!project||project.revision<=j.revision||failed||j.failed||j.cancelled||!j.qaDone)
+    throw Error('Editing did not complete successfully in the original project.');
+   const scripts=exactSceneScripts(project);
+   j.phase='narrating';j.requestId=this.id();
+   this.notice('Creating local Piper narration for the exact authored scene scripts…',false);
+   this.change();
+   const result=await this.narrate({request_id:j.requestId,project_id:j.projectId,revision:project.revision,engine:'piper',cloud_consent:false},()=>this.job===j&&!j.cancelled);
+   if(j.cancelled)throw Error('Automatic narration was cancelled or finished before cancellation. Review saved Voice clips.');
+   const count=verifyBatch(project,scripts,result,this.context(),j.projectId);
+   if(j.exportAfter){
+    j.phase='exporting';this.change();
+    this.notice(`All ${count} local narration cues saved. Exporting the narrated revision…`,false);
+    const exported=await this.exportVideo(j.quality);
+    if(!exported)throw Error('Narrated export did not finish.');
+   }else this.notice(`Added ${count} verified local Voice clips. Ready for manual export.`,false);
+   return true;
+  }catch(e){
+   this.notice(`Auto-narration workflow stopped: ${e.message} Automatic export was not completed. Review the edit; manual export remains available.`,true);
+   return false;
+  }finally{if(this.job===j){this.job=null;this.change()}}
+ }
+}

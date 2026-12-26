@@ -942,6 +942,7 @@ mod tests {
             sources: Arc::new(crate::sources::Manager::new()),
             stock_video: Arc::new(crate::stock_video::Manager::new()),
             voiceover: Arc::new(crate::voiceover::Manager::new()),
+            topic_research:Arc::new(crate::topic_research::Manager::new()),
         };
         let req = Request {
             request_id: "0".repeat(32),
