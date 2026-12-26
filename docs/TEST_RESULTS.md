@@ -26,3 +26,27 @@ No copyrighted reference footage/audio, personal media, accounts or secrets are 
 | Export elapsed time | 25.7 s on this cloud host for this particular five-second synthetic debug-build scene. Not representative of arbitrary footage or laptop performance. |
 
 No live AI provider or physical laptop was used. The new motion layer shares the Canvas evaluator between preview and export, rather than approximating motion with pre-rendered animations. Full low-spec performance validation, richer creative tools, and real account integrations remain outstanding.
+
+## Streaming export and adjustable preview (v0.3)
+
+Verified on the same cloud Linux host class, Rust debug build, FFmpeg 7.1.6. Physical laptop and release-build profiling remain outstanding.
+
+| Test | Result |
+|---|---|
+| Rust and JS regression | 9 Rust and 4 JS tests passed; backend, mock provider and local MCP integration passed. |
+| Browser motion regression | Real preview resolution switches (270×480, 540×960, 810×1440), worker keys, drag curves, frame stepping, trim/undo, 720p stream cancellation and successful 1080p retry. No staged JPEG files or orphaned scratch output. 150 frames decode successfully; matched preview/export motion 149.9/148.3 px. Five-second export elapsed 10.3 s. |
+| Full browser export | 30-second original synthetic image and test-tone fixture: 21 editable clips, 52 worker events, 1080×1920 H.264, 900 frames, AAC, full decode, expected media sample pixels, no browser JS errors. Export elapsed 94.96 s. |
+| Final verification cancellation | Real 150-frame FFmpeg encode then a controlled delayed ffprobe invocation: cancellation took 0.006 s, returned HTTP 409 to the finish request, no partial output remained, next export accepted. Tests the final-verification cancellation window; the image-stream cancellation is separately tested in the browser. |
+
+### Fixed-input pipeline comparison
+
+`tests/export_benchmark.py` supplied identical pre-encoded 150 JPEGs (87,422,608 bytes, 1080×1920, 30 fps, five seconds) to the previous v0.2 debug build (98db3e2) and the streaming debug build on one cloud host, two sequential trials each. Both outputs were 360,108 bytes, 150 frames and fully decoded successfully. Time excludes fixture generation and full decode check. Peak scratch size was sampled every 25 ms; transient output filesystem buffers are excluded. Browser compositor, actual laptop RAM, thermal behaviour and real video decoding are not measured.
+
+| Metric | v0.2 file sequence | v0.3 streaming |
+|---|---:|---:|
+| Median start-to-verified-output | 4.855 s | 3.827 s |
+| Trial times | 5.504, 4.206 s | 3.779, 3.875 s |
+| Peak scratch bytes | 87,422,608 | 360,108 |
+| Peak staged JPEG bytes | 87,422,608 | 0 |
+
+For this fixed-input workload, elapsed time decreased by 21.2% and observed scratch storage by 99.6%. This is a small synthetic comparison, not a general claim about all exports; preview drawing, real media seeking, browser load, and laptop speed will affect results. Lower preview setting draws one quarter as many pixels as the default half-resolution preview (270×480 versus 540×960), without changing project coordinates or output resolution.

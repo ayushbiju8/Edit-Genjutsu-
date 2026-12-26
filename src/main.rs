@@ -18,13 +18,19 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::{Path as FsPath, PathBuf},
+    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
-use tokio::{process::Command as Proc, sync::Mutex, time::sleep};
+use tokio::{
+    io::AsyncWriteExt,
+    process::{Child, ChildStdin, Command as Proc},
+    sync::{Mutex, watch},
+    time::sleep,
+};
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 type Api<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
@@ -56,12 +62,29 @@ struct Inner {
 }
 #[derive(Clone)]
 struct Export {
-    project: Project,
     width: u32,
     height: u32,
-    next: u32,
     expected: u32,
     status: String,
+    encoder: Arc<Mutex<Encoder>>,
+    cancel: watch::Sender<bool>,
+}
+struct Encoder {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    next: u32,
+}
+impl Encoder {
+    async fn stop(&mut self) {
+        self.stdin.take();
+        let _ = self.child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await;
+    }
+}
+async fn cancelled(rx: &mut watch::Receiver<bool>) {
+    if !*rx.borrow() {
+        let _ = rx.wait_for(|v| *v).await;
+    }
 }
 #[derive(Serialize)]
 struct Snapshot {
@@ -718,106 +741,13 @@ struct StartExport {
     revision: u64,
     quality: String,
 }
-async fn start_export(State(a): State<App>, Json(x): Json<StartExport>) -> Api<Value> {
-    let mut i = a.inner.lock().await;
-    if i.running || i.p.revision != x.revision {
-        return Err(conflict("Wait for workers and refresh the project"));
-    }
-    if i.exports
-        .values()
-        .any(|x| ["frames", "encoding"].contains(&x.status.as_str()))
-    {
-        return Err(conflict("Another export is running"));
-    }
-    i.p.validate().map_err(err)?;
-    let id = Uuid::new_v4().simple().to_string();
-    let (width, height) = if x.quality == "720p" {
-        (720, 1280)
-    } else if x.quality == "1080p" {
-        (1080, 1920)
-    } else {
-        return Err(err("Unknown quality"));
-    };
-    let expected = (i.p.duration * i.p.fps as f64).round() as u32;
-    let p = i.p.clone();
-    let dir = a.root.join("frames").join(&id);
-    std::fs::create_dir_all(&dir).map_err(err)?;
-    i.exports.insert(
-        id.clone(),
-        Export {
-            project: p.clone(),
-            width,
-            height,
-            next: 0,
-            expected,
-            status: "frames".into(),
-        },
-    );
-    event(
-        &mut i,
-        "QA",
-        "rendering",
-        "Capturing composition frames",
-        None,
-    );
-    Ok(Json(
-        json!({"id":id,"project":p,"width":width,"height":height,"frames":expected}),
-    ))
-}
-async fn frame(
-    State(a): State<App>,
-    Path((id, n)): Path<(String, u32)>,
-    bytes: Bytes,
-) -> Api<Value> {
-    if bytes.len() < 4
-        || bytes.len() > 3_000_000
-        || !bytes.starts_with(&[0xff, 0xd8])
-        || !bytes.ends_with(&[0xff, 0xd9])
-    {
-        return Err(err("Expected JPEG frame"));
-    }
-    let mut i = a.inner.lock().await;
-    let x = i
-        .exports
-        .get_mut(&id)
-        .ok_or_else(|| err("Unknown export"))?;
-    if x.status != "frames" || n != x.next || n >= x.expected {
-        return Err(conflict("Unexpected frame index"));
-    }
-    let path = a.root.join("frames").join(&id).join(format!("{n:06}.jpg"));
-    std::fs::write(path, bytes).map_err(err)?;
-    x.next += 1;
-    Ok(Json(json!({"next":x.next})))
-}
-async fn abort_export(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
-    let mut i = a.inner.lock().await;
-    let x = i
-        .exports
-        .get_mut(&id)
-        .ok_or_else(|| err("Unknown export"))?;
-    if x.status == "encoding" {
-        return Err(conflict("Encoding cannot be interrupted by this endpoint"));
-    }
-    x.status = "cancelled".into();
-    let _ = std::fs::remove_dir_all(a.root.join("frames").join(&id));
-    Ok(Json(json!({"cancelled":true})))
-}
-async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
-    let exp = {
-        let mut i = a.inner.lock().await;
-        let x = i
-            .exports
-            .get_mut(&id)
-            .ok_or_else(|| err("Unknown export"))?;
-        if x.status != "frames" || x.next != x.expected {
-            return Err(conflict("Incomplete frame sequence"));
-        }
-        x.status = "encoding".into();
-        x.clone()
-    };
-    let root = a.root.clone();
-    let pattern = root.join("frames").join(&id).join("%06d.jpg");
-    let out = root.join("exports").join(format!("{id}.mp4"));
+fn spawn_encoder(
+    root: &FsPath,
+    out: &FsPath,
+    project: &Project,
+    width: u32,
+    height: u32,
+) -> Result<Encoder, ErrApi> {
     let mut cmd = Proc::new("ffmpeg");
     cmd.args([
         "-hide_banner",
@@ -825,17 +755,19 @@ async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
         "error",
         "-y",
         "-framerate",
-        &exp.project.fps.to_string(),
-        "-start_number",
-        "0",
+        &project.fps.to_string(),
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
         "-i",
     ])
-    .arg(pattern);
+    .arg("pipe:0");
     let mut mix = vec![];
     let mut idx = 1;
-    for c in &exp.project.clips {
+    for c in &project.clips {
         if ["Voice", "Music", "SFX"].contains(&c.track.as_str()) && !c.asset_id.is_empty() {
-            if let Some(asset) = exp.project.assets.iter().find(|z| z.id == c.asset_id) {
+            if let Some(asset) = project.assets.iter().find(|z| z.id == c.asset_id) {
                 let name = asset
                     .url
                     .strip_prefix("/media/")
@@ -870,8 +802,12 @@ async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
         cmd.arg("-an");
     }
     cmd.args([
+        "-filter_threads",
+        "2",
+        "-filter_complex_threads",
+        "2",
         "-vf",
-        &format!("scale={}:{}", exp.width, exp.height),
+        &format!("scale={}:{}", width, height),
         "-c:v",
         "libx264",
         "-preset",
@@ -883,54 +819,274 @@ async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
         "-threads",
         "3",
         "-t",
-        &exp.project.duration.to_string(),
+        &project.duration.to_string(),
         "-movflags",
         "+faststart",
     ])
-    .arg(&out)
+    .arg(out)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
     .kill_on_drop(true);
-    let result = tokio::time::timeout(Duration::from_secs(600), cmd.output()).await;
-    let output = match result {
-        Ok(Ok(o)) if o.status.success() => true,
-        _ => false,
+    let mut child = cmd.spawn().map_err(|_| err("Could not start FFmpeg"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| err("Could not open encoder input"))?;
+    Ok(Encoder {
+        child,
+        stdin: Some(stdin),
+        next: 0,
+    })
+}
+
+async fn start_export(State(a): State<App>, Json(x): Json<StartExport>) -> Api<Value> {
+    let mut i = a.inner.lock().await;
+    if i.running || i.p.revision != x.revision {
+        return Err(conflict("Wait for workers and refresh the project"));
+    }
+    if i.exports
+        .values()
+        .any(|x| ["frames", "encoding", "cancelling"].contains(&x.status.as_str()))
+    {
+        return Err(conflict("Another export is running"));
+    }
+    i.p.validate().map_err(err)?;
+    let id = Uuid::new_v4().simple().to_string();
+    let (width, height) = match x.quality.as_str() {
+        "720p" => (720, 1280),
+        "1080p" => (1080, 1920),
+        _ => return Err(err("Unknown quality")),
     };
-    let probe = if output {
-        Proc::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=width,height,nb_frames",
-                "-of",
-                "json",
-            ])
-            .arg(&out)
-            .output()
-            .await
-            .ok()
+    let expected = (i.p.duration * i.p.fps as f64).round() as u32;
+    let p = i.p.clone();
+    let dir = a.root.join("frames").join(&id);
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let encoder = match spawn_encoder(&a.root, &dir.join("render.mp4"), &p, width, height) {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+    };
+    let (cancel, _) = watch::channel(false);
+    // Keep only the active job. Completed files remain on disk.
+    i.exports.clear();
+    i.exports.insert(
+        id.clone(),
+        Export {
+            width,
+            height,
+            expected,
+            status: "frames".into(),
+            encoder: Arc::new(Mutex::new(encoder)),
+            cancel,
+        },
+    );
+    event(
+        &mut i,
+        "QA",
+        "rendering",
+        "Capturing and encoding composition frames",
+        None,
+    );
+    let watch_app = a.clone();
+    let watch_id = id.clone();
+    tokio::spawn(async move {
+        reap_abandoned_export(watch_app, watch_id).await;
+    });
+    Ok(Json(
+        json!({"id":id,"project":p,"width":width,"height":height,"frames":expected}),
+    ))
+}
+// A browser tab may disappear without sending abort. Never leave a stalled
+// child or an incomplete output running indefinitely. A live frame write or
+// finalization holds the encoder lock, so the watchdog cannot interrupt it.
+async fn reap_abandoned_export(a: App, id: String) {
+    let mut previous = None;
+    let mut idle = 0;
+    loop {
+        sleep(Duration::from_secs(30)).await;
+        let Ok(job) = export_job(&a, &id).await else {
+            return;
+        };
+        if !["frames", "encoding"].contains(&job.status.as_str()) {
+            return;
+        }
+        let Ok(encoder) = job.encoder.try_lock() else {
+            idle = 0;
+            continue;
+        };
+        if previous == Some(encoder.next) {
+            idle += 1;
+        } else {
+            idle = 0;
+        }
+        previous = Some(encoder.next);
+        drop(encoder);
+        if idle >= 4 {
+            let _ = abort_export(State(a), Path(id)).await;
+            return;
+        }
+    }
+}
+async fn export_job(a: &App, id: &str) -> Result<Export, ErrApi> {
+    a.inner
+        .lock()
+        .await
+        .exports
+        .get(id)
+        .cloned()
+        .ok_or_else(|| err("Unknown export"))
+}
+async fn frame(
+    State(a): State<App>,
+    Path((id, n)): Path<(String, u32)>,
+    bytes: Bytes,
+) -> Api<Value> {
+    if bytes.len() < 4
+        || bytes.len() > 3_000_000
+        || !bytes.starts_with(&[0xff, 0xd8])
+        || !bytes.ends_with(&[0xff, 0xd9])
+    {
+        return Err(err("Expected JPEG frame"));
+    }
+    let exp = export_job(&a, &id).await?;
+    let mut encoder = exp.encoder.lock().await;
+    let mut rx = exp.cancel.subscribe();
+    if *rx.borrow() || exp.status != "frames" || n != encoder.next || n >= exp.expected {
+        return Err(conflict("Unexpected frame index or inactive export"));
+    }
+    let stdin = encoder
+        .stdin
+        .as_mut()
+        .ok_or_else(|| conflict("Encoder input is closed"))?;
+    let result = tokio::select! {
+        _ = cancelled(&mut rx) => Err(conflict("Export cancelled")),
+        r = tokio::time::timeout(Duration::from_secs(45), stdin.write_all(&bytes)) =>
+            match r { Ok(Ok(())) => Ok(()), _ => Err(err("Encoder input failed or timed out")) }
+    };
+    if let Err(e) = result {
+        // A partial write cannot be retried safely; abort the whole stream.
+        exp.cancel.send_replace(true);
+        encoder.stop().await;
+        let _ = std::fs::remove_dir_all(a.root.join("frames").join(&id));
+        if let Some(job) = a.inner.lock().await.exports.get_mut(&id) {
+            job.status = "failed".into();
+        }
+        return Err(e);
+    }
+    encoder.next += 1;
+    Ok(Json(json!({"next":encoder.next})))
+}
+async fn abort_export(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
+    let exp = {
+        let mut i = a.inner.lock().await;
+        let job = i
+            .exports
+            .get_mut(&id)
+            .ok_or_else(|| err("Unknown export"))?;
+        if job.status == "done" {
+            return Err(conflict("Export already completed"));
+        }
+        job.status = "cancelling".into();
+        job.cancel.send_replace(true);
+        job.clone()
+    };
+    let mut encoder = exp.encoder.lock().await;
+    encoder.stop().await;
+    let _ = std::fs::remove_dir_all(a.root.join("frames").join(&id));
+    let mut i = a.inner.lock().await;
+    if let Some(job) = i.exports.get_mut(&id) {
+        job.status = "cancelled".into();
+        event(
+            &mut i,
+            "QA",
+            "cancelled",
+            "Export cancelled; temporary output removed",
+            None,
+        );
+    }
+    Ok(Json(json!({"cancelled":true})))
+}
+async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
+    let exp = export_job(&a, &id).await?;
+    let mut encoder = exp.encoder.lock().await;
+    {
+        let mut i = a.inner.lock().await;
+        let job = i
+            .exports
+            .get_mut(&id)
+            .ok_or_else(|| err("Unknown export"))?;
+        if job.status != "frames" || encoder.next != exp.expected {
+            return Err(conflict("Incomplete frame sequence"));
+        }
+        job.status = "encoding".into();
+    }
+    // EOF completes image2pipe. The encoder has already processed frames during capture.
+    encoder.stdin.take();
+    let mut rx = exp.cancel.subscribe();
+    let completed = tokio::select! {
+        _ = cancelled(&mut rx) => false,
+        r = tokio::time::timeout(Duration::from_secs(600), encoder.child.wait()) =>
+            matches!(r, Ok(Ok(status)) if status.success())
+    };
+    if !completed {
+        encoder.stop().await;
+    }
+    let tmp = a.root.join("frames").join(&id).join("render.mp4");
+    let out = a.root.join("exports").join(format!("{id}.mp4"));
+    let probe = if completed && !*rx.borrow() {
+        let mut cmd = Proc::new("ffprobe");
+        cmd.args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height,nb_frames",
+            "-of",
+            "json",
+        ])
+        .arg(&tmp)
+        .kill_on_drop(true);
+        tokio::select! {
+            _ = cancelled(&mut rx) => None,
+            result = tokio::time::timeout(Duration::from_secs(20), cmd.output()) => result.ok().and_then(Result::ok)
+        }
     } else {
         None
     };
-    let verified = probe
+    let mut verified = probe
         .as_ref()
         .filter(|o| o.status.success())
         .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-        .map(|v| {
+        .is_some_and(|v| {
             let s = &v["streams"][0];
             s["width"].as_u64() == Some(exp.width as u64)
                 && s["height"].as_u64() == Some(exp.height as u64)
                 && s["nb_frames"].as_str().and_then(|x| x.parse::<u32>().ok()) == Some(exp.expected)
-        })
-        .unwrap_or(false);
-    let _ = std::fs::remove_dir_all(root.join("frames").join(&id));
+        });
     let mut i = a.inner.lock().await;
-    if let Some(x) = i.exports.get_mut(&id) {
-        x.status = if verified { "done" } else { "failed" }.into()
+    let job = i
+        .exports
+        .get_mut(&id)
+        .ok_or_else(|| err("Unknown export"))?;
+    let was_cancelled = *rx.borrow() || job.status == "cancelling";
+    verified = verified && !was_cancelled && std::fs::rename(&tmp, &out).is_ok();
+    job.status = if verified {
+        "done"
+    } else if was_cancelled {
+        "cancelled"
+    } else {
+        "failed"
     }
+    .into();
+    let _ = std::fs::remove_dir_all(a.root.join("frames").join(&id));
     if !verified {
-        let _ = std::fs::remove_file(out);
+        if was_cancelled {
+            return Err(conflict("Export cancelled"));
+        }
         event(
             &mut i,
             "QA",

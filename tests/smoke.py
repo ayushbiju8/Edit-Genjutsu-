@@ -48,9 +48,18 @@ with tempfile.TemporaryDirectory(prefix="eg-smoke-") as tmp:
   frame=pathlib.Path(tmp)/"fixture.jpg"
   subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","color=c=purple:s=720x1280","-frames:v","1","-threads","1","-y",str(frame)],check=True)
   reject(f"/api/export/{exp['id']}/finish",{},409)
+  try:req(f"/api/export/{exp['id']}/frame/1",frame.read_bytes(),"image/jpeg");raise AssertionError("out-of-order frame accepted")
+  except urllib.error.HTTPError as e:assert e.code==409
+  for n in range(3):req(f"/api/export/{exp['id']}/frame/{n}",frame.read_bytes(),"image/jpeg")
+  assert not list((pathlib.Path(tmp)/"frames").rglob("*.jpg"))
+  req(f"/api/export/{exp['id']}/abort",{})
+  assert not list((pathlib.Path(tmp)/"frames").iterdir())
+  assert not list((pathlib.Path(tmp)/"exports").iterdir())
+  exp=req("/api/export",{"revision":p["revision"],"quality":"720p"})
   for n in range(exp["frames"]):req(f"/api/export/{exp['id']}/frame/{n}",frame.read_bytes(),"image/jpeg")
   result=req(f"/api/export/{exp['id']}/finish",{})
   assert result["frames"]==150 and result["width"]==720
+  assert not list((pathlib.Path(tmp)/"frames").iterdir())
   print("PASS: auth, nine workers, revision conflicts, manual edit, undo/redo, frame upload, FFmpeg export and frame-count validation")
  finally:
   app.terminate();app.wait(timeout=10)

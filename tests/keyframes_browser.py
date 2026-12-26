@@ -72,6 +72,12 @@ with tempfile.TemporaryDirectory(prefix="eg-keyframes-") as tmp:
    page.wait_for_function("document.querySelector('#kfFrame').value === '30'")
    page.locator("#frameNext").click();assert page.locator("#timecode").text_content()=="00:01:01"
    page.locator("#framePrev").click();assert page.locator("#timecode").text_content()=="00:01:00"
+   # Preview resolution changes without altering the project or final export.
+   before_revision=state()["project"]["revision"]
+   for quality,w,h in [("270",270,480),("810",810,1440),("540",540,960)]:
+    page.locator("#previewQuality").select_option(quality)
+    page.wait_for_function(f"document.querySelector('#canvas').width === {w} && document.querySelector('#canvas').height === {h}")
+   assert state()["project"]["revision"]==before_revision
    # The asset moves across the same preview canvas; compare two frames.
    def save_canvas(frame,path):
     page.locator("#kfFrame").fill(str(frame));page.locator("#kfFrame").press("Tab");page.wait_for_timeout(350)
@@ -100,6 +106,15 @@ with tempfile.TemporaryDirectory(prefix="eg-keyframes-") as tmp:
     if abs(get_clip()["duration"]-before["duration"])<1e-5:break
     time.sleep(.1)
    assert abs(get_clip()["duration"]-before["duration"])<1e-5
+   # Cancel while streaming a lower-quality export. The next export must still work.
+   page.locator("#exportQuality").select_option("720p");page.locator("#export").click()
+   page.wait_for_function("document.querySelector('#renderProgress').value >= 2",timeout=30000)
+   scratch=tmp/"data"/"frames"
+   assert len(list(scratch.rglob("*.jpg")))==0,"streaming must not stage JPEGs"
+   page.locator("#cancelExport").click()
+   page.wait_for_function("!document.querySelector('#export').disabled && document.querySelector('#exportProgress').textContent === 'Export cancelled'",timeout=30000)
+   assert not list(scratch.iterdir()) and not list((tmp/"data"/"exports").iterdir())
+   page.locator("#exportQuality").select_option("1080p")
    start=time.monotonic();page.locator("#export").click();page.wait_for_function("!document.querySelector('#resultLink').hidden || document.querySelector('#exportProgress').textContent.toLowerCase().includes('fail')",timeout=300000)
    url=page.locator("#resultLink").get_attribute("href");assert url and url.endswith(".mp4")
    video=tmp/"data"/url.lstrip("/")
@@ -111,8 +126,9 @@ with tempfile.TemporaryDirectory(prefix="eg-keyframes-") as tmp:
     subprocess.run(["ffmpeg","-v","error","-ss",t,"-i",str(video),"-vf","scale=540:960","-frames:v","1","-threads","1",str(tmp/f)],check=True)
    ex0=lime_centroid(tmp/"e0.png");ex1=lime_centroid(tmp/"e1.png")
    assert ex1-ex0>100 and abs((ex1-ex0)-(x1-x0))<12,(ex0,ex1,x0,x1)
+   assert not list(scratch.iterdir()),"temporary output not cleaned"
    assert not errors,errors
-   print(f"PASS: worker keys, key UI, draggable curve, frame step, trim+undo, preview/export motion {x1-x0:.1f}/{ex1-ex0:.1f}px; 150 frames, {time.monotonic()-start:.1f}s export, no JS errors",flush=True)
+   print(f"PASS: worker keys, key UI, draggable curve, frame step, trim+undo, preview resolution, cancel/restart, no staged JPEGs, preview/export motion {x1-x0:.1f}/{ex1-ex0:.1f}px; 150 frames, {time.monotonic()-start:.1f}s export, no JS errors",flush=True)
    if os.environ.get("EG_TEST_OUTPUT"):
     out=pathlib.Path(os.environ["EG_TEST_OUTPUT"]);out.mkdir(parents=True,exist_ok=True)
     for f in [tmp/"keyframes.png",tmp/"frame0.png",tmp/"frame30.png",tmp/"e0.png",tmp/"e1.png",video]:shutil.copy2(f,out/f.name)
