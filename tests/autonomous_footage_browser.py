@@ -122,6 +122,6 @@ def test(fixture,silent,brief,expected_title):
   (out/'audio-check.json').write_text(json.dumps([dict(correlation=c,lag_samples=lag,sample_rate=8000) for c,lag in results],indent=2))
  finally:
   proc.terminate(); proc.wait(timeout=10);log.close()
-test('sound-birthday',False,'Edit this video. Birthday video.',True)
-test('silent-generic',True,'Edit this video.',False)
+test('sound-birthday',False,'Edit this video. Birthday video. Hard cuts, no transitions.',True)
+test('silent-generic',True,'Edit this video. Hard cuts, no transitions.',False)
 print('PASS',WORK)

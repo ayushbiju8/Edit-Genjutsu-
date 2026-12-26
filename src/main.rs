@@ -1187,6 +1187,31 @@ fn highlight_overlay(start: f64, duration: f64, text: &str, fps: f64, closing: b
     clip
 }
 
+/// Extend only into *unused* source frames before the incoming clip.
+/// The overlap is outside the selected core intervals and never increases
+/// output duration. The two native video layers play distinct moving source
+/// times, so no held still frame or substitute footage is required.
+fn highlight_dissolve_handles(plan: &footage::FootagePlan, brief: &str, fps:u32) -> Vec<u32> {
+    let words=brief.split(|c:char|!c.is_alphanumeric()).filter(|w|!w.is_empty())
+        .map(str::to_lowercase).collect::<Vec<_>>();
+    let joined=format!(" {} ",words.join(" "));
+    let phrase=|p:&str|joined.contains(&format!(" {p} "));
+    let disabled=["uncut","no cuts","full length","entire video","hard cut","hard cuts","straight cut","straight cuts",
+        "no transition","no transitions","without transitions","no dissolve","no dissolves","no crossfade","no crossfades",
+        "without crossfade","no cross fade","no cross fades"].iter().any(|p|phrase(p));
+    let slow=["birthday","memory","memories","smooth","smoother","soft","gentle","nostalgic","wedding"].iter().any(|p|phrase(p));
+    let fast=["fast","dynamic","sport","sports","high energy","energetic","action"].iter().any(|p|phrase(p));
+    let target=if disabled{0}else{((if slow{0.42}else if fast{0.24}else{0.32})*fps as f64).round()as u32};
+    let mut handles=vec![0;plan.shots.len()];
+    for (i,pair) in plan.shots.windows(2).enumerate(){
+        let prev=&pair[0];let incoming=&pair[1];
+        let gap=incoming.source_in_frames.saturating_sub(prev.source_in_frames.saturating_add(prev.frames));
+        let h=target.min(gap).min(prev.frames/4).min(incoming.frames/4);
+        if h>=3{handles[i+1]=h;}
+    }
+    handles
+}
+
 fn compose_highlight(
     snapshot: &Project,
     g: &Generate,
@@ -1214,7 +1239,8 @@ fn compose_highlight(
     let mut start_frames: u32 = 0;
     let mut previous_source_end: u32 = 0;
     let mut starts = Vec::with_capacity(plan.shots.len());
-    for shot in &plan.shots {
+    let handles=highlight_dissolve_handles(plan,&g.brief,snapshot.fps);
+    for (index,shot) in plan.shots.iter().enumerate() {
         if shot.frames == 0 || !shot.score.is_finite() || shot.source_in_frames < previous_source_end {
             return Err("Footage analysis returned empty or out-of-order source cuts".into());
         }
@@ -1223,7 +1249,6 @@ fn compose_highlight(
             .ok_or("Footage cut exceeds the probed source duration")?;
         let start = start_frames as f64 / fps;
         let len = shot.frames as f64 / fps;
-        let source = shot.source_in_frames as f64 / fps;
         start_frames = start_frames.checked_add(shot.frames).ok_or("Invalid footage duration")?;
         if start_frames > plan.duration_frames {
             return Err("Footage cuts exceed the planned timeline".into());
@@ -1234,9 +1259,24 @@ fn compose_highlight(
         scene.style = "ink".into();
         scene.motion = "none".into();
         scene.color = "#e9b78e".into();
-        let mut media = Clip::new("Media", start, len, "Imported footage");
+        let incoming=handles[index];
+        let outgoing=handles.get(index+1).copied().unwrap_or(0);
+        let media_start=(start_frames-shot.frames-incoming) as f64/fps;
+        let media_len=(shot.frames+incoming) as f64/fps;
+        let media_source=(shot.source_in_frames-incoming) as f64/fps;
+        let mut media = Clip::new("Media", media_start, media_len, "Imported footage");
         media.asset_id = asset.id.clone();
-        media.source_in = source;
+        media.source_in = media_source;
+        if incoming>0 {
+            use keyframes::{Keyframe,Property,LINEAR};
+            // Later native Media layers render above earlier ones on the
+            // same layer index. Their real frames ease in over the previous
+            // moving frame, while the outgoing layer remains fully opaque.
+            media.keyframes=vec![
+                Keyframe::new(Property::Opacity,0,0.,[0.42,0.,0.58,1.]),
+                Keyframe::new(Property::Opacity,incoming,1.,LINEAR),
+            ];
+        }
         media.motion = "none".into();
         media.style = "media".into();
         media.effects.fit = "contain".into();
@@ -1245,13 +1285,15 @@ fn compose_highlight(
         media.effects.saturation = 1.035;
         next.clips.extend([scene, media]);
         if let Some(audio) = source_audio {
-            let mut voice = Clip::new("Voice", start, len, "Original video sound");
+            let mut voice = Clip::new("Voice", media_start, media_len, "Original video sound");
             voice.asset_id = audio.id.clone();
-            voice.source_in = source;
+            voice.source_in = media_source;
             voice.volume = 0.86;
-            // Sub-frame fades avoid introducing audible clicks at edit points.
-            voice.fade_in = 0.018_f64.min(len * 0.2);
-            voice.fade_out = 0.025_f64.min(len * 0.2);
+            // Match the visual handles exactly. Equal-duration linear fades
+            // sum to a constant gain for simultaneous incoming/outgoing audio.
+            // Retain short click-prevention fades at hard cuts and outer edges.
+            voice.fade_in = if incoming>0{incoming as f64/fps}else{0.018_f64.min(len*0.2)};
+            voice.fade_out = if outgoing>0{outgoing as f64/fps}else{0.025_f64.min(len*0.2)};
             next.clips.push(voice);
         }
     }
@@ -1326,7 +1368,7 @@ async fn run_highlight_workers(a: &App, g: Generate, asset: Asset) -> Result<(),
     };
     let result = async {
         let next = compose_highlight(&snapshot, &g, &asset, &plan, original.as_ref())?;
-        job_event(a, "QA", "validating", "Checking source bounds, frame coverage and audio timing").await;
+        job_event(a, "QA", "validating", "Checking source bounds, frame coverage, dissolves and audio timing").await;
         let mut i = a.inner.lock().await;
         if a.cancel.load(Ordering::SeqCst) {
             return Err("Editing cancelled; the previous timeline is unchanged".into());
@@ -1353,9 +1395,16 @@ async fn run_highlight_workers(a: &App, g: Generate, asset: Asset) -> Result<(),
         }
         event(&mut i, "Colour", "done", "Kept the full source in view with a subtle grade", None);
         event(&mut i, "Motion", "done", "Native title timing added", None);
+        let dissolves=highlight_dissolve_handles(&plan,&g.brief,fps).into_iter().filter(|h|*h>0).count();
         event(&mut i, "Cut", "done", "Chronological cuts cover the timeline with no filler", None);
+        if dissolves>0 {
+            event(&mut i,"Motion","done",&format!("Added {dissolves} editable moving-footage cross-dissolves using unused source handles"),None);
+        } else {
+            event(&mut i,"Motion","done","Kept direct cuts; no eligible or requested dissolve handles",None);
+        }
         event(&mut i, "Captions", "done", "No inferred speech captions or unsupported event descriptions", None);
-        let note = if original.is_some() { "Original audio follows the source cuts" } else { "Source has no original audio stream" };
+        let note = if original.is_some() && dissolves>0 { "Original audio follows each source cut, with matched linear crossfades" }
+            else if original.is_some() { "Original audio follows the source cuts" } else { "Source has no original audio stream" };
         event(&mut i, "Sound", "done", note, None);
         event(&mut i, "Director", "done", "Local footage edit saved as one undoable action", None);
         event(&mut i, "QA", "done", &format!("Validated {} frames of original footage", plan.duration_frames), None);
@@ -1424,6 +1473,28 @@ mod footage_workflow_tests {
         }
         assert!(next.clips.iter().any(|c| c.track == "Graphics" && c.text == "Happy Birthday"));
         assert!(next.clips.iter().all(|c| c.track != "Captions"));
+        let fps=next.fps as f64;let h=13./fps;
+        let scenes=next.clips.iter().filter(|c|c.track=="Scenes").collect::<Vec<_>>();
+        assert_eq!(scenes[1].start,72./fps);
+        assert!((cuts[1].start+ h-scenes[1].start).abs()<1e-9);
+        assert!((cuts[1].source_in+h-150./fps).abs()<1e-9);
+        assert!((cuts[1].duration-h-78./fps).abs()<1e-9);
+        assert!((cuts[1].start+cuts[1].duration-next.duration).abs()<1e-9);
+        assert!(cuts[0].source_in+cuts[0].duration<=cuts[1].source_in);
+        let opacity=|frame|keyframes::sample(&cuts[1].keyframes,keyframes::Property::Opacity,1.,frame);
+        assert_eq!(opacity(0.),0.);assert!((opacity(6.5)-0.5).abs()<1e-6);assert_eq!(opacity(13.),1.);
+        let voice=next.clips.iter().filter(|c|c.track=="Voice").collect::<Vec<_>>();
+        assert_eq!(voice[0].fade_out,h);assert_eq!(voice[1].fade_in,h);
+        assert!((voice[1].start + h-(voice[0].start+voice[0].duration)).abs()<1e-9);
+        let hard=compose_highlight(&p,&request("Birthday video, hard cuts"),&src,&plan,Some(&audio)).unwrap();
+        let hard_media=hard.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
+        assert_eq!(hard_media[1].start,scenes[1].start);assert!(hard_media[1].keyframes.is_empty());
+        assert_eq!(highlight_dissolve_handles(&plan,"fast sports edit",30),vec![0,7]);
+        assert_eq!(highlight_dissolve_handles(&plan,"uncut",30),vec![0,0]);
+        plan.shots[1].source_in_frames=107;
+        assert_eq!(highlight_dissolve_handles(&plan,"birthday",30),vec![0,5]);
+        plan.shots[1].source_in_frames=104;
+        assert_eq!(highlight_dissolve_handles(&plan,"birthday",30),vec![0,0]);
         plan.shots[1].source_in_frames = 95;
         assert!(compose_highlight(&p, &g, &src, &plan, Some(&audio)).is_err());
     }

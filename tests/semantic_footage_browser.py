@@ -64,7 +64,7 @@ def run(name,helper=None,export=False,stop=False,partial=False):
     page.on('request',lambda r:outside.append(r.url) if r.url.startswith(('http://','https://')) and not r.url.startswith(BASE+'/') else None)
     page.goto(BASE);page.wait_for_selector('#assetGrid .asset-card')
     page.locator('#import').set_input_files(str(fixture));page.wait_for_function("document.querySelectorAll('#assetGrid .asset-card').length===1",timeout=20000)
-    before=request()['project'];page.locator('#brief').fill('Edit this video. Birthday video.')
+    before=request()['project'];page.locator('#brief').fill('Edit this video. Birthday video. Hard cuts, no transitions.')
     if export:
      if os.getenv('EG_QA_720')=='1': page.locator('#exportQuality').select_option('720p')
      page.locator('#autoExport').check()
