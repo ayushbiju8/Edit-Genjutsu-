@@ -1,0 +1,894 @@
+mod model;
+mod provider;
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Multipart, Path, State},
+    http::{HeaderMap, Request, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
+use model::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::{Path as FsPath, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{process::Command as Proc, sync::Mutex, time::sleep};
+use tower_http::services::ServeDir;
+use uuid::Uuid;
+type Api<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
+type ErrApi = (StatusCode, Json<Value>);
+fn err(s: impl ToString) -> ErrApi {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error":s.to_string()})),
+    )
+}
+fn conflict(s: &str) -> ErrApi {
+    (StatusCode::CONFLICT, Json(json!({"error":s})))
+}
+#[derive(Clone)]
+struct App {
+    inner: Arc<Mutex<Inner>>,
+    root: Arc<PathBuf>,
+    token: Arc<String>,
+    cancel: Arc<AtomicBool>,
+}
+struct Inner {
+    p: Project,
+    events: Vec<Event>,
+    seq: u64,
+    history: Vec<Project>,
+    redo: Vec<Project>,
+    running: bool,
+    exports: HashMap<String, Export>,
+}
+#[derive(Clone)]
+struct Export {
+    project: Project,
+    width: u32,
+    height: u32,
+    next: u32,
+    expected: u32,
+    status: String,
+}
+#[derive(Serialize)]
+struct Snapshot {
+    project: Project,
+    events: Vec<Event>,
+    running: bool,
+}
+fn persist(root: &FsPath, p: &Project) -> Result<(), String> {
+    let tmp = root.join("project.json.tmp");
+    std::fs::write(
+        &tmp,
+        serde_json::to_vec_pretty(p).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::rename(tmp, root.join("project.json")).map_err(|e| e.to_string())
+}
+fn event(i: &mut Inner, w: &str, phase: &str, msg: &str, target: Option<&Clip>) {
+    i.seq += 1;
+    i.events.push(Event {
+        seq: i.seq,
+        worker: w.into(),
+        phase: phase.into(),
+        message: msg.into(),
+        revision: i.p.revision,
+        target: target.map(|c| c.id.clone()),
+        track: target.map(|c| c.track.clone()),
+    });
+    if i.events.len() > 800 {
+        i.events.drain(0..100);
+    }
+}
+fn commit(
+    i: &mut Inner,
+    root: &FsPath,
+    cmd: Command,
+    worker: &str,
+    msg: &str,
+) -> Result<(), String> {
+    let target = match &cmd {
+        Command::Add { clip } | Command::Update { clip } => Some(clip.clone()),
+        _ => None,
+    };
+    let next = i.p.apply(cmd)?;
+    persist(root, &next)?;
+    i.history.push(i.p.clone());
+    if i.history.len() > 160 {
+        i.history.remove(0);
+    }
+    i.redo.clear();
+    i.p = next;
+    event(i, worker, "committed", msg, target.as_ref());
+    Ok(())
+}
+async fn info(State(a): State<App>) -> Json<Value> {
+    Json(
+        json!({"token":*a.token,"providers":{"local":true,"freellm":std::env::var("EG_LLM_KEY").is_ok()&&std::env::var("EG_LLM_MODEL").is_ok(),"antigravity":std::env::var("EG_ALLOW_AGY").as_deref()==Ok("1")}}),
+    )
+}
+async fn snapshot(State(a): State<App>) -> Json<Snapshot> {
+    let i = a.inner.lock().await;
+    Json(Snapshot {
+        project: i.p.clone(),
+        events: i.events.clone(),
+        running: i.running,
+    })
+}
+async fn gate(
+    State(a): State<App>,
+    headers: HeaderMap,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let host = headers
+        .get("host")
+        .and_then(|x| x.to_str().ok())
+        .unwrap_or("");
+    let expected = std::env::var("EG_PORT").unwrap_or("7878".into());
+    if host != format!("127.0.0.1:{expected}") && host != format!("localhost:{expected}") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if req.method() != axum::http::Method::GET
+        && req.method() != axum::http::Method::HEAD
+        && headers.get("x-eg-token").and_then(|x| x.to_str().ok()) != Some(a.token.as_str())
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(req).await
+}
+#[derive(Deserialize)]
+struct Edit {
+    revision: u64,
+    command: Command,
+}
+async fn edit(State(a): State<App>, Json(e): Json<Edit>) -> Api<Value> {
+    let mut i = a.inner.lock().await;
+    if matches!(&e.command, Command::AddAsset { .. }) {
+        return Err(err("Use media import to create assets"));
+    }
+    if e.revision != i.p.revision {
+        return Err(conflict("Project revision changed; refresh and retry"));
+    }
+    if i.running {
+        return Err(conflict("Pause or cancel workers before manual editing"));
+    }
+    commit(&mut i, &a.root, e.command, "Human", "Manual edit").map_err(err)?;
+    Ok(Json(json!({"revision":i.p.revision})))
+}
+async fn undo(State(a): State<App>, Path(dir): Path<String>) -> Api<Value> {
+    let mut i = a.inner.lock().await;
+    if i.running {
+        return Err(conflict("Workers are active"));
+    }
+    let prior = if dir == "undo" {
+        i.history.pop()
+    } else if dir == "redo" {
+        i.redo.pop()
+    } else {
+        return Err(err("Unknown history operation"));
+    };
+    if let Some(mut p) = prior {
+        let old = i.p.clone();
+        p.revision = old.revision + 1;
+        persist(&a.root, &p).map_err(err)?;
+        if dir == "undo" {
+            i.redo.push(old)
+        } else {
+            i.history.push(old)
+        }
+        i.p = p;
+        event(&mut i, "Human", "committed", &dir, None);
+    }
+    Ok(Json(json!({"revision":i.p.revision})))
+}
+async fn upload(State(a): State<App>, mut multipart: Multipart) -> Api<Value> {
+    let field = multipart
+        .next_field()
+        .await
+        .map_err(err)?
+        .ok_or_else(|| err("No file"))?;
+    let name = field.file_name().unwrap_or("media").to_string();
+    let ext = FsPath::new(&name)
+        .extension()
+        .and_then(|x| x.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let kind = match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" => "image",
+        "mp4" | "webm" | "mov" | "mkv" => "video",
+        "wav" | "mp3" | "ogg" | "m4a" | "flac" => "audio",
+        _ => return Err(err("Unsupported media format")),
+    };
+    let bytes = field.bytes().await.map_err(err)?;
+    if bytes.is_empty() {
+        return Err(err("Empty file"));
+    }
+    let id = Uuid::new_v4().simple().to_string();
+    let filename = format!("{id}.{ext}");
+    let path = a.root.join("media").join(&filename);
+    tokio::fs::write(&path, bytes).await.map_err(err)?;
+    let o = Proc::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:stream=codec_type",
+            "-of",
+            "json",
+        ])
+        .arg(&path)
+        .output()
+        .await
+        .map_err(err)?;
+    if !o.status.success() {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(err("Could not decode media"));
+    }
+    let j: Value = serde_json::from_slice(&o.stdout).map_err(err)?;
+    let duration = j["format"]["duration"]
+        .as_str()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.);
+    let asset = Asset {
+        id,
+        name: name.chars().take(150).collect(),
+        kind: kind.into(),
+        url: format!("/media/{filename}"),
+        duration,
+    };
+    let mut i = a.inner.lock().await;
+    if i.running {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(conflict("Import before starting workers"));
+    }
+    commit(
+        &mut i,
+        &a.root,
+        Command::AddAsset {
+            asset: asset.clone(),
+        },
+        "Human",
+        "Media imported",
+    )
+    .map_err(err)?;
+    Ok(Json(json!({"asset":asset})))
+}
+#[derive(Deserialize)]
+struct Generate {
+    brief: String,
+    provider: String,
+    duration: f64,
+}
+async fn generate(State(a): State<App>, Json(g): Json<Generate>) -> Api<Value> {
+    if g.brief.trim().is_empty()
+        || g.brief.len() > 8000
+        || !g.duration.is_finite()
+        || g.duration < 5.
+        || g.duration > 60.
+    {
+        return Err(err("Enter a brief and duration between 5 and 60 seconds"));
+    }
+    let mut i = a.inner.lock().await;
+    if i.running {
+        return Err(conflict("An edit is already running"));
+    }
+    i.running = true;
+    a.cancel.store(false, Ordering::SeqCst);
+    event(
+        &mut i,
+        "Director",
+        "planning",
+        "Reading brief and requesting creative plan",
+        None,
+    );
+    drop(i);
+    tokio::spawn(async move {
+        let r = run_workers(&a, g).await;
+        let mut i = a.inner.lock().await;
+        if let Err(e) = r {
+            event(&mut i, "Director", "failed", &e, None);
+        }
+        i.running = false;
+    });
+    Ok(Json(json!({"started":true})))
+}
+async fn cancel(State(a): State<App>) -> Json<Value> {
+    a.cancel.store(true, Ordering::SeqCst);
+    Json(json!({"cancel_requested":true}))
+}
+async fn job_event(a: &App, w: &str, phase: &str, msg: &str) {
+    let mut i = a.inner.lock().await;
+    event(&mut i, w, phase, msg, None)
+}
+async fn job_commit(a: &App, w: &str, cmd: Command, msg: &str) -> Result<(), String> {
+    if a.cancel.load(Ordering::SeqCst) {
+        return Err("Editing cancelled; committed changes remain editable".into());
+    }
+    let mut i = a.inner.lock().await;
+    commit(&mut i, &a.root, cmd, w, msg)?;
+    drop(i);
+    sleep(Duration::from_millis(100)).await;
+    Ok(())
+}
+async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
+    let (plan, used) = provider::plan(&g.brief, &g.provider).await?;
+    job_commit(
+        a,
+        "Director",
+        Command::Reset {
+            title: plan.title.clone(),
+            duration: g.duration,
+            brief: g.brief.clone(),
+        },
+        &format!("Scene plan accepted ({used})"),
+    )
+    .await?;
+    job_event(
+        a,
+        "Script",
+        "editing",
+        "Writing scene headlines and supporting copy",
+    )
+    .await;
+    let assets = a.inner.lock().await.p.assets.clone();
+    let visuals: Vec<_> = assets
+        .iter()
+        .filter(|x| x.kind == "image" || x.kind == "video")
+        .collect();
+    let audio = assets.iter().find(|x| x.kind == "audio");
+    let n = plan.scenes.len();
+    let dur = g.duration / n as f64;
+    for (k, s) in plan.scenes.iter().enumerate() {
+        let start = k as f64 * dur;
+        let mut c = Clip::new("Scenes", start, dur, &s.headline);
+        c.style = if k % 2 == 0 { "paper" } else { "ink" }.into();
+        c.motion = "none".into();
+        job_commit(
+            a,
+            "Script",
+            Command::Add { clip: c },
+            "Created editable story beat",
+        )
+        .await?;
+    }
+    job_event(a, "Script", "done", "All scene beats created").await;
+    job_event(
+        a,
+        "Assets",
+        "editing",
+        "Selecting imported footage and original shape templates",
+    )
+    .await;
+    for (k, s) in plan.scenes.iter().enumerate() {
+        let start = k as f64 * dur;
+        let mut c = Clip::new("Media", start, dur, "");
+        if let Some(asset) = visuals.get(k % visuals.len().max(1)) {
+            c.asset_id = asset.id.clone();
+            if asset.kind == "video" && asset.duration > 0. {
+                c.duration = dur.min(asset.duration)
+            }
+            c.style = "media".into();
+        } else {
+            c.style = ["orbit", "steps", "rings", "cards", "spark"][k % 5].into();
+            c.text = (k + 1).to_string();
+        }
+        c.color = ["#afec49", "#fa9670", "#e7c34f", "#9b80ed"][k % 4].into();
+        c.motion = "drift".into();
+        job_commit(
+            a,
+            "Assets",
+            Command::Add { clip: c },
+            &format!("Placed visual on scene {}: {}", k + 1, s.headline),
+        )
+        .await?;
+    }
+    job_event(a, "Assets", "done", "Visuals committed").await;
+    job_event(a, "Cut", "editing", "Aligning visual clips to scene timing").await;
+    let scene_clips = a
+        .inner
+        .lock()
+        .await
+        .p
+        .clips
+        .iter()
+        .filter(|c| c.track == "Scenes")
+        .cloned()
+        .collect::<Vec<_>>();
+    for mut c in scene_clips {
+        c.start = (c.start * 30.).round() / 30.;
+        c.duration = ((c.start + c.duration).min(g.duration) - c.start).max(1. / 30.);
+        job_commit(
+            a,
+            "Cut",
+            Command::Update { clip: c },
+            "Snapped scene to frame grid",
+        )
+        .await?;
+    }
+    job_event(a, "Cut", "done", "Scene timing aligned").await;
+    let (cap_result, motion_result) = tokio::join!(
+        async {
+            job_event(
+                a,
+                "Captions",
+                "editing",
+                "Creating planned captions (not speech-aligned)",
+            )
+            .await;
+            for (k, s) in plan.scenes.iter().enumerate() {
+                let mut c = Clip::new(
+                    "Captions",
+                    k as f64 * dur + 0.15,
+                    (dur - 0.3).max(0.2),
+                    &s.detail,
+                );
+                c.motion = "rise".into();
+                job_commit(
+                    a,
+                    "Captions",
+                    Command::Add { clip: c },
+                    "Placed editable planned caption",
+                )
+                .await?;
+            }
+            job_event(
+                a,
+                "Captions",
+                "done",
+                "Planned captions added; verify speech timing if using recorded audio",
+            )
+            .await;
+            Ok::<(), String>(())
+        },
+        async {
+            job_event(
+                a,
+                "Motion",
+                "editing",
+                "Adding graphic accents and motion presets",
+            )
+            .await;
+            for (k, _) in plan.scenes.iter().enumerate() {
+                let mut c = Clip::new(
+                    "Graphics",
+                    k as f64 * dur,
+                    (dur - 0.05).max(0.2),
+                    &format!("{:02}  /  {:02}", k + 1, n),
+                );
+                c.style = "stamp".into();
+                c.motion = ["rise", "pop", "drift"][k % 3].into();
+                job_commit(
+                    a,
+                    "Motion",
+                    Command::Add { clip: c },
+                    "Animated graphic applied",
+                )
+                .await?;
+            }
+            job_event(a, "Motion", "done", "Motion presets committed").await;
+            Ok::<(), String>(())
+        }
+    );
+    cap_result?;
+    motion_result?;
+    job_event(
+        a,
+        "Colour",
+        "editing",
+        "Coordinating palette and accent colours",
+    )
+    .await;
+    let cs = a
+        .inner
+        .lock()
+        .await
+        .p
+        .clips
+        .iter()
+        .filter(|c| c.track == "Graphics")
+        .cloned()
+        .collect::<Vec<_>>();
+    for (k, mut c) in cs.into_iter().enumerate() {
+        c.color = ["#b5ec43", "#ff9d73", "#e9c457", "#a58efa"][k % 4].into();
+        job_commit(
+            a,
+            "Colour",
+            Command::Update { clip: c },
+            "Palette accent committed",
+        )
+        .await?;
+    }
+    job_event(a, "Colour", "done", "Palette reviewed").await;
+    job_event(a, "Sound", "editing", "Inspecting local audio assets").await;
+    if let Some(adj) = audio {
+        let length = if adj.duration > 0. {
+            g.duration.min(adj.duration)
+        } else {
+            g.duration
+        };
+        if length >= 1. / 30. {
+            let mut c = Clip::new("Voice", 0., length, "Imported audio");
+            c.asset_id = adj.id.clone();
+            c.volume = 0.9;
+            job_commit(
+                a,
+                "Sound",
+                Command::Add { clip: c },
+                "Imported audio aligned to start",
+            )
+            .await?
+        }
+    } else {
+        job_event(
+            a,
+            "Sound",
+            "waiting",
+            "No audio asset; output will be silent",
+        )
+        .await
+    }
+    job_event(a, "Sound", "done", "Audio pass complete").await;
+    job_event(
+        a,
+        "QA",
+        "validating",
+        "Checking clip bounds and project structure",
+    )
+    .await;
+    let i = a.inner.lock().await;
+    i.p.validate()?;
+    let count = i.p.clips.len();
+    drop(i);
+    job_event(
+        a,
+        "QA",
+        "done",
+        &format!("Validated {count} editable clips; export checks run after encoding"),
+    )
+    .await;
+    job_event(
+        a,
+        "Director",
+        "done",
+        "Edit ready. Preview, adjust or export.",
+    )
+    .await;
+    Ok(())
+}
+#[derive(Deserialize)]
+struct StartExport {
+    revision: u64,
+    quality: String,
+}
+async fn start_export(State(a): State<App>, Json(x): Json<StartExport>) -> Api<Value> {
+    let mut i = a.inner.lock().await;
+    if i.running || i.p.revision != x.revision {
+        return Err(conflict("Wait for workers and refresh the project"));
+    }
+    if i.exports
+        .values()
+        .any(|x| ["frames", "encoding"].contains(&x.status.as_str()))
+    {
+        return Err(conflict("Another export is running"));
+    }
+    i.p.validate().map_err(err)?;
+    let id = Uuid::new_v4().simple().to_string();
+    let (width, height) = if x.quality == "720p" {
+        (720, 1280)
+    } else if x.quality == "1080p" {
+        (1080, 1920)
+    } else {
+        return Err(err("Unknown quality"));
+    };
+    let expected = (i.p.duration * i.p.fps as f64).round() as u32;
+    let p = i.p.clone();
+    let dir = a.root.join("frames").join(&id);
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    i.exports.insert(
+        id.clone(),
+        Export {
+            project: p.clone(),
+            width,
+            height,
+            next: 0,
+            expected,
+            status: "frames".into(),
+        },
+    );
+    event(
+        &mut i,
+        "QA",
+        "rendering",
+        "Capturing composition frames",
+        None,
+    );
+    Ok(Json(
+        json!({"id":id,"project":p,"width":width,"height":height,"frames":expected}),
+    ))
+}
+async fn frame(
+    State(a): State<App>,
+    Path((id, n)): Path<(String, u32)>,
+    bytes: Bytes,
+) -> Api<Value> {
+    if bytes.len() < 4
+        || bytes.len() > 3_000_000
+        || !bytes.starts_with(&[0xff, 0xd8])
+        || !bytes.ends_with(&[0xff, 0xd9])
+    {
+        return Err(err("Expected JPEG frame"));
+    }
+    let mut i = a.inner.lock().await;
+    let x = i
+        .exports
+        .get_mut(&id)
+        .ok_or_else(|| err("Unknown export"))?;
+    if x.status != "frames" || n != x.next || n >= x.expected {
+        return Err(conflict("Unexpected frame index"));
+    }
+    let path = a.root.join("frames").join(&id).join(format!("{n:06}.jpg"));
+    std::fs::write(path, bytes).map_err(err)?;
+    x.next += 1;
+    Ok(Json(json!({"next":x.next})))
+}
+async fn abort_export(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
+    let mut i = a.inner.lock().await;
+    let x = i
+        .exports
+        .get_mut(&id)
+        .ok_or_else(|| err("Unknown export"))?;
+    if x.status == "encoding" {
+        return Err(conflict("Encoding cannot be interrupted by this endpoint"));
+    }
+    x.status = "cancelled".into();
+    let _ = std::fs::remove_dir_all(a.root.join("frames").join(&id));
+    Ok(Json(json!({"cancelled":true})))
+}
+async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
+    let exp = {
+        let mut i = a.inner.lock().await;
+        let x = i
+            .exports
+            .get_mut(&id)
+            .ok_or_else(|| err("Unknown export"))?;
+        if x.status != "frames" || x.next != x.expected {
+            return Err(conflict("Incomplete frame sequence"));
+        }
+        x.status = "encoding".into();
+        x.clone()
+    };
+    let root = a.root.clone();
+    let pattern = root.join("frames").join(&id).join("%06d.jpg");
+    let out = root.join("exports").join(format!("{id}.mp4"));
+    let mut cmd = Proc::new("ffmpeg");
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-framerate",
+        &exp.project.fps.to_string(),
+        "-start_number",
+        "0",
+        "-i",
+    ])
+    .arg(pattern);
+    let mut mix = vec![];
+    let mut idx = 1;
+    for c in &exp.project.clips {
+        if ["Voice", "Music", "SFX"].contains(&c.track.as_str()) && !c.asset_id.is_empty() {
+            if let Some(asset) = exp.project.assets.iter().find(|z| z.id == c.asset_id) {
+                let name = asset
+                    .url
+                    .strip_prefix("/media/")
+                    .ok_or_else(|| err("Invalid media reference"))?;
+                if name.contains('/') || name.contains("..") {
+                    return Err(err("Invalid media reference"));
+                }
+                cmd.arg("-i").arg(root.join("media").join(name));
+                mix.push(format!("[{idx}:a]atrim=start={}:duration={},asetpts=PTS-STARTPTS,volume={},adelay={}:all=1[a{idx}]",c.source_in,c.duration,c.volume,(c.start*1000.).round() as u64));
+                idx += 1;
+            }
+        }
+    }
+    cmd.args(["-map", "0:v:0"]);
+    if !mix.is_empty() {
+        let ins = (1..idx).map(|i| format!("[a{i}]")).collect::<String>();
+        mix.push(format!(
+            "{ins}amix=inputs={}:normalize=0,alimiter=limit=0.95,apad[mix]",
+            idx - 1
+        ));
+        cmd.args([
+            "-filter_complex",
+            &mix.join(";"),
+            "-map",
+            "[mix]",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+        ]);
+    } else {
+        cmd.arg("-an");
+    }
+    cmd.args([
+        "-vf",
+        &format!("scale={}:{}", exp.width, exp.height),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        "-threads",
+        "3",
+        "-t",
+        &exp.project.duration.to_string(),
+        "-movflags",
+        "+faststart",
+    ])
+    .arg(&out)
+    .kill_on_drop(true);
+    let result = tokio::time::timeout(Duration::from_secs(600), cmd.output()).await;
+    let output = match result {
+        Ok(Ok(o)) if o.status.success() => true,
+        _ => false,
+    };
+    let probe = if output {
+        Proc::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height,nb_frames",
+                "-of",
+                "json",
+            ])
+            .arg(&out)
+            .output()
+            .await
+            .ok()
+    } else {
+        None
+    };
+    let verified = probe
+        .as_ref()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+        .map(|v| {
+            let s = &v["streams"][0];
+            s["width"].as_u64() == Some(exp.width as u64)
+                && s["height"].as_u64() == Some(exp.height as u64)
+                && s["nb_frames"].as_str().and_then(|x| x.parse::<u32>().ok()) == Some(exp.expected)
+        })
+        .unwrap_or(false);
+    let _ = std::fs::remove_dir_all(root.join("frames").join(&id));
+    let mut i = a.inner.lock().await;
+    if let Some(x) = i.exports.get_mut(&id) {
+        x.status = if verified { "done" } else { "failed" }.into()
+    }
+    if !verified {
+        let _ = std::fs::remove_file(out);
+        event(
+            &mut i,
+            "QA",
+            "failed",
+            "Encoding or frame-count validation failed",
+            None,
+        );
+        return Err(err("Export failed FFmpeg or frame-count validation"));
+    }
+    event(
+        &mut i,
+        "QA",
+        "done",
+        &format!(
+            "Export validated: {} frames at {}×{}",
+            exp.expected, exp.width, exp.height
+        ),
+        None,
+    );
+    Ok(Json(
+        json!({"url":format!("/exports/{id}.mp4"),"frames":exp.expected,"width":exp.width,"height":exp.height}),
+    ))
+}
+async fn index() -> Html<&'static str> {
+    Html(include_str!("../web/index.html"))
+}
+async fn css() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("../web/style.css"),
+    )
+}
+async fn js() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("../web/app.js"),
+    )
+}
+#[tokio::main]
+async fn main() {
+    let root = PathBuf::from(std::env::var("EG_DATA").unwrap_or(".edit-genjutsu".into()));
+    for d in ["media", "frames", "exports"] {
+        std::fs::create_dir_all(root.join(d)).expect("Data directory")
+    }
+    let p = if root.join("project.json").exists() {
+        let p: Project = serde_json::from_slice(
+            &std::fs::read(root.join("project.json")).expect("read project"),
+        )
+        .expect("Invalid saved project");
+        p.validate().expect("Invalid saved project");
+        p
+    } else {
+        let p = Project::default();
+        persist(&root, &p).expect("Initial project");
+        p
+    };
+    let a = App {
+        inner: Arc::new(Mutex::new(Inner {
+            p,
+            events: vec![],
+            seq: 0,
+            history: vec![],
+            redo: vec![],
+            running: false,
+            exports: HashMap::new(),
+        })),
+        root: Arc::new(root.clone()),
+        token: Arc::new(Uuid::new_v4().to_string()),
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+    let app = Router::new()
+        .route("/", get(index))
+        .route("/style.css", get(css))
+        .route("/app.js", get(js))
+        .route("/api/session", get(info))
+        .route("/api/state", get(snapshot))
+        .route("/api/edit", post(edit))
+        .route("/api/history/{dir}", post(undo))
+        .route(
+            "/api/upload",
+            post(upload).layer(DefaultBodyLimit::max(200 * 1024 * 1024)),
+        )
+        .route("/api/generate", post(generate))
+        .route("/api/cancel", post(cancel))
+        .route("/api/export", post(start_export))
+        .route(
+            "/api/export/{id}/frame/{n}",
+            post(frame).layer(DefaultBodyLimit::max(3_000_000)),
+        )
+        .route("/api/export/{id}/finish", post(finish))
+        .route("/api/export/{id}/abort", post(abort_export))
+        .nest_service("/media", ServeDir::new(root.join("media")))
+        .nest_service("/exports", ServeDir::new(root.join("exports")))
+        .layer(middleware::from_fn_with_state(a.clone(), gate))
+        .with_state(a);
+    let port = std::env::var("EG_PORT")
+        .unwrap_or("7878".into())
+        .parse::<u16>()
+        .expect("valid EG_PORT");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("Port unavailable");
+    println!("Edit Genjutsu: http://127.0.0.1:{port}");
+    axum::serve(listener, app).await.unwrap()
+}
