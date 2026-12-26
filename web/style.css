@@ -123,3 +123,19 @@
 /* Scene presentation is a compact typed option in the existing inspector. */
 #presentationField{margin:4px 8px;padding:4px 6px;border:1px solid #413b66;border-radius:5px;background:#201432}
 #presentationField label{padding:2px 0;gap:5px}#presentationField .effect-help{display:block;margin:4px 0 2px;line-height:1.35}
+
+/* Compact read-only creative review, deliberately collapsed on export. */
+#creativeReview{margin-top:8px;border-top:1px solid #564078;padding-top:7px;font-size:10px;color:#e8ddec}
+#creativeReview summary{cursor:pointer;color:#d8c5ef;font-weight:700}
+.creative-review-body{max-height:190px;overflow:auto;padding:4px 2px}
+.creative-review-note{color:#bdaed0;font-size:9px;line-height:1.35;margin:5px 0}
+.creative-review-metrics>div{display:flex;justify-content:space-between;gap:6px;border-bottom:1px solid #45335d;padding:4px 0}
+.creative-review-metrics strong{text-align:right;white-space:nowrap;font-weight:650;color:#dff0d0}
+.creative-review-body ul{padding-left:15px;line-height:1.4}
+.creative-review-body li{margin:6px 0}
+/* Native diagram inspector is part of the existing Inspector scroll region. */
+#diagramPanel{margin:7px 0;padding:7px;border:1px solid var(--border,#383446);border-radius:8px;}
+#diagramPanel summary{cursor:pointer;font-weight:600;}
+#diagramPanel label{display:flex;align-items:center;justify-content:space-between;gap:6px;}
+#diagramPanel label input,#diagramPanel label select{min-width:80px;max-width:58%;}
+.diagram-buttons{display:grid;grid-template-columns:1fr 1fr;gap:4px;margin:6px 0;}

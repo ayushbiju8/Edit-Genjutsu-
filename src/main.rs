@@ -1,4 +1,6 @@
 mod audio;
+mod creative_qa;
+mod diagram;
 mod effects;
 mod graphics;
 mod keyframes;
@@ -87,6 +89,7 @@ struct Export {
     width: u32,
     height: u32,
     expected: u32,
+    creative: creative_qa::CreativeReport,
     status: String,
     encoder: Arc<Mutex<Encoder>>,
     cancel: watch::Sender<bool>,
@@ -1325,7 +1328,13 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         }
     }
     let count = i.p.clips.len();
+    let creative_project = i.p.clone();
     drop(i);
+    let creative_report = creative_qa::assess(&creative_project);
+    job_event(a,"QA","done",&creative_report.summary()).await;
+    for advisory in creative_report.advisories().iter().take(3) {
+        job_event(a,"QA","done",&format!("Creative advisory: {}",advisory.message)).await;
+    }
     job_event(
         a,
         "QA",
@@ -1489,6 +1498,7 @@ async fn start_export(State(a): State<App>, Json(x): Json<StartExport>) -> Api<V
             width,
             height,
             expected,
+            creative: creative_qa::assess(&p),
             status: "frames".into(),
             encoder: Arc::new(Mutex::new(encoder)),
             cancel,
@@ -1681,7 +1691,7 @@ async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
     let audit = if verified && !*rx.borrow() {
         tokio::select! {
             _ = cancelled(&mut rx) => None,
-            result = quality::inspect(&tmp) => Some(result),
+            result = quality::inspect(&tmp,exp.creative.dips()) => Some(result),
         }
     } else {
         None
@@ -1754,11 +1764,19 @@ async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
         ),
         None,
     );
+    event(&mut i,"QA","done",&exp.creative.summary(),None);
+    for advisory in exp.creative.advisories().iter().take(3) {
+        event(&mut i,"QA","done",&format!("Creative advisory: {}",advisory.message),None);
+    }
+    let decoded_advisories = audit.as_ref().map(|r|r.creative_advisories()).unwrap_or_default();
     if let Some(report) = &audit {
         event(&mut i, "QA", "done", &report.summary(), None);
+        for advisory in &decoded_advisories {
+            event(&mut i,"QA","done",&format!("Decoded advisory: {advisory}"),None);
+        }
     }
     Ok(Json(
-        json!({"url":format!("/exports/{id}.mp4"),"frames":exp.expected,"width":exp.width,"height":exp.height,"quality":audit,"credits_url":credits_created.then(||format!("/exports/{id}.credits.txt"))}),
+        json!({"url":format!("/exports/{id}.mp4"),"frames":exp.expected,"width":exp.width,"height":exp.height,"quality":audit,"creative_review":exp.creative,"decoded_advisories":decoded_advisories,"credits_url":credits_created.then(||format!("/exports/{id}.credits.txt"))}),
     ))
 }
 async fn video_proxy_status(State(a): State<App>) -> Api<Value> {
@@ -1878,6 +1896,10 @@ async fn js() -> impl IntoResponse {
         include_str!("../web/app.js"),
     )
 }
+async fn creative_qa_module() -> impl IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+    include_str!("../web/creative-qa.mjs"))
+}
 async fn motion_module() -> impl IntoResponse {
     (
         [(
@@ -1894,6 +1916,15 @@ async fn presentation_module() -> impl IntoResponse {
             "application/javascript; charset=utf-8",
         )],
         include_str!("../web/presentation.mjs"),
+    )
+}
+async fn diagram_module() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("../web/diagram.mjs"),
     )
 }
 async fn graphics_module() -> impl IntoResponse {
@@ -2019,9 +2050,11 @@ async fn main() {
         .route("/", get(index))
         .route("/style.css", get(css))
         .route("/app.js", get(js))
+        .route("/creative-qa.mjs", get(creative_qa_module))
         .route("/motion.mjs", get(motion_module))
         .route("/effects.mjs", get(effects_module))
         .route("/graphics.mjs", get(graphics_module))
+        .route("/diagram.mjs", get(diagram_module))
         .route("/presentation.mjs", get(presentation_module))
         .route("/transitions.mjs", get(transitions_module))
         .route("/typography.mjs", get(typography_module))

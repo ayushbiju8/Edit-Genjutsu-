@@ -1,6 +1,7 @@
 // Original editable native motion cards. Rendering is deterministic at an
 // exact frame; the same functions serve live Canvas and encoder capture.
 import {motion,bezier,CURVES,clamp,frameContains} from './motion.mjs';
+import {wrapText} from './typography.mjs';
 const DESIGN_WIDTH=760, WIDTH=1080, HEIGHT=1920;
 const COLORS={
  ink:{bg:'#15112b',surface:'#27203e',border:'#514768',ink:'#faf7ff',muted:'#c5bcd7',rail:'#39324d',shadow:'#080616'},
@@ -9,10 +10,12 @@ const COLORS={
 const isPlain=s=>typeof s==='string'&&![...s].some(c=>/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(c));
 const textOk=(s,max,required=false)=>isPlain(s)&&[...s].length<=max&&(!required||s.trim().length>0);
 const valueOk=v=>Number.isFinite(v)&&v>=0&&v<=1e9&&Math.abs(Math.round(v*100)-v*100)<=.0001;
-export const graphicHeight=g=>g.kind==='metric'?304:150+g.items.length*64;
+export const graphicHeight=g=>g.kind==='metric'?304:g.layout==='portrait_columns'?1180:150+g.items.length*64;
 export function validateGraphic(g,title){
  if(!textOk(title,42,true))throw Error('Graphic title must be nonempty and at most 42 characters');
  if(!['metric','comparison'].includes(g.kind)||!Array.isArray(g.items)||(g.kind==='metric'?g.items.length!==1:g.items.length<2||g.items.length>4))throw Error('A metric needs one row; comparison needs two to four rows');
+ const portrait=g.layout==='portrait_columns',layout=g.layout??'horizontal';
+ if(!['horizontal','portrait_columns'].includes(layout)||(portrait&&g.kind!=='comparison')||!textOk(g.source??'',84)||(!portrait&&g.source))throw Error('Portrait columns require comparison; source text max 84 characters');
  const labels=new Set();
  for(const item of g.items){
   const key=item.label?.trim().toLowerCase();
@@ -23,28 +26,30 @@ export function validateGraphic(g,title){
  !Number.isInteger(g.entry_frames)||g.entry_frames<0||g.entry_frames>90||!['linear','ease_out','ease_in_out'].includes(g.entry_ease)||
  !Number.isInteger(g.layer)||g.layer< -8||g.layer>8)throw Error('Invalid graphic style, unit, layer or entry frames');
  const h=graphicHeight(g)*g.width*WIDTH/DESIGN_WIDTH/HEIGHT;
- if(![g.width,g.anchor_x,g.anchor_y].every(Number.isFinite)||g.width<.48||g.width>.86||
+ if(![g.width,g.anchor_x,g.anchor_y].every(Number.isFinite)||g.width<(portrait?.72:.48)||g.width>.86||
     g.anchor_x-g.width/2<.035||g.anchor_x+g.width/2>.965||g.anchor_y-h/2<.035||g.anchor_y+h/2>.965)throw Error('Graphic base rectangle must fit canvas safe area; adjust anchor or width');
  return g;
 }
 export function graphicPreset(preset,frames=90){
- const metric=preset==='graphic:metric';
- if(!metric&&preset!=='graphic:comparison')return null;
+ const metric=preset==='graphic:metric',portrait=preset==='graphic:portrait_columns';
+ if(!metric&&!portrait&&preset!=='graphic:comparison')return null;
  return {
    title:metric?'Sample metric':'Sample comparison',
    spec:{
      kind:metric?'metric':'comparison',
      items:metric?[{label:'Example value',value:64}]:[{label:'Sample A',value:35},{label:'Sample B',value:65}],
      subtitle:'Demo values · replace with your data',unit:'%',theme:'ink',
-     anchor_x:.5,anchor_y:.63,width:.78,layer:0,
+     anchor_x:.5,anchor_y:portrait?.5:.63,width:portrait?.82:.78,layer:0,
+     ...(portrait?{layout:'portrait_columns',source:''}:{}),
      entry_frames:Math.max(0,Math.min(18,Math.floor(frames)-1)),entry_ease:'ease_out'
    }
  };
 }
+const layer=c=>c.diagram?.layer??c.graphic?.layer??0;
 export function graphicLayers(clips,t){
  return clips.map((clip,index)=>({clip,index}))
  .filter(({clip})=>clip.track==='Graphics'&&frameContains(clip,t))
- .sort((a,b)=>(a.clip.graphic?.layer||0)-(b.clip.graphic?.layer||0)||a.index-b.index)
+ .sort((a,b)=>layer(a.clip)-layer(b.clip)||a.index-b.index)
  .map(({clip})=>clip);
 }
 export function revealProgress(c,t,fps){
@@ -151,7 +156,103 @@ function comparison(ctx,g,p,accent,h,progress){
  write(ctx,'0',left,y+14,80,18,570,p.muted,'left',16);
  write(ctx,numberLabel(maximum,g.unit),right,y+14,220,18,570,p.muted,'right',16);
 }
-export function drawGraphic(ctx,c,t,fps){
+// Portrait comparison is a separate original design, leaving old horizontal
+// drawing and measurements byte-for-byte untouched.
+const PORTRAIT_COLORS={
+ ink:{bg:'#171f2a',surface:'#202c39',border:'#364655',ink:'#f5f0e3',muted:'#b1c0c4',rail:'#485964',shadow:'#10141a',secondary:'#4acec8'},
+ paper:{bg:'#f8f1e3',surface:'#ece3d1',border:'#c8ba9f',ink:'#253434',muted:'#4b5f60',rail:'#a3b1a9',shadow:'#3e4339',secondary:'#337b79'}
+};
+const portraitFont=(size,weight)=>String(weight)+" "+String(size)+'px "DejaVu Sans", "Liberation Sans", Arial, sans-serif';
+const portraitCache=new Map();
+let portraitMeter=null;
+function meterFor(ctx){
+ if(!ctx.canvas||typeof document==='undefined')return ctx;
+ if(!portraitMeter){const el=document.createElement('canvas');el.width=el.height=1;portraitMeter=el.getContext('2d')}
+ return portraitMeter||ctx;
+}
+export function portraitFit(ctx,text,width,nominal,min,maxLines=1,weight=700){
+ const key=JSON.stringify([text,width,nominal,min,maxLines,weight]);
+ if(portraitCache.has(key)){const v=portraitCache.get(key);portraitCache.delete(key);portraitCache.set(key,v);return v}
+ const meter=meterFor(ctx);
+ const attempt=size=>{
+  meter.font=portraitFont(size,weight);meter.textAlign='left';meter.textBaseline='alphabetic';
+  const measure=t=>{const m=meter.measureText(t);return Math.max(m.width,Math.max(0,m.actualBoundingBoxLeft||0)+Math.max(0,m.actualBoundingBoxRight||0))};
+  const lines=maxLines===1?[text]:wrapText(text,width,measure),widths=lines.map(measure);
+  return {size,lines,valid:lines.length<=maxLines&&widths.every(n=>n<=width+.01),widths};
+ };
+ // Binary search a monotonic fit budget, then retain all text even if only a
+ // sub-legible preview is possible. Strict capture rejects that case.
+ function largest(lo,hi){
+  let best=null;while(lo<=hi){const middle=Math.floor((lo+hi)/2),a=attempt(middle);if(a.valid){best=a;lo=middle+1}else hi=middle-1}return best;
+ }
+ const result=largest(min,nominal)||largest(1,min-1)||attempt(1);
+ result.legible=result.valid&&result.size>=min;
+ portraitCache.set(key,result);if(portraitCache.size>128)portraitCache.delete(portraitCache.keys().next().value);
+ return result;
+}
+export const portraitScaleMaximum=g=>g.unit==='%'?100:(Math.max(0,...g.items.map(x=>x.value))||1);
+export function portraitGeometry(g,progress=1,plotTop=365){
+ const max=portraitScaleMaximum(g),left=-255,right=348,top=-590+plotTop,baseline=-590+900;
+ const plotHeight=baseline-top,slot=(right-left)/g.items.length,barWidth=Math.min(230,slot*.72);
+ return {max,left,right,top,baseline,plotHeight,slot,barWidth,bars:g.items.map((x,i)=>{
+  const height=plotHeight*clamp(x.value/max*progress,0,1);
+  return {x:left+slot*(i+.5),y:baseline-height,width:barWidth,height,value:x.value,label:x.label};
+ })};
+}
+const axisNumber=new Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:2});
+const tinyNumber=new Intl.NumberFormat('en-US',{maximumFractionDigits:4});
+function tickLabel(v){return v>=1000?axisNumber.format(v):tinyNumber.format(v)}
+function portraitText(ctx,f,x,y,color,align='left',weight=700){
+ ctx.fillStyle=color;ctx.font=portraitFont(f.size,weight);ctx.textAlign=align;ctx.textBaseline='top';
+ f.lines.forEach((line,i)=>ctx.fillText(line,x,y+i*f.size*1.15));
+}
+export function portraitLayout(ctx,c,g){
+ const min=Math.ceil(28/(g.width*WIDTH/DESIGN_WIDTH*(c.scale||1)));
+ const geom=portraitGeometry(g),slot=geom.slot;
+ const title=portraitFit(ctx,c.text,696,70,min,2,800);
+ const sub=[g.subtitle,g.unit].filter(Boolean).join(' · ');
+ const subtitle=portraitFit(ctx,sub,696,34,min,2,500);
+ const source=portraitFit(ctx,'SOURCE: '+(g.source||'NOT SPECIFIED'),696,30,min,2,500);
+ const values=g.items.map(x=>portraitFit(ctx,numberLabel(x.value),slot-12,g.items.length===2?66:48,min,1,800));
+ const categories=g.items.map(x=>portraitFit(ctx,x.label,slot-12,40,min,2,700));
+ const axisValues=geom.max<1?[0,geom.max]:Array.from({length:5},(_,i)=>geom.max*i/4);
+ const axis=axisValues.map(v=>({value:v,fit:portraitFit(ctx,tickLabel(v),86,29,min,1,500)}));
+ const subtitleY=56+title.size*1.15*title.lines.length+16;
+ const subBottom=sub?subtitleY+subtitle.size*1.15*subtitle.lines.length:subtitleY;
+ const plotTop=Math.max(365,subBottom+Math.max(...values.map(v=>v.size))*1.15+24);
+ const valid=plotTop<780&&title.legible&&subtitle.legible&&source.legible&&values.every(x=>x.legible)&&categories.every(x=>x.legible)&&axis.every(x=>x.fit.legible);
+ return {title,subtitle,source,values,categories,axis,subtitleY,plotTop,legible:valid};
+}
+function drawPortrait(ctx,c,g,accent,progress,strict){
+ const p=PORTRAIT_COLORS[g.theme]||PORTRAIT_COLORS.ink,l=portraitLayout(ctx,c,g),geom=portraitGeometry(g,progress,Math.min(780,l.plotTop)),top=-590;
+ if(strict&&!l.legible)throw Error('Portrait comparison text below 28 logical px: shorten labels/source, use fewer columns or increase width.');
+ // Generous portrait panel, stable grid and direct labels.
+ fillRound(ctx,-380,top,760,1180,30,p.bg);
+ rounded(ctx,-380,top,760,1180,30);ctx.strokeStyle=p.border;ctx.lineWidth=2;ctx.stroke();
+ fillRound(ctx,-348,top+28,64,6,3,accent);
+ portraitText(ctx,l.title,-348,top+56,p.ink,'left',800);
+ if(g.subtitle||g.unit)portraitText(ctx,l.subtitle,-348,top+l.subtitleY,p.muted,'left',500);
+ ctx.lineCap='butt';
+ for(const tick of l.axis){
+  const y=geom.baseline-geom.plotHeight*tick.value/geom.max;
+  ctx.strokeStyle=p.rail;ctx.lineWidth=tick.value===0?3:1.3;ctx.beginPath();ctx.moveTo(geom.left,y);ctx.lineTo(geom.right,y);ctx.stroke();
+  portraitText(ctx,tick.fit,geom.left-12,y-tick.fit.size*.54,p.muted,'right',500);
+ }
+ for(const [i,b] of geom.bars.entries()){
+  const color=b.value===geom.max||b.value===Math.max(...g.items.map(q=>q.value))?accent:p.secondary;
+  // Flat baseline; rounding only the top is decorative, heights remain exact.
+  if(b.height>0){ctx.fillStyle=color;ctx.fillRect(b.x-b.width/2,b.y,b.width,b.height);}
+  portraitText(ctx,l.values[i],b.x,b.y-l.values[i].size*1.15-12,p.ink,'center',800);
+  portraitText(ctx,l.categories[i],b.x,geom.baseline+24,p.ink,'center',700);
+ }
+ fillRound(ctx,-348,top+1048,696,2,1,p.rail);
+ portraitText(ctx,l.source,-348,top+1071,p.muted,'left',500);
+ if(!l.legible&&!strict){
+  const warning=portraitFit(ctx,'TEXT TOO SMALL · EDIT CARD',696,29,20,1,800);
+  fillRound(ctx,-348,top+1007,696,39,6,'#8d3232');portraitText(ctx,warning,0,top+1012,'#fff','center',800);
+ }
+}
+export function drawGraphic(ctx,c,t,fps,strict=false){
  const g=c.graphic;if(!g)return false;
  const tr=cardTransform(c,t,fps),p=COLORS[g.theme]||COLORS.ink,accent=readableAccent(c.color,p.bg);
  const progress=revealProgress(c,t,fps),h=tr.height;
@@ -159,6 +260,7 @@ export function drawGraphic(ctx,c,t,fps){
  try{
   ctx.globalAlpha*=clamp(tr.alpha,0,1);
   ctx.translate(tr.x,tr.y);ctx.scale(tr.scale,tr.scale);ctx.rotate(tr.rotation);
+  if(g.layout==='portrait_columns'){drawPortrait(ctx,c,g,readableAccent(c.color,(PORTRAIT_COLORS[g.theme]||PORTRAIT_COLORS.ink).bg),progress,strict);return true}
   // Layered panel depth with no raster blur; preview/export share exact math.
   ctx.save();ctx.globalAlpha*=.38;fillRound(ctx,-375,-h/2+16,760,h,28,p.shadow);ctx.restore();
   fillRound(ctx,-380,-h/2,760,h,28,p.bg);
@@ -178,6 +280,8 @@ let selectedId=null;
 function visibleRows(){
  const metric=$('graphicKind').value==='metric',n=metric?1:Number($('graphicCount').value);
  $('graphicCount').parentElement.hidden=metric;
+ $('graphicLayout').parentElement.hidden=metric;
+ $('graphicSource').parentElement.hidden=metric||$('graphicLayout').value!=='portrait_columns';
  for(let i=0;i<4;i++)$('graphicRow'+i).hidden=i>=n;
 }
 export function installGraphicInspector(onSelect){
@@ -191,6 +295,8 @@ export function installGraphicInspector(onSelect){
  const summary=document.createElement('summary');summary.textContent='Motion card · data & layout';panel.append(summary);
  const hint=document.createElement('small');hint.className='effect-help';hint.textContent='Use Text above for title. Values are displayed exactly; bars animate from zero. Demo data is not a factual claim.';panel.append(hint);
  label(panel,'Card type',select('graphicKind',[['metric','Metric / % ring'],['comparison','Comparison bars']]));
+ label(panel,'Comparison layout',select('graphicLayout',[['horizontal','Horizontal bars (classic)'],['portrait_columns','Portrait columns']]));
+ label(panel,'Source / attribution',input('graphicSource','text',{maxLength:84,placeholder:'Exact source you supplied'}));
  label(panel,'Subtitle',input('graphicSubtitle','text',{maxLength:70}));
  label(panel,'Unit',input('graphicUnit','text',{maxLength:12,placeholder:'e.g. %, kg, ms'}));
  label(panel,'Rows',select('graphicCount',[['2','2 rows'],['3','3 rows'],['4','4 rows']]));
@@ -208,32 +314,36 @@ export function installGraphicInspector(onSelect){
  label(panel,'Layer',input('graphicLayer','number',{min:-8,max:8,step:1}));
  label(panel,'Reveal frames',input('graphicEntry','number',{min:0,max:90,step:1}));
  label(panel,'Reveal curve',select('graphicEase',[['linear','Linear'],['ease_out','Ease out'],['ease_in_out','Ease in/out']]));
+ const portraitNote=document.createElement('small');portraitNote.id='graphicPortraitHint';portraitNote.className='effect-help';portraitNote.hidden=true;panel.append(portraitNote);
  const note=document.createElement('small');note.className='effect-help';note.textContent='Higher layer draws on top; normalized center/width keep base card inside safe bounds. Existing position, scale and opacity keyframes still apply. Splits retain reveal timing. Click Apply to persist.';panel.append(note);
  $('clipColor').parentElement.before(pickerField,panel);
  $('graphicKind').onchange=visibleRows;$('graphicCount').onchange=visibleRows;
+ $('graphicLayout').onchange=()=>{if($('graphicLayout').value==='portrait_columns'){$('graphicX').value=.5;$('graphicY').value=.5;$('graphicWidth').value=.82}visibleRows()};
 }
 export function syncGraphicInspector(c,locked,project){
  const panel=$('motionCard');if(!panel)return;
- const graphics=(project?.clips||[]).filter(x=>x.track==='Graphics').sort((a,b)=>a.start-b.start||(a.graphic?.layer||0)-(b.graphic?.layer||0));
+ const graphics=(project?.clips||[]).filter(x=>x.track==='Graphics').sort((a,b)=>a.start-b.start||layer(a)-layer(b));
  const picker=$('graphicLayerClip'),pickerField=$('graphicLayerField');
  pickerField.hidden=c?.track!=='Graphics'||graphics.length<2;picker.disabled=locked||pickerField.hidden;
- picker.replaceChildren(...graphics.map(x=>new Option(`${x.text||'Graphic'} · L${x.graphic?.layer||0} · ${x.start.toFixed(2)}s`,x.id)));
+ picker.replaceChildren(...graphics.map(x=>new Option(`${x.text||'Graphic'} · L${layer(x)} · ${x.start.toFixed(2)}s`,x.id)));
  picker.value=c?.id||'';
  const g=c?.track==='Graphics'?c.graphic:null;
  panel.hidden=!g;for(const el of panel.querySelectorAll('input,select'))el.disabled=locked||!g;
  if(!g){selectedId=null;return}
  if(selectedId!==c.id){selectedId=c.id;panel.open=true;}
- for(const [id,v]of Object.entries({graphicKind:g.kind,graphicSubtitle:g.subtitle,graphicUnit:g.unit,graphicCount:String(Math.max(2,g.items.length)),graphicTheme:g.theme,graphicX:g.anchor_x,graphicY:g.anchor_y,graphicWidth:g.width,graphicLayer:g.layer,graphicEntry:g.entry_frames,graphicEase:g.entry_ease}))$(id).value=v;
+ for(const [id,v]of Object.entries({graphicKind:g.kind,graphicLayout:g.layout||'horizontal',graphicSource:g.source||'',graphicSubtitle:g.subtitle,graphicUnit:g.unit,graphicCount:String(Math.max(2,g.items.length)),graphicTheme:g.theme,graphicX:g.anchor_x,graphicY:g.anchor_y,graphicWidth:g.width,graphicLayer:g.layer,graphicEntry:g.entry_frames,graphicEase:g.entry_ease}))$(id).value=v;
  for(let i=0;i<4;i++){
   $('graphicLabel'+i).value=g.items[i]?.label||`Item ${i+1}`;
   $('graphicValue'+i).value=g.items[i]?.value??0;
  }
  visibleRows();
+ const hint=$('graphicPortraitHint');hint.hidden=g.layout!=='portrait_columns';
+ if(!hint.hidden){const ctx=document.createElement('canvas').getContext('2d'),l=portraitLayout(ctx,c,g);hint.textContent=l.legible?'Portrait column labels fit at 28 logical px or larger. Base position and source text remain editable.':'Portrait text below 28 logical px. Shorten labels/source, increase base width, or reduce number of columns before export.'}
 }
 export function readGraphic(title){
- const kind=$('graphicKind').value,count=kind==='metric'?1:Number($('graphicCount').value),items=[];
+ const kind=$('graphicKind').value,count=kind==='metric'?1:Number($('graphicCount').value),items=[],layout=kind==='comparison'?$('graphicLayout').value:'horizontal';
  for(let i=0;i<count;i++)items.push({label:$('graphicLabel'+i).value.trim(),value:$('graphicValue'+i).valueAsNumber});
- return validateGraphic({kind,items,subtitle:$('graphicSubtitle').value.trim(),unit:$('graphicUnit').value.trim(),
+ return validateGraphic({kind,items,...(layout==='portrait_columns'?{layout,source:$('graphicSource').value.trim()}:{}),subtitle:$('graphicSubtitle').value.trim(),unit:$('graphicUnit').value.trim(),
    theme:$('graphicTheme').value,anchor_x:$('graphicX').valueAsNumber,anchor_y:$('graphicY').valueAsNumber,width:$('graphicWidth').valueAsNumber,
    layer:$('graphicLayer').valueAsNumber,entry_frames:$('graphicEntry').valueAsNumber,entry_ease:$('graphicEase').value},title);
 }

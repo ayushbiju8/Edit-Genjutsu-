@@ -12,6 +12,18 @@ pub enum GraphicKind {
 }
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum GraphicLayout {
+    #[default]
+    Horizontal,
+    PortraitColumns,
+}
+impl GraphicLayout {
+    fn is_horizontal(value: &Self) -> bool {
+        *value == Self::Horizontal
+    }
+}
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum GraphicTheme {
     #[default]
     Ink,
@@ -48,6 +60,11 @@ fn entry() -> u32 {
 #[serde(deny_unknown_fields)]
 pub struct GraphicSpec {
     pub kind: GraphicKind,
+    #[serde(default, skip_serializing_if = "GraphicLayout::is_horizontal")]
+    pub layout: GraphicLayout,
+    /// User-supplied attribution text, not a verified citation or fetched source.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
     pub items: Vec<GraphicItem>,
     #[serde(default)]
     pub subtitle: String,
@@ -99,6 +116,7 @@ impl GraphicSpec {
     pub fn design_height(&self) -> f64 {
         match self.kind {
             GraphicKind::Metric => 304.,
+            GraphicKind::Comparison if self.layout == GraphicLayout::PortraitColumns => 1180.,
             GraphicKind::Comparison => 150. + self.items.len() as f64 * 64.,
         }
     }
@@ -108,6 +126,16 @@ impl GraphicSpec {
             GraphicKind::Comparison => (2..=4).contains(&self.items.len()),
         } {
             return Err("A metric needs one row; comparison needs two to four rows".into());
+        }
+        if self.layout == GraphicLayout::PortraitColumns && self.kind != GraphicKind::Comparison {
+            return Err("Portrait columns require a comparison card".into());
+        }
+        if !text_ok(&self.source, 84, false)
+            || (self.layout == GraphicLayout::Horizontal && !self.source.is_empty())
+        {
+            return Err(
+                "Source text (max 84 characters) belongs to portrait comparison cards".into(),
+            );
         }
         let mut labels = HashSet::new();
         if self.items.iter().any(|x| {
@@ -129,7 +157,12 @@ impl GraphicSpec {
         let w = self.width;
         let h = self.design_height() * w * 1080. / 760. / 1920.;
         if !w.is_finite()
-            || !(0.48..=0.86).contains(&w)
+            || !(if self.layout == GraphicLayout::PortraitColumns {
+                0.72..=0.86
+            } else {
+                0.48..=0.86
+            })
+            .contains(&w)
             || !self.anchor_x.is_finite()
             || !self.anchor_y.is_finite()
             || self.anchor_x - w / 2. < 0.035
@@ -167,6 +200,16 @@ impl GraphicPlan {
         {
             return Err(
                 "A graphic value was not explicitly supplied in the brief; no edit applied".into(),
+            );
+        }
+        if !self.spec.source.is_empty()
+            && !brief
+                .to_lowercase()
+                .contains(&self.spec.source.to_lowercase())
+        {
+            return Err(
+                "Graphic source text was not explicitly supplied in the brief; no edit applied"
+                    .into(),
             );
         }
         let unit = self.spec.unit.to_lowercase();
@@ -265,6 +308,48 @@ mod tests {
             brief_values("A 1,000.25 and -20 and 12.5."),
             vec![1000.25, 12.5]
         );
+    }
+    #[test]
+    fn portrait_comparison_schema_and_source_grounding() {
+        let old = plan();
+        assert!(
+            !serde_json::to_value(&old.spec)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("layout")
+        );
+        assert_eq!(old.spec.design_height(), 278.);
+        let mut p = old.clone();
+        p.spec.layout = GraphicLayout::PortraitColumns;
+        p.spec.source = "Original supplied table".into();
+        p.spec.anchor_y = 0.5;
+        p.spec.width = 0.82;
+        assert_eq!(p.spec.design_height(), 1180.);
+        assert!(
+            p.validate_brief("Test A: 35.5%, Test B: 75%. Original supplied table")
+                .is_ok()
+        );
+        assert!(p.validate_brief("Test A: 35.5%, Test B: 75%.").is_err());
+        let serialized = serde_json::to_value(&p).unwrap();
+        assert_eq!(serialized["spec"]["layout"], "portrait_columns");
+        assert_eq!(
+            serde_json::from_value::<GraphicPlan>(serialized).unwrap(),
+            p
+        );
+        let mut q = p.clone();
+        q.spec.width = 0.65;
+        assert!(q.validate().is_err());
+        q = p.clone();
+        q.spec.anchor_y = 0.85;
+        assert!(q.validate().is_err());
+        q = p.clone();
+        q.spec.kind = GraphicKind::Metric;
+        q.spec.items.truncate(1);
+        assert!(q.validate().is_err());
+        q = p.clone();
+        q.spec.layout = GraphicLayout::Horizontal;
+        assert!(q.validate().is_err());
     }
     #[test]
     fn clip_roundtrip_track_and_split_preserve_graphic() {

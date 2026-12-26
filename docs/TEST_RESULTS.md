@@ -143,3 +143,18 @@ No new runtime framework was introduced. The original horizontal data-card and l
 | Static package | x86_64 musl ELF 7,420,432 B with no dynamic NEEDED entries; pre-documentation archive 3,407,690 B, launch 0.069 s without Cargo on PATH, 12 editable clips. System browser and FFmpeg/ffprobe remain required. |
 
 Visual inspection of the original local presets was useful engineering evidence, not a comparative benchmark. Native clean presentation removes automatic decoration; actual user-directed motion-design output still depends on the source diversity, factual visual explanation, composition, pacing and model/planner behavior. No commercial-product parity, fully autonomous professional production, real-account performance or physical laptop speed is claimed.
+
+## v0.9 native creative diagnostics, diagrams and portrait comparison cards
+
+The release extends the existing Rust data model and Canvas renderer, without importing another editing framework. Creative review is an advisory measurement of scheduled content and sampled decoded motion; it is not an aesthetic quality score, a factual/relevance assessment, or a guarantee of audience engagement.
+
+| Check | Actual evidence |
+|---|---|
+| Native test suite | 61 optimized Rust and 44 JavaScript tests passed on final runtime; earlier independent package suite on prefinal runtime reported 109 granular PASS and zero FAIL, one deliberate non-repeat of a live upstream source query. |
+| Repeated versus varied exports | Two native 120-frame exports. Repeated sequence: one still, 100% dominance, 4 s scheduled unanimated hold, 1/4 distinct midpoint signatures, sampled decoded median change 0, low-change span 3.5 s. Varied sequence: three distinct imports, three switches, 25% scheduled base video, 50% dominant still, 3/4 signatures, decoded median grayscale change 4.788/255, mean 29.291/255, low-change span 0.5 s. Actual export report and QA events, readback, UI panel, nonmutation and project-switch isolation verified. Sparse 2 Hz samples can miss brief transitions. |
+| Editable native diagrams | Native typed rect/ellipse/line/arrow/label elements, bounded geometry and reveal, actual layer/selection/GUI editing, invalid-state atomic rejection, keyframes, split, undo/reload. Final embedded actual 60-frame decoded output and mixed native portrait/diagram 90-frame output verified. Mixed fixture changed geometry between otherwise similar scenes; creative review measured 2/3 signatures and no imported base media. |
+| Diagram label legibility | Actual narrow box and small animated scale strict export rejections; positive 24px nominal label scaled 1.5× = 36 logical px accepted, invisible tiny label does not block. Actual 30-frame decoded text output, no JS or network errors. Final embedded suite plus static package label test passed. |
+| Portrait chart | Native supply-only source/labels and values, zero baseline, actual 0/half/full reveal, save/reload and minimum size refusal. Decoded 20,000/40,000 bars measured 217/434 pixels (2:1), all 60 GUI/CLI decoded MD5s identical. Independent native package and static package tests passed. |
+| Package | Static x86-64 musl final runtime 7,809,552 bytes, no dynamic NEEDED libraries. Pre-documentation archive 3,521,731 bytes, extracted and launched without Cargo in 0.015 s, generated 12 editable clips. System browser/FFmpeg remain required. |
+
+Diagram labels and chart source strings are supplied content and must not be treated as verified facts by the editor. The diagram authoring surface is native and editable; this version does not claim an unbounded model can create arbitrary engineering drawings. The proof cases are original controlled fixtures, not live-provider benchmark comparisons.

@@ -41,6 +41,8 @@ pub struct Clip {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graphic: Option<GraphicSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagram: Option<crate::diagram::DiagramSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typography: Option<crate::typography::Typography>,
     #[serde(default = "default_layout")]
     pub layout: String,
@@ -129,6 +131,7 @@ impl Clip {
             transition: SceneTransition::default(),
             presentation: ScenePresentation::Legacy,
             graphic: None,
+            diagram: None,
             typography: None,
             layout: default_layout(),
             source_in: 0.,
@@ -260,6 +263,16 @@ impl Project {
                 return Err(
                     "A Motion card owns its typography; choose either card or custom text".into(),
                 );
+            }
+            if let Some(diagram) = &c.diagram {
+                if c.track != "Graphics"
+                    || !c.asset_id.is_empty()
+                    || c.graphic.is_some()
+                    || c.typography.is_some()
+                {
+                    return Err("Diagram requires a separate Graphics clip without media, Motion card or typography".into());
+                }
+                diagram.validate()?;
             }
             if let Some(graphic) = &c.graphic {
                 if c.track != "Graphics"
