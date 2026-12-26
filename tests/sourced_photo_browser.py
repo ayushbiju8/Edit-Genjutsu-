@@ -143,6 +143,24 @@ def main():
                 assert not tr(p,"Voice") and not tr(p,"Captions"),p["clips"]
                 assert all(any(k["property"]=="scale" for k in c["keyframes"]) for c in media),media
                 print("scoped media:",[(c["asset_id"],c["start"],c["duration"],c["motion"]) for c in media],"text:",text,flush=True)
+                # Native default matte is editable per image; changing the
+                # checkbox must be reversible without changing the timeline.
+                assert all(c["effects"].get("ambient") and c["effects"]["fit"]=="contain" for c in media),media
+                first=media[0]
+                page.locator(f'.clip[data-id="{first["id"]}"]').click()
+                if not page.locator("#effectAmbient").is_visible():
+                    page.locator("#mediaEffects summary").click()
+                checkbox=page.locator("#effectAmbient")
+                assert checkbox.is_visible() and checkbox.is_enabled() and checkbox.is_checked()
+                rev=state()["revision"]
+                checkbox.uncheck();page.locator("#apply").click()
+                changed=wait_done(page,rev)["project"]
+                assert not next(c for c in changed["clips"] if c["id"]==first["id"])["effects"].get("ambient",False)
+                assert all(c["effects"].get("ambient") for c in tr(changed,"Media") if c["id"]!=first["id"])
+                rev=state()["revision"];page.locator("#undo").click()
+                restored=wait_done(page,rev)["project"]
+                assert restored["clips"]==p["clips"],restored
+                print("default ambient checkbox toggle and exact undo PASS",flush=True)
                 page.locator("#exportQuality").select_option("720p");page.locator("#export").click()
                 page.wait_for_function("!document.querySelector('#resultLink').hidden",timeout=600000)
                 mp4=DATA/page.locator("#resultLink").get_attribute("href").lstrip("/")
