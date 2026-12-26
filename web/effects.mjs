@@ -2,7 +2,7 @@
 import {motion,LINEAR,clamp,frameContains} from './motion.mjs';
 import {mediaGeometry} from './presentation.mjs';
 export const DEFAULT_EFFECTS=Object.freeze({
-  layer:0,fit:'cover',frame:true,brightness:1,contrast:1,saturation:1,blur:0
+  layer:0,fit:'cover',frame:true,brightness:1,contrast:1,saturation:1,blur:0,ambient:false
 });
 export const effectsOf=c=>({...DEFAULT_EFFECTS,...c?.effects});
 export function mediaLayers(clips,t){
@@ -25,6 +25,41 @@ export function filterString(e,canvasWidth=1080,logicalWidth=1080){
  if(e.blur>0)filters.push(`blur(${e.blur*canvasWidth/logicalWidth}px)`);
  return filters.join(' ')||'none';
 }
+// Each immutable decoded still owns at most one 96-pixel-long cached matte.
+// Replacing/releasing the image releases the cache; videos never enter it.
+// Blur is paid once at tiny resolution, not per preview/export frame.
+const ambientCache=new WeakMap();
+function ambientMatte(image,width,height){
+ const scale=96/Math.max(width,height),w=Math.max(1,Math.round(width*scale)),h=Math.max(1,Math.round(height*scale));
+ const prior=ambientCache.get(image);
+ if(prior?.width===w&&prior.height===h)return prior;
+ const canvas=document.createElement('canvas');canvas.width=w;canvas.height=h;
+ const ctx=canvas.getContext('2d',{alpha:false});
+ ctx.fillStyle='#151820';ctx.fillRect(0,0,w,h);
+ // Overscan the low-resolution draw so the blur never exposes a black seam.
+ const z=1.45,sw=image.naturalWidth,sh=image.naturalHeight;
+ ctx.save();
+ ctx.translate(w/2,h/2);
+ if('filter' in ctx)ctx.filter='blur(7px) brightness(0.50) saturate(0.65)';
+ ctx.drawImage(image,...fitRect(sw,sh,'cover',w*z,h*z));
+ ctx.restore();
+ ctx.fillStyle='rgba(14,17,24,0.23)';ctx.fillRect(0,0,w,h);
+ ambientCache.set(image,canvas);return canvas;
+}
+function drawAmbientBars(ctx,image,g,foreground){
+ // Draw only the uncovered area, never an underlay beneath the foreground.
+ // This preserves exact sharp pixels, including transparency and opacity fades
+ // when a second media layer overlaps; it is a matte, not another media clip.
+ const [x,y,w,h]=foreground;
+ if(w>=g.width-.01&&h>=g.height-.01)return;
+ ctx.save();
+ try{
+  ctx.beginPath();ctx.rect(-g.width/2,-g.height/2,g.width,g.height);
+  ctx.rect(x,y,w,h);ctx.clip('evenodd');
+  ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality='high';
+  ctx.drawImage(ambientMatte(image,g.width,g.height),-g.width/2,-g.height/2,g.width,g.height);
+ }finally{ctx.restore()}
+}
 export function drawSource(ctx,loaded,clip,t,fps,spec,accent,canvasWidth){
  const m=motion(clip,t,fps),e=effectsOf(clip),g=mediaGeometry(spec,clip);
  ctx.save();
@@ -42,12 +77,15 @@ export function drawSource(ctx,loaded,clip,t,fps,spec,accent,canvasWidth){
   const w=loaded.videoWidth||loaded.naturalWidth,h=loaded.videoHeight||loaded.naturalHeight;
   if(!w||!h)return;
   ctx.beginPath();ctx.rect(-g.width/2,-g.height/2,g.width,g.height);ctx.clip();
+  const foreground=fitRect(w,h,e.fit,g.width,g.height);
+  if(e.ambient&&e.fit==='contain'&&spec.fullBleed&&!e.inset&&loaded.naturalWidth&&!loaded.videoWidth)
+   drawAmbientBars(ctx,loaded,g,foreground);
   const filter=filterString(e,canvasWidth,spec.canvasW||1080);
   if(filter!=='none'){
    if(!('filter' in ctx))throw Error('This browser does not support Canvas media filters');
    ctx.filter=filter;
   }
-  ctx.drawImage(loaded,...fitRect(w,h,e.fit,g.width,g.height));
+  ctx.drawImage(loaded,...foreground);
  }finally{ctx.restore()}
 }
 export function fadeKeys(clip,kind,frames,fps){
@@ -85,6 +123,9 @@ export function installMediaEffectsInspector(onFade,onSelect){
  }
  const fit=document.createElement('select');fit.id='effectFit';for(const [v,name]of [['cover','Cover / crop'],['contain','Contain / full source']]){const o=new Option(name,v);fit.append(o)}labeled(panel,'Source fit',fit);
  const frame=document.createElement('input');frame.type='checkbox';frame.id='effectFrame';labeled(panel,'Accent border',frame);
+ const ambient=document.createElement('input');ambient.type='checkbox';ambient.id='effectAmbient';labeled(panel,'Soft photo backdrop',ambient);
+ ambient.title='Fill empty bars with a dim blurred copy of the still photo (full-bleed contain only).';
+ fit.addEventListener('change',()=>{ambient.disabled=ambient.dataset.available!=='true'||fit.value!=='contain';if(fit.value!=='contain')ambient.checked=false});
  const help=document.createElement('small');help.textContent='Higher layers draw above lower ones. Fit and colour affect media; accent border is legacy/framed only.';help.className='effect-help';help.id='effectHelp';panel.append(help);
  const fade=document.createElement('details');fade.id='fadeEffects';fade.hidden=true;const ftitle=document.createElement('summary');ftitle.textContent='Opacity fade preset';fade.append(ftitle);
  const mode=document.createElement('select');mode.id='effectFade';for(const [v,name]of [['in','Fade in'],['out','Fade out'],['both','Fade in + out']])mode.append(new Option(name,v));labeled(fade,'Preset',mode);
@@ -108,6 +149,10 @@ export function syncMediaEffectsInspector(c,locked,project){
  const e=effectsOf(c),inset=!!e.inset;$('effectHelp').textContent=inset?'Full-source inset preserves the complete user-provided screenshot/video. Fit and color filters are locked; native position/scale keys remain editable.':'Higher layers draw above lower ones. Fit and colour affect media; accent border is legacy/framed only.';
  const fields=[['effectLayer','layer'],['effectBrightness','brightness'],['effectContrast','contrast'],['effectSaturation','saturation'],['effectBlur','blur'],['effectFit','fit']];
  for(const [id,key]of fields){$(id).value=e[key];$(id).disabled=locked||!media||(key!=='layer'&&!c?.asset_id)||(inset&&key!=='layer')}
+ const ambient=$('effectAmbient'),still=media&&project?.assets.find(a=>a.id===c.asset_id)?.kind==='image'&&!inset;
+ ambient.parentElement.hidden=!still;
+ ambient.dataset.available=String(!!still&&!locked);
+ ambient.checked=!!e.ambient&&e.fit==='contain';ambient.disabled=!still||locked||e.fit!=='contain';
  $('effectFrame').checked=e.frame;$('effectFrame').disabled=locked||!media||!c?.asset_id||inset;
  for(const id of ['effectFade','effectFadeFrames','effectFadeApply'])$(id).disabled=locked||!visual;
 }
@@ -122,6 +167,7 @@ export function readMediaEffects(c){
  if(!Number.isInteger(e.layer))throw Error('Layer order must be an integer');
  if(c.asset_id){
   e.fit=$('effectFit').value;e.frame=$('effectFrame').checked;
+  e.ambient=$('effectAmbient').dataset.available==='true'&&e.fit==='contain'&&$('effectAmbient').checked;
   e.brightness=number('effectBrightness',0,2);e.contrast=number('effectContrast',0,2);
   e.saturation=number('effectSaturation',0,2);e.blur=number('effectBlur',0,20);
  }

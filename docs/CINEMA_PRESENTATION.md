@@ -83,3 +83,15 @@ film-level artistry, semantic cropping, 3D generation or arbitrary effect graphs
   actual 60-frame 720p export and decoded source-color edges at first/last
   clean frames; it also runs a local mock model and native Cinema planner.
   No online provider or protected footage is required.
+
+### Soft still-photo backdrop
+For a Media clip using full-bleed **Contain / full source** (and no
+explicit inset), `effects.ambient: true` fills the unused bars with a dim,
+softly blurred source-derived matte. The Inspector exposes **Soft photo
+backdrop** for still images and disables it for cover fit. The saved default
+is off; existing projects, cover, inset, and video clips are unchanged.
+The original sharp foreground is not filtered by the backdrop; the matte only
+fills the bars, respects the clip opacity/geometry, and introduces no
+extra media layer. One low-resolution Canvas per decoded image (96 pixels on its
+longest side) is weakly cached and reused in preview and export. No model,
+separate asset, new network request, or per-frame blur is required.

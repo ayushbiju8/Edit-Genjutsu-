@@ -1883,6 +1883,7 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
             && let Some(mode) = local_fit_override
         {
             c.effects.fit = mode.into();
+            if mode == "cover" { c.effects.ambient = false; }
             fit_note = format!("; explicit local {mode} fit request");
         } else if c.effects.fit == "cover" && s.creative.presentation.is_legacy() {
             if let Some((hint, basis)) = usable

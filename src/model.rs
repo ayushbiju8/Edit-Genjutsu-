@@ -728,6 +728,7 @@ pub fn scoped_photo_plan(brief:&str,duration:f64,photo_count:usize)->Plan{
         };
         creative.effects.fit="contain".into();
         creative.effects.frame=false;
+        creative.effects.ambient=true;
         Scene{headline:if k==0{title.clone()}else{String::new()},detail:String::new(),creative}
     }).collect();
     Plan{title,scenes}
@@ -856,6 +857,7 @@ mod tests {
                     assert_eq!(s.creative.presentation,ScenePresentation::Clean);
                     assert_eq!(s.creative.effects.fit,"contain");
                     assert!(!s.creative.effects.frame);
+                    assert!(s.creative.effects.ambient);
                     s.creative.validate(n).unwrap();
                 }
                 let total=(duration*30.)as u32;

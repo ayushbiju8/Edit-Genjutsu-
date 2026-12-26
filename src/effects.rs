@@ -42,9 +42,13 @@ pub struct MediaEffects {
     pub saturation: f64,
     /// Blur in 1080-wide logical composition pixels.
     pub blur: f64,
+    /// Source-derived, softly blurred matte for full-bleed contained stills.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ambient: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inset: Option<MediaInset>,
 }
+fn is_false(v: &bool) -> bool { !*v }
 impl Default for MediaEffects {
     fn default() -> Self {
         Self {
@@ -55,6 +59,7 @@ impl Default for MediaEffects {
             contrast: 1.,
             saturation: 1.,
             blur: 0.,
+            ambient: false,
             inset: None,
         }
     }
@@ -100,6 +105,11 @@ mod tests {
         assert_eq!(effects.brightness, 1.);
         assert_eq!(effects.saturation, 0.5);
         assert!(effects.frame);
+        assert!(!effects.ambient);
+        assert!(serde_json::to_value(&effects).unwrap().get("ambient").is_none());
+        let ambient: MediaEffects = serde_json::from_str(r#"{"fit":"contain","ambient":true}"#).unwrap();
+        assert!(ambient.ambient && ambient.validate().is_ok());
+        assert_eq!(serde_json::to_value(&ambient).unwrap()["ambient"], true);
         assert!(effects.validate().is_ok());
         assert!(serde_json::from_str::<MediaEffects>(r#"{"typo":2}"#).is_err());
     }

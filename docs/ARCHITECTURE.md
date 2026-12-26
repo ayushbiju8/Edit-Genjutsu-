@@ -39,3 +39,24 @@ The optional local setup verifies pinned model/tokenizer and dependency files, w
 For Highlights, each separated pair of chronological selected source segments may use a bounded unused **incoming** source handle. The nominal scene cut and selected core intervals are unchanged. The incoming editable Media clip starts earlier by the handle length, extends its duration by the same number of frames, and carries real ease-in opacity keys; the outgoing moving Media layer remains intact until the scene cut. Both layers use their respective advancing original source timestamps during the overlap. This is actual moving-image composition, not the existing opposite-boundary-frame held wipe/reveal mode. Source intervals still do not overlap in the original footage, but the two clips deliberately overlap in the timeline. The identical incoming Voice handle and matched outgoing fade-out/incoming fade-in produce a linear original-audio crossfade. No additional audio source, invented content, or output-duration increase is introduced.
 
 For birthday, memories, gentle and similar prompts the target is about 0.42 s (13 frames at 30 fps); fast requests use about 0.24 s, other Highlights about 0.32 s. The handle is limited by actual skipped source and a quarter of both neighboring core scenes. If fewer than three frames remain, or a prompt explicitly requests no transitions/hard cuts/uncut footage, retain a direct cut and short click-prevention audio fades. Model and timeline validation and the single atomic Undo still apply; transitions are editable via existing Media/Voice fields.
+
+## v0.18 — scoped photo montage quality
+
+Explicit public-topic Commons search still uses the existing bounded,
+license-revalidated import path. Search results retain upstream order;
+a local lexical rank recommends up to three real candidate IDs while
+penalizing similar filename/title tokens and excluding exact SHA-1
+duplicates. User selection remains editable. This is metadata ranking,
+not scene-level image recognition or factual research.
+
+The local all-photo scoped path assigns exact asset aliases, exhausts the
+selected inventory before non-adjacent reuse, and uses a single continuous
+scene for one image. Clean presentation avoids placeholder captions and
+slogans; the user's explicit topic supplies the editable opening title.
+Gentle, bounded scale keys preserve the source with contain fit by default.
+An optional source-derived dim ambient backdrop uses the same Canvas media
+renderer, a 96-pixel cached still per decoded image and bar-only clipping;
+it does not modify the foreground or add a second Media clip. Explicit
+cover fit, insets, legacy compositions and video do not use the matte.
+Existing ordinary unscoped and mixed/video/model-provider planning remain
+unchanged. Source attribution continues in the export's credits sidecar.
