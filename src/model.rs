@@ -1,5 +1,7 @@
 use crate::effects::MediaEffects;
+use crate::graphics::{GraphicPlan, GraphicSpec, title_valid};
 use crate::keyframes::{self, Keyframe, Property};
+use crate::presentation::ScenePresentation;
 use crate::transitions::SceneTransition;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -34,6 +36,12 @@ pub struct Clip {
     pub effects: MediaEffects,
     #[serde(default)]
     pub transition: SceneTransition,
+    #[serde(default, skip_serializing_if = "ScenePresentation::is_legacy")]
+    pub presentation: ScenePresentation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphic: Option<GraphicSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typography: Option<crate::typography::Typography>,
     #[serde(default = "default_layout")]
     pub layout: String,
     #[serde(default)]
@@ -119,6 +127,9 @@ impl Clip {
             motion: "rise".into(),
             effects: MediaEffects::default(),
             transition: SceneTransition::default(),
+            presentation: ScenePresentation::Legacy,
+            graphic: None,
+            typography: None,
             layout: default_layout(),
             source_in: 0.,
             volume: 1.,
@@ -244,6 +255,28 @@ impl Project {
                 return Err("Invalid clip properties or time range".into());
             }
             c.transition.validate(c.track == "Scenes")?;
+            c.presentation.validate(c.track == "Scenes")?;
+            if c.graphic.is_some() && c.typography.is_some() {
+                return Err(
+                    "A Motion card owns its typography; choose either card or custom text".into(),
+                );
+            }
+            if let Some(graphic) = &c.graphic {
+                if c.track != "Graphics"
+                    || !c.asset_id.is_empty()
+                    || !title_valid(&c.text)
+                    || !valid_color(&c.color)
+                {
+                    return Err("Motion card requires a Graphics clip, valid title/accent and no media asset".into());
+                }
+                graphic.validate()?;
+            }
+            if let Some(t) = &c.typography {
+                if !["Scenes", "Graphics", "Captions"].contains(&c.track.as_str()) {
+                    return Err("Typography requires Scenes, Graphics or Captions".into());
+                }
+                t.validate()?;
+            }
             c.effects.validate()?;
             if c.track != "Media" && c.effects != MediaEffects::default() {
                 return Err("Media effects require a Media clip".into());
@@ -384,6 +417,12 @@ pub struct Creative {
     pub sticker: String,
     pub effects: MediaEffects,
     pub transition: SceneTransition,
+    #[serde(default, skip_serializing_if = "ScenePresentation::is_legacy")]
+    pub presentation: ScenePresentation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphic: Option<GraphicPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typography: Option<crate::typography::Typography>,
 }
 impl Default for Creative {
     fn default() -> Self {
@@ -397,6 +436,9 @@ impl Default for Creative {
             sticker: String::new(),
             effects: MediaEffects::default(),
             transition: SceneTransition::default(),
+            presentation: ScenePresentation::Legacy,
+            graphic: None,
+            typography: None,
         }
     }
 }
@@ -419,6 +461,12 @@ pub fn valid_color(value: &str) -> bool {
 impl Creative {
     pub fn validate(&self, visuals: usize) -> Result<(), String> {
         self.transition.validate(true)?;
+        if let Some(g) = &self.graphic {
+            g.validate()?;
+        }
+        if let Some(t) = &self.typography {
+            t.validate()?;
+        }
         self.effects.validate()?;
         let visual_ok = self.visual == "auto"
             || SHAPES.contains(&self.visual.as_str())
@@ -505,11 +553,36 @@ pub fn match_visual(scene: &Scene, assets: &[Asset], fallback: usize) -> Option<
     Some(best.1)
 }
 pub fn rule_plan(brief: &str) -> Plan {
-    let segments: Vec<&str> = brief
-        .split(['.', '!', '?', '\n', ';'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+    rule_plan_with_defaults(brief, false)
+}
+/// Local footage-first planning does not add generic stamps or placeholder
+/// captions, and avoids repeating a supplied sentence already shown in full.
+pub fn rule_plan_for_cinema(brief: &str) -> Plan {
+    rule_plan_with_defaults(brief, true)
+}
+fn rule_plan_with_defaults(brief: &str, footage_first: bool) -> Plan {
+    // A period inside a numeric token is not a sentence boundary. The
+    // deterministic local planner must not turn 35.5% into 35 and 5%.
+    let bytes = brief.as_bytes();
+    let mut start = 0;
+    let mut segments = Vec::new();
+    for (i, ch) in brief.char_indices() {
+        let decimal = ch == '.'
+            && i > 0
+            && bytes[i - 1].is_ascii_digit()
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_digit);
+        if matches!(ch, '.' | '!' | '?' | '\n' | ';') && !decimal {
+            let part = brief[start..i].trim();
+            if !part.is_empty() {
+                segments.push(part);
+            }
+            start = i + ch.len_utf8();
+        }
+    }
+    let tail = brief[start..].trim();
+    if !tail.is_empty() {
+        segments.push(tail);
+    }
     let words: Vec<&str> = brief.split_whitespace().collect();
     let mut scenes = vec![];
     if segments.len() >= 3 {
@@ -541,14 +614,40 @@ pub fn rule_plan(brief: &str) -> Plan {
             })
         }
     }
+    // Cinema uses the local descriptive headlines as its visible editorial
+    // titles. Keep details not already represented by those titles, but do
+    // not add boilerplate overlays. This is only the local rule planner;
+    // provider-authored graphics and details are never rewritten here.
+    let fallback = segments.len() < 3;
+    let fallback_topic = scenes
+        .first()
+        .map(|s| s.headline.chars().take(80).collect::<String>())
+        .unwrap_or_default();
     // Rules provide restrained variation without pretending to be a model.
     for (k, scene) in scenes.iter_mut().enumerate() {
         scene.headline = scene.headline.chars().take(80).collect();
+        if footage_first {
+            let duplicate = scene
+                .detail
+                .split_whitespace()
+                .eq(scene.headline.split_whitespace());
+            let redundant_fallback = fallback
+                && (k != 1
+                    || scene
+                        .detail
+                        .split_whitespace()
+                        .eq(fallback_topic.split_whitespace()));
+            if duplicate || redundant_fallback {
+                scene.detail.clear();
+            }
+        }
         scene.creative.layout = ["editorial", "hero", "poster"][k % 3].into();
         scene.creative.theme = if k % 2 == 0 { "paper" } else { "ink" }.into();
         scene.creative.accent = ["#b5ec43", "#ff9d73", "#e9c457", "#a58efa"][k % 4].into();
         scene.creative.motion = ["drift", "rise", "pop"][k % 3].into();
-        scene.creative.sticker = ["INTRO", "FOCUS", "TAKEAWAY", "DETAIL", "NEXT"][k % 5].into();
+        if !footage_first {
+            scene.creative.sticker = ["INTRO", "FOCUS", "TAKEAWAY", "DETAIL", "NEXT"][k % 5].into();
+        }
     }
     Plan {
         title: scenes
@@ -561,6 +660,57 @@ pub fn rule_plan(brief: &str) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_cinema_omits_only_redundant_rule_overlays() {
+        let brief = "First original fixture. Second beat. End.";
+        let cinema = rule_plan_for_cinema(brief);
+        assert!(
+            cinema
+                .scenes
+                .iter()
+                .all(|s| s.detail.is_empty() && s.creative.sticker.is_empty())
+        );
+        let classic = rule_plan(brief);
+        assert_eq!(classic.scenes[0].creative.sticker, "INTRO");
+        assert_eq!(classic.scenes[1].detail, "Second beat");
+        let facts = "A deliberately longer supplied sentence has detail beyond the headline. Second beat. End.";
+        let cinema = rule_plan_for_cinema(facts);
+        assert_eq!(
+            cinema.scenes[0].detail,
+            "A deliberately longer supplied sentence has detail beyond the headline"
+        );
+        assert!(cinema.scenes[1].detail.is_empty());
+        let short = rule_plan_for_cinema("A quiet observatory.");
+        assert!(
+            short
+                .scenes
+                .iter()
+                .all(|s| s.detail.is_empty() && s.creative.sticker.is_empty())
+        );
+        let long = "A longer premise with an extra important detail to preserve";
+        let cinema = rule_plan_for_cinema(long);
+        assert_eq!(cinema.scenes[1].detail, long);
+        assert!(
+            cinema
+                .scenes
+                .iter()
+                .enumerate()
+                .all(|(k, s)| k == 1 || s.detail.is_empty())
+        );
+        assert_eq!(
+            rule_plan("A quiet observatory").scenes[0].detail,
+            "Start with the big idea"
+        );
+    }
+    #[test]
+    fn local_scene_split_preserves_decimal_facts() {
+        let p =
+            rule_plan("Fixture A is 35.5%. Fixture B is 75%. These are supplied synthetic facts.");
+        assert_eq!(p.scenes.len(), 3);
+        assert_eq!(p.scenes[0].detail, "Fixture A is 35.5%");
+        assert_eq!(p.scenes[1].detail, "Fixture B is 75%");
+        assert!(p.scenes[0].headline.contains("35.5%"));
+    }
     #[test]
     fn media_effects_are_validated_and_survive_split() {
         let mut clip = Clip::new("Media", 0., 2., "");

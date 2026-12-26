@@ -1,5 +1,6 @@
 // Local compositor tools shared by preview and exported frame rendering.
 import {motion,LINEAR,clamp,frameContains} from './motion.mjs';
+import {mediaGeometry} from './presentation.mjs';
 export const DEFAULT_EFFECTS=Object.freeze({
   layer:0,fit:'cover',frame:true,brightness:1,contrast:1,saturation:1,blur:0
 });
@@ -25,14 +26,14 @@ export function filterString(e,canvasWidth=1080){
  return filters.join(' ')||'none';
 }
 export function drawSource(ctx,loaded,clip,t,fps,spec,accent,canvasWidth){
- const m=motion(clip,t,fps),e=effectsOf(clip);
+ const m=motion(clip,t,fps),e=effectsOf(clip),g=mediaGeometry(spec);
  ctx.save();
  try{
-  ctx.translate(540+m.x,spec.mediaY+m.y);
-  ctx.scale(m.s*spec.mediaScale,m.s*spec.mediaScale);
+  ctx.translate(g.x+m.x,g.y+m.y);
+  ctx.scale(m.s*g.scale,m.s*g.scale);
   ctx.globalAlpha=m.alpha;
-  ctx.rotate(-.035+m.rotation);
-  if(e.frame){
+  ctx.rotate(g.tilt+m.rotation);
+  if(e.frame&&g.frame){
    // Only the frame, not an opaque backing under the image. This preserves
    // alpha blending when a partially transparent media layer overlaps another.
    ctx.fillStyle=clip.color||accent;
@@ -40,13 +41,13 @@ export function drawSource(ctx,loaded,clip,t,fps,spec,accent,canvasWidth){
   }
   const w=loaded.videoWidth||loaded.naturalWidth,h=loaded.videoHeight||loaded.naturalHeight;
   if(!w||!h)return;
-  ctx.beginPath();ctx.rect(-373,-300,746,600);ctx.clip();
+  ctx.beginPath();ctx.rect(-g.width/2,-g.height/2,g.width,g.height);ctx.clip();
   const filter=filterString(e,canvasWidth);
   if(filter!=='none'){
    if(!('filter' in ctx))throw Error('This browser does not support Canvas media filters');
    ctx.filter=filter;
   }
-  ctx.drawImage(loaded,...fitRect(w,h,e.fit));
+  ctx.drawImage(loaded,...fitRect(w,h,e.fit,g.width,g.height));
  }finally{ctx.restore()}
 }
 export function fadeKeys(clip,kind,frames,fps){
@@ -84,7 +85,7 @@ export function installMediaEffectsInspector(onFade,onSelect){
  }
  const fit=document.createElement('select');fit.id='effectFit';for(const [v,name]of [['cover','Cover / crop'],['contain','Contain / full source']]){const o=new Option(name,v);fit.append(o)}labeled(panel,'Source fit',fit);
  const frame=document.createElement('input');frame.type='checkbox';frame.id='effectFrame';labeled(panel,'Accent border',frame);
- const help=document.createElement('small');help.textContent='Higher layer values draw above lower ones. Colour and fit affect imported media.';help.className='effect-help';panel.append(help);
+ const help=document.createElement('small');help.textContent='Higher layers draw above lower ones. Fit and colour affect media; accent border is legacy/framed only.';help.className='effect-help';panel.append(help);
  const fade=document.createElement('details');fade.id='fadeEffects';fade.hidden=true;const ftitle=document.createElement('summary');ftitle.textContent='Opacity fade preset';fade.append(ftitle);
  const mode=document.createElement('select');mode.id='effectFade';for(const [v,name]of [['in','Fade in'],['out','Fade out'],['both','Fade in + out']])mode.append(new Option(name,v));labeled(fade,'Preset',mode);
  const frames=document.createElement('input');Object.assign(frames,{id:'effectFadeFrames',type:'number',min:1,max:90,step:1,value:12});labeled(fade,'Fade frames',frames);

@@ -1,8 +1,10 @@
 mod audio;
 mod effects;
+mod graphics;
 mod keyframes;
 mod mcp;
 mod model;
+mod presentation;
 mod projects;
 mod provider;
 mod proxy;
@@ -12,6 +14,7 @@ mod sources;
 mod stock_video;
 mod transcribe;
 mod transitions;
+mod typography;
 mod visual;
 mod workspace_lock;
 mod youtube;
@@ -589,6 +592,8 @@ struct Generate {
     caption_mode: transcribe::CaptionMode,
     #[serde(default)]
     visual_asset_ids: Option<Vec<String>>,
+    #[serde(default)]
+    local_design: typography::LocalDesign,
 }
 async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Generate>) -> Api<Value> {
     if g.brief.trim().is_empty()
@@ -609,6 +614,9 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
         return Err(conflict(
             "Finish the active job, media import, inspection or video proxy first",
         ));
+    }
+    if g.provider != "local" && g.local_design != typography::LocalDesign::Classic {
+        return Err(err("Local design preset requires the local planner"));
     }
     audio::assignments(&i.p.assets, g.audio_roles.as_ref()).map_err(err)?;
     sources::scoped_visuals(&i.p.assets, g.visual_asset_ids.as_deref()).map_err(err)?;
@@ -782,15 +790,27 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         .iter()
         .find(|(_, r)| *r == audio::AudioRole::Narration)
         .map(|(a, _)| *a);
-    let (plan, used) = provider::plan(
+    let (mut plan, used) = provider::plan(
         &g.brief,
         &g.provider,
         duration,
         &visuals,
         g.share_asset_labels,
         g.visual_asset_ids.is_some(),
+        g.local_design == typography::LocalDesign::Cinema,
     )
     .await?;
+    if g.provider == "local" {
+        for s in &mut plan.scenes {
+            g.local_design.apply(&mut s.creative);
+            if g.local_design == typography::LocalDesign::Cinema {
+                s.creative.presentation = presentation::ScenePresentation::Cinema;
+                s.creative.motion = "none".into();
+                s.creative.effects.frame = false;
+                s.creative.effects.fit = "cover".into();
+            }
+        }
+    }
     if g.visual_asset_ids.is_some() && !sources::plan_uses_scoped_visual(&plan, &visuals) {
         return Err("The requested planner did not use any selected web visuals; try local planner or refine your brief".into());
     }
@@ -807,7 +827,7 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
     if g.provider == "local" && visual::permits_automatic_fit(&g.brief) {
         let mut probes = 0;
         for (k, scene) in plan.scenes.iter().enumerate() {
-            if scene.creative.effects.fit != "cover" {
+            if scene.creative.effects.fit != "cover" || !scene.creative.presentation.is_legacy() {
                 continue;
             }
             let Some(asset) = match_visual(scene, &visuals, k)
@@ -875,6 +895,8 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         let mut c = Clip::new("Scenes", start, dur, &s.headline);
         c.style = s.creative.theme.clone();
         c.layout = s.creative.layout.clone();
+        c.presentation = s.creative.presentation;
+        c.typography = s.creative.typography.clone();
         c.color = s.creative.accent.clone();
         c.motion = "none".into();
         if k > 0 {
@@ -885,7 +907,17 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
             transitions::TransitionKind::DipBlack => "Created story beat with dip to black",
             transitions::TransitionKind::DipWhite => "Created story beat with dip to white",
         };
-        job_commit(a, "Script", Command::Add { clip: c }, message).await?;
+        let mut styled_message = message.to_owned();
+        if c.typography.is_some() {
+            styled_message.push_str("; editable kinetic headline");
+        }
+        if !c.presentation.is_legacy() {
+            styled_message.push_str(&format!(
+                "; {} full-bleed presentation",
+                c.presentation.label()
+            ));
+        }
+        job_commit(a, "Script", Command::Add { clip: c }, &styled_message).await?;
     }
     job_event(a, "Script", "done", "All scene beats created").await;
     job_event(
@@ -931,7 +963,7 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         {
             c.effects.fit = mode.into();
             fit_note = format!("; explicit local {mode} fit request");
-        } else if c.effects.fit == "cover" {
+        } else if c.effects.fit == "cover" && s.creative.presentation.is_legacy() {
             if let Some((hint, basis)) = usable
                 .and_then(|asset| local_fits.get(&asset.id))
                 .and_then(Option::as_ref)
@@ -1059,6 +1091,12 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
             )
             .await;
             for (k, s) in plan.scenes.iter().enumerate() {
+                // An explicitly empty detail on a footage-first scene means
+                // no planned caption, not a blank opaque caption plate.
+                // Existing legacy generation behavior remains unchanged.
+                if !s.creative.presentation.is_legacy() && s.detail.trim().is_empty() {
+                    continue;
+                }
                 let (start, dur) = span(k);
                 let pad = (0.15_f64.min(dur / 5.) * fps).floor() / fps;
                 let mut c = Clip::new("Captions", start + pad, dur - 2. * pad, &s.detail);
@@ -1088,7 +1126,53 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
                 "Adding editable graphic accents and Bézier keyframes",
             )
             .await;
+            if g.provider == "local" && g.local_design == typography::LocalDesign::Cinema {
+                // A subtle original still-image push-in uses actual Motion worker
+                // keyframes and keeps a cover-fitted source edge-to-edge. Do not
+                // force crop or redundant camera motion on contains or videos.
+                let media = a
+                    .inner
+                    .lock()
+                    .await
+                    .p
+                    .clips
+                    .iter()
+                    .filter(|c| {
+                        c.track == "Media"
+                            && c.effects.fit == "cover"
+                            && assets
+                                .iter()
+                                .any(|a| a.id == c.asset_id && a.kind == "image")
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for mut c in media {
+                    let last = ((c.duration * fps).round() as u32).saturating_sub(1);
+                    if last == 0 {
+                        continue;
+                    }
+                    use keyframes::{Keyframe, LINEAR, Property};
+                    c.motion = "none".into();
+                    c.keyframes = vec![
+                        Keyframe::new(Property::Scale, 0, 1., [0.33, 0., 0.67, 1.]),
+                        Keyframe::new(Property::Scale, last, 1.08, LINEAR),
+                    ];
+                    job_commit(
+                        a,
+                        "Motion",
+                        Command::Update { clip: c },
+                        "Created editable full-bleed still-image push-in",
+                    )
+                    .await?;
+                }
+            }
             for (k, scene) in plan.scenes.iter().enumerate() {
+                if !scene.creative.presentation.is_legacy()
+                    && scene.creative.sticker.trim().is_empty()
+                    && scene.creative.graphic.is_none()
+                {
+                    continue;
+                }
                 let (start, dur) = span(k);
                 let sticker = if scene.creative.sticker.is_empty() {
                     format!("{:02}  /  {:02}", k + 1, n)
@@ -1099,6 +1183,14 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
                 c.color = scene.creative.accent.clone();
                 c.style = "stamp".into();
                 c.motion = "none".into();
+                if let Some(card) = &scene.creative.graphic {
+                    c.text = card.title.clone();
+                    c.style = "motion_card".into();
+                    let mut spec = card.spec.clone();
+                    let last = ((c.duration * fps).ceil() as u32).saturating_sub(1);
+                    spec.entry_frames = spec.entry_frames.min(last);
+                    c.graphic = Some(spec);
+                }
                 let settle = ((c.duration * fps).floor() as u32).clamp(1, 16);
                 use keyframes::{EASE_OUT, Keyframe, LINEAR, Property};
                 c.keyframes = vec![
@@ -1131,7 +1223,11 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
                     a,
                     "Motion",
                     Command::Add { clip: c },
-                    "Animated graphic and six editable keyframes committed",
+                    if scene.creative.graphic.is_some() {
+                        "Created editable data card from supplied values and Bézier keyframes"
+                    } else {
+                        "Animated graphic and six editable keyframes committed"
+                    },
                 )
                 .await?;
             }
@@ -1158,7 +1254,14 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         .filter(|c| c.track == "Graphics")
         .cloned()
         .collect::<Vec<_>>();
-    for (k, mut c) in cs.into_iter().enumerate() {
+    for mut c in cs {
+        // Nonlegacy scenes may omit the default numbering sticker. Resolve
+        // the original scene by frame start, not graphics-clip vector index.
+        let start = (c.start * fps).round() as u32;
+        let k = spans
+            .iter()
+            .position(|(s, len)| start >= *s && start < *s + *len)
+            .ok_or("Graphic has no owning scene")?;
         c.color = plan.scenes[k].creative.accent.clone();
         job_commit(
             a,
@@ -1784,6 +1887,24 @@ async fn motion_module() -> impl IntoResponse {
         include_str!("../web/motion.mjs"),
     )
 }
+async fn presentation_module() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("../web/presentation.mjs"),
+    )
+}
+async fn graphics_module() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("../web/graphics.mjs"),
+    )
+}
 async fn effects_module() -> impl IntoResponse {
     (
         [(
@@ -1791,6 +1912,12 @@ async fn effects_module() -> impl IntoResponse {
             "application/javascript; charset=utf-8",
         )],
         include_str!("../web/effects.mjs"),
+    )
+}
+async fn typography_module() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/javascript")],
+        include_str!("../web/typography.mjs"),
     )
 }
 async fn transitions_module() -> impl IntoResponse {
@@ -1894,7 +2021,10 @@ async fn main() {
         .route("/app.js", get(js))
         .route("/motion.mjs", get(motion_module))
         .route("/effects.mjs", get(effects_module))
+        .route("/graphics.mjs", get(graphics_module))
+        .route("/presentation.mjs", get(presentation_module))
         .route("/transitions.mjs", get(transitions_module))
+        .route("/typography.mjs", get(typography_module))
         .route("/presence.mjs", get(presence_module))
         .route("/timeline.mjs", get(timeline_module))
         .route("/audio.mjs", get(audio_module))

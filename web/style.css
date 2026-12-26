@@ -112,3 +112,14 @@
  .workspace:has(#videoProxyPanel[open]:not([hidden])){height:496px}
  .workspace:has(#videoProxyPanel[open]:not([hidden]))>.middle{grid-template-rows:minmax(292px,1fr) minmax(196px,1fr)}
 }
+/* Original editable Motion Cards, kept in the existing scrollable inspector. */
+#motionCard{margin:5px 8px;padding:5px 6px 7px;border:1px solid #5e407a;border-radius:6px;background:#201432}
+#motionCard>summary{cursor:pointer;font-size:11px;font-weight:700;color:#e0caf7;padding:3px 0}#motionCard label{padding:3px 0;min-height:25px;gap:5px}#motionCard label input,#motionCard label select{width:58%;min-width:0}#motionCard .effect-help{display:block;margin:4px 0;line-height:1.35}
+.graphic-data-rows{padding-right:3px}.graphic-data-row{border-top:1px solid #49325f;padding:3px 0}.graphic-data-row:first-child{border-top:0}
+#typographyPanel{border:1px solid var(--line,#40335e);border-radius:7px;padding:6px;margin:5px 0;background:rgba(141,113,210,.06)}
+#typographyPanel summary{cursor:pointer;padding:3px 2px;font-size:11px;font-weight:600;color:#cbb9e9}
+#typographyPanel input[type=checkbox]{width:auto}
+#typographyPanel label{margin-top:4px}
+/* Scene presentation is a compact typed option in the existing inspector. */
+#presentationField{margin:4px 8px;padding:4px 6px;border:1px solid #413b66;border-radius:5px;background:#201432}
+#presentationField label{padding:2px 0;gap:5px}#presentationField .effect-help{display:block;margin:4px 0 2px;line-height:1.35}
