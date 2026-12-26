@@ -34,6 +34,8 @@ with tempfile.TemporaryDirectory(prefix="eg-smoke-") as tmp:
   roles={e["worker"] for e in state["events"]}
   assert roles=={"Director","Script","Assets","Cut","Captions","Motion","Colour","Sound","QA"},roles
   assert not any(e["phase"]=="failed" for e in state["events"]),state["events"][-1]
+  quiet=req(f"/api/state?revision={p['revision']}&since={state['events'][-1]['seq']}")
+  assert quiet["project"] is None and quiet["events"]==[],quiet
   c=p["clips"][0];c.update(text="Edited")
   reject("/api/edit",{"revision":p["revision"]-1,"command":{"op":"update","clip":c}},409)
   req("/api/edit",{"revision":p["revision"],"command":{"op":"update","clip":c}})

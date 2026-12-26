@@ -1,3 +1,4 @@
+use crate::keyframes::{self, Keyframe, Property};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -35,11 +36,52 @@ pub struct Clip {
     pub y: f64,
     #[serde(default = "one")]
     pub scale: f64,
+    #[serde(default = "one")]
+    pub opacity: f64,
+    #[serde(default)]
+    pub rotation: f64,
+    #[serde(default)]
+    pub motion_offset: f64,
+    #[serde(default)]
+    pub keyframes: Vec<Keyframe>,
 }
 fn one() -> f64 {
     1.0
 }
 impl Clip {
+    pub fn base(&self, p: Property) -> f64 {
+        match p {
+            Property::X => self.x,
+            Property::Y => self.y,
+            Property::Scale => self.scale,
+            Property::Rotation => self.rotation,
+            Property::Opacity => self.opacity,
+        }
+    }
+    pub fn visible_track(&self) -> bool {
+        ["Scenes", "Media", "Graphics", "Captions"].contains(&self.track.as_str())
+    }
+    // Split in a clip-relative integer frame, preserving both cubic subsegments.
+    fn split_at(&self, frame: u32, fps: u32) -> Result<(Self, Self), String> {
+        let offset = frame as f64 / fps as f64;
+        if frame == 0 || self.duration - offset < 1. / fps as f64 - 0.0001 {
+            return Err("Split requires at least one frame on each side".into());
+        }
+        let (lk, rk) = keyframes::split(&self.keyframes, |p| self.base(p), frame);
+        let mut l = self.clone();
+        let mut r = self.clone();
+        l.duration = offset;
+        l.keyframes = lk;
+        r.id = Uuid::new_v4().simple().to_string();
+        r.start += offset;
+        r.duration -= offset;
+        r.motion_offset += offset;
+        r.keyframes = rk;
+        if !r.asset_id.is_empty() {
+            r.source_in += offset
+        }
+        Ok((l, r))
+    }
     pub fn new(track: &str, start: f64, duration: f64, text: &str) -> Self {
         Self {
             id: Uuid::new_v4().simple().to_string(),
@@ -56,6 +98,10 @@ impl Clip {
             x: 0.,
             y: 0.,
             scale: 1.,
+            opacity: 1.,
+            rotation: 0.,
+            motion_offset: 0.,
+            keyframes: vec![],
         }
     }
 }
@@ -102,6 +148,11 @@ pub enum Command {
         id: String,
         at: f64,
     },
+    Trim {
+        id: String,
+        start: f64,
+        end: f64,
+    },
     Reset {
         title: String,
         duration: f64,
@@ -142,12 +193,26 @@ impl Project {
                 || c.source_in < 0.
                 || c.scale < 0.1
                 || c.scale > 4.
+                || !c.opacity.is_finite()
+                || c.opacity < 0.
+                || c.opacity > 1.
+                || !c.rotation.is_finite()
+                || c.rotation.abs() > 360.
+                || !c.motion_offset.is_finite()
+                || c.motion_offset < 0.
                 || c.volume < 0.
                 || c.volume > 2.
                 || c.text.len() > 1024
             {
                 return Err("Invalid clip properties or time range".into());
             }
+            if !c.visible_track() && !c.keyframes.is_empty() {
+                return Err("Keyframes require a visual clip".into());
+            }
+            keyframes::validate(
+                &c.keyframes,
+                (c.duration * self.fps as f64 + 1e-6).floor() as u32,
+            )?;
             if !c.asset_id.is_empty() {
                 let a = self
                     .assets
@@ -193,20 +258,44 @@ impl Project {
                     .iter()
                     .position(|c| c.id == id)
                     .ok_or("Clip missing")?;
-                let c = &mut p.clips[idx];
+                let c = &p.clips[idx];
                 if !at.is_finite() || at <= c.start || at >= c.start + c.duration {
                     return Err("Split must be inside clip".into());
                 }
-                let offset = at - c.start;
-                let mut right = c.clone();
-                right.id = Uuid::new_v4().simple().to_string();
-                right.start = at;
-                right.duration -= offset;
-                if !right.asset_id.is_empty() {
-                    right.source_in += offset;
+                let frame = ((at - c.start) * p.fps as f64).round() as u32;
+                let (l, r) = c.split_at(frame, p.fps)?;
+                p.clips[idx] = l;
+                p.clips.insert(idx + 1, r);
+            }
+            Command::Trim { id, start, end } => {
+                let idx = p
+                    .clips
+                    .iter()
+                    .position(|c| c.id == id)
+                    .ok_or("Clip missing")?;
+                let original = p.clips[idx].clone();
+                if !start.is_finite()
+                    || !end.is_finite()
+                    || start < original.start - 1e-6
+                    || end > original.start + original.duration + 1e-6
+                    || end <= start
+                {
+                    return Err("Trim must stay inside existing clip".into());
                 }
-                c.duration = offset;
-                p.clips.insert(idx + 1, right);
+                let mut c = original.clone();
+                let first = ((start - original.start) * p.fps as f64).round() as u32;
+                if first > 0 {
+                    let (_, r) = c.split_at(first, p.fps)?;
+                    c = r;
+                    c.id = id.clone();
+                }
+                let keep = ((end - c.start) * p.fps as f64).round() as u32;
+                if end < c.start + c.duration - 1e-6 {
+                    let (l, _) = c.split_at(keep, p.fps)?;
+                    c = l
+                }
+                c.id = id;
+                p.clips[idx] = c;
             }
             Command::Reset {
                 title,
@@ -310,6 +399,33 @@ mod tests {
         let p = p.apply(Command::Add { clip: c }).unwrap();
         assert_eq!(p.revision, 1);
         assert_eq!(p.clips.len(), 1)
+    }
+    #[test]
+    fn trims_preserve_animated_clip() {
+        let mut c = Clip::new("Graphics", 2., 3., "test");
+        c.keyframes = vec![
+            Keyframe::new(Property::X, 0, 0., crate::keyframes::EASE_OUT),
+            Keyframe::new(Property::X, 60, 180., crate::keyframes::LINEAR),
+        ];
+        let id = c.id.clone();
+        let p = Project::default()
+            .apply(Command::Add { clip: c.clone() })
+            .unwrap();
+        let p = p
+            .apply(Command::Trim {
+                id,
+                start: 2.5,
+                end: 4.5,
+            })
+            .unwrap();
+        let n = &p.clips[0];
+        assert_eq!(n.start, 2.5);
+        assert_eq!(n.duration, 2.);
+        for frame in 0..=60 {
+            let a = crate::keyframes::sample(&c.keyframes, Property::X, 0., (frame + 15) as f64);
+            let b = crate::keyframes::sample(&n.keyframes, Property::X, 0., frame as f64);
+            assert!((a - b).abs() < 1e-6, "{frame}: {a} {b}")
+        }
     }
     #[test]
     fn plan_has_scenes() {

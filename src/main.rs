@@ -1,3 +1,4 @@
+mod keyframes;
 mod mcp;
 mod model;
 mod provider;
@@ -5,7 +6,7 @@ mod transcribe;
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Multipart, Path, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{HeaderMap, Request, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -64,10 +65,18 @@ struct Export {
 }
 #[derive(Serialize)]
 struct Snapshot {
-    project: Project,
+    project: Option<Project>,
     events: Vec<Event>,
     running: bool,
+    revision: u64,
+    reset: bool,
 }
+#[derive(Deserialize, Default)]
+struct SnapshotQuery {
+    revision: Option<u64>,
+    since: Option<u64>,
+}
+
 fn persist(root: &FsPath, p: &Project) -> Result<(), String> {
     let tmp = root.join("project.json.tmp");
     std::fs::write(
@@ -99,11 +108,23 @@ fn commit(
     worker: &str,
     msg: &str,
 ) -> Result<(), String> {
-    let target = match &cmd {
-        Command::Add { clip } | Command::Update { clip } => Some(clip.clone()),
+    let target_id = match &cmd {
+        Command::Add { clip } | Command::Update { clip } => Some(clip.id.clone()),
+        Command::Split { id, .. } | Command::Trim { id, .. } | Command::Remove { id } => {
+            Some(id.clone())
+        }
         _ => None,
     };
     let next = i.p.apply(cmd)?;
+    let target = target_id
+        .as_ref()
+        .and_then(|id| {
+            next.clips
+                .iter()
+                .find(|c| &c.id == id)
+                .or_else(|| i.p.clips.iter().find(|c| &c.id == id))
+        })
+        .cloned();
     persist(root, &next)?;
     i.history.push(i.p.clone());
     if i.history.len() > 160 {
@@ -119,12 +140,25 @@ async fn info(State(a): State<App>) -> Json<Value> {
         json!({"token":*a.token,"mcp":std::env::var("EG_ALLOW_MCP").as_deref()==Ok("1"),"providers":{"local":true,"freellm":std::env::var("EG_LLM_KEY").is_ok()&&std::env::var("EG_LLM_MODEL").is_ok(),"antigravity":std::env::var("EG_ALLOW_AGY").as_deref()==Ok("1")}}),
     )
 }
-async fn snapshot(State(a): State<App>) -> Json<Snapshot> {
+async fn snapshot(State(a): State<App>, Query(q): Query<SnapshotQuery>) -> Json<Snapshot> {
     let i = a.inner.lock().await;
+    let since = q.since.unwrap_or(0);
+    let reset = since > i.seq;
     Json(Snapshot {
-        project: i.p.clone(),
-        events: i.events.clone(),
+        project: if !reset && q.revision == Some(i.p.revision) {
+            None
+        } else {
+            Some(i.p.clone())
+        },
+        events: i
+            .events
+            .iter()
+            .filter(|e| reset || e.seq > since)
+            .cloned()
+            .collect(),
         running: i.running,
+        revision: i.p.revision,
+        reset,
     })
 }
 async fn gate(
@@ -558,7 +592,7 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
                 a,
                 "Motion",
                 "editing",
-                "Adding graphic accents and motion presets",
+                "Adding editable graphic accents and Bézier keyframes",
             )
             .await;
             for (k, _) in plan.scenes.iter().enumerate() {
@@ -570,16 +604,26 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
                     &format!("{:02}  /  {:02}", k + 1, n),
                 );
                 c.style = "stamp".into();
-                c.motion = ["rise", "pop", "drift"][k % 3].into();
+                c.motion = "none".into();
+                let settle = ((c.duration * 30.).floor() as u32).min(16).max(1);
+                use keyframes::{EASE_OUT, Keyframe, LINEAR, Property};
+                c.keyframes = vec![
+                    Keyframe::new(Property::Y, 0, 100., EASE_OUT),
+                    Keyframe::new(Property::Y, settle, 0., LINEAR),
+                    Keyframe::new(Property::Scale, 0, 0.8, EASE_OUT),
+                    Keyframe::new(Property::Scale, settle, 1., LINEAR),
+                    Keyframe::new(Property::Opacity, 0, 0., EASE_OUT),
+                    Keyframe::new(Property::Opacity, settle, 1., LINEAR),
+                ];
                 job_commit(
                     a,
                     "Motion",
                     Command::Add { clip: c },
-                    "Animated graphic applied",
+                    "Animated graphic and six editable keyframes committed",
                 )
                 .await?;
             }
-            job_event(a, "Motion", "done", "Motion presets committed").await;
+            job_event(a, "Motion", "done", "Editable motion keyframes committed").await;
             Ok::<(), String>(())
         }
     );
@@ -928,6 +972,15 @@ async fn js() -> impl IntoResponse {
         include_str!("../web/app.js"),
     )
 }
+async fn motion_module() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("../web/motion.mjs"),
+    )
+}
 #[tokio::main]
 async fn main() {
     if std::env::args().any(|s| s == "--mcp") {
@@ -968,6 +1021,7 @@ async fn main() {
         .route("/", get(index))
         .route("/style.css", get(css))
         .route("/app.js", get(js))
+        .route("/motion.mjs", get(motion_module))
         .route("/api/session", get(info))
         .route("/api/state", get(snapshot))
         .route("/api/edit", post(edit))

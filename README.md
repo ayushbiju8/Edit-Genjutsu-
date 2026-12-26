@@ -2,7 +2,7 @@
 
 A local-first, lightweight, agent-driven short-form video editor for Linux. Rust owns the project state, command validation, jobs, persistence and FFmpeg export; the UI is served to your existing browser and uses Canvas for the live composition. The violet workspace, editable timeline, vertical player and named AI cursors are original interface design. No Electron bundle, Python runtime, account or subscription is required for basic local editing.
 
-**Status: v0.1 engineering MVP.** Not a complete CapCut/After Effects replacement. The local rule planner creates editable scenes, graphics and captions without an AI key. FreeLLMAPI and Antigravity CLI adapters are optional; actual account quotas and model behaviour must be tested by you. Without Whisper, captions are planned text, not speech-aligned. Optional local whisper.cpp produces timestamped segments (not verified word-level timing). The motion inspector offers timing/scale/presets rather than a full arbitrary keyframe editor. Full Tauri packaging, ASR, broader media/effects and multi-project management are follow-up milestones.
+**Status: v0.1 engineering MVP.** Not a complete CapCut/After Effects replacement. The local rule planner creates editable scenes, graphics and captions without an AI key. FreeLLMAPI and Antigravity CLI adapters are optional; actual account quotas and model behaviour must be tested by you. Without Whisper, captions are planned text, not speech-aligned. Optional local whisper.cpp produces timestamped segments (not verified word-level timing). The motion inspector includes real frame-relative keyframes for X/Y position, scale, rotation and opacity with editable outgoing Bézier easing. It does not yet provide a full arbitrary effect graph or a general compositor. Full Tauri packaging, ASR, broader media/effects and multi-project management are follow-up milestones.
 
 ## Run on Linux
 
@@ -15,7 +15,7 @@ cargo build --release --locked
 ./target/release/edit-genjutsu
 ```
 
-Or run `./run.sh` to build if necessary, start the service and open your default browser. The launcher keeps projects under your XDG data directory. Open **http://127.0.0.1:7878**. Use the supplied sample brief or import local image/video/audio, enter a script, choose duration, select a backend and press Generate edit. Watch the nine logical roles and the labelled cursor overlays: each cursor comes from a committed real edit event. With local planner, text is assembled by transparent rules, not by an external model. Manual edits, trim/scale/motion, split, drag, undo/redo, and preview are available when the job finishes. Tick Automatically export after editing for an automatic 1080×1920 MP4. Keep the browser tab open throughout frame capture. Export captures the same Canvas scene at fixed frame timestamps, then FFmpeg encodes and verifies the number and dimensions of frames. Audio assets mix from the Voice/Music/SFX tracks; absent assets mean silence.
+Or run `./run.sh` to build if necessary, start the service and open your default browser. The launcher keeps projects under your XDG data directory. Open **http://127.0.0.1:7878**. Use the supplied sample brief or import local image/video/audio, enter a script, choose duration, select a backend and press Generate edit. Watch the nine logical roles and the labelled cursor overlays: each cursor comes from a committed real edit event. With local planner, text is assembled by transparent rules, not by an external model. Manual edits, frame-accurate trim/scale/motion, split, drag, undo/redo, and preview are available when the job finishes. The Motion worker commits actual editable keyframes to the Graphics lane. Select a visual clip, choose a property, enter a local frame and value, then click Set key. Select an existing key diamond (or navigate with the previous/next key buttons), drag a Bézier control handle to change the outgoing curve, and scrub to inspect motion. Drag clip edges inward to trim without changing the underlying animation; use the frame-step buttons or left/right arrow keys for precise seeking. Keyframes persist with the project, use clip-relative frame indices, and survive split/trim with Bézier subdivision. Tick Automatically export after editing for an automatic 1080×1920 MP4. Keep the browser tab open throughout frame capture. Export captures the same Canvas scene at fixed frame timestamps, then FFmpeg encodes and verifies the number and dimensions of frames. Audio assets mix from the Voice/Music/SFX tracks; absent assets mean silence.
 
 ## Optional AI
 
@@ -72,10 +72,11 @@ cargo build --locked
 python3 tests/smoke.py
 python3 tests/provider_smoke.py
 python3 tests/mcp_smoke.py
+node --test tests/motion.test.mjs
 node --check web/app.js
 ```
 
-Smoke test uses synthetic frames and no external AI account. For the visual workflow install Python Playwright and Pillow, then run `EG_CHROMIUM=/path/to/chromium python3 tests/browser_smoke.py`. This fixture verifies real imported imagery in a 30-second export, not just a file header. Rendering performance depends on your laptop and codecs. No dedicated GPU is required for the basic 2D workflow, but 1080p export is CPU-intensive.
+Smoke test uses synthetic frames and no external AI account. For the visual workflow install Python Playwright and Pillow, then run `EG_CHROMIUM=/path/to/chromium python3 tests/browser_smoke.py`. This fixture verifies real imported imagery in a 30-second export, not just a file header. Run `EG_CHROMIUM=/path/to/chromium python3 tests/keyframes_browser.py` for the shorter test of worker-authored keys, draggable Bézier controls, frame stepping, trim+undo, and exported motion. Rendering performance depends on your laptop and codecs. No dedicated GPU is required for the basic 2D workflow, but 1080p export is CPU-intensive.
 
 ## License
 
