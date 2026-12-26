@@ -8,7 +8,7 @@ import {drawDiagram,diagramAnchor,diagramPreset,installDiagramInspector,syncDiag
 import {presentationLayout,mediaGeometry,drawCinemaBackdrop,drawCinemaShape,drawCinemaHeadline,installPresentationInspector,syncPresentationInspector,readPresentation} from "./presentation.mjs";
 import {drawGraphic,graphicLayers,graphicAnchor,graphicPreset,installGraphicInspector,syncGraphicInspector,readGraphic} from "./graphics.mjs";
 import {drawTypography,lineMotion,installTypographyInspector,syncTypographyInspector,readTypography} from "./typography.mjs";
-import {transitionAt,drawSceneTransition,installTransitionInspector,syncTransitionInspector,readSceneTransition} from "./transitions.mjs";
+import {transitionAt,drawSceneTransition,drawCompositeTransition,isCompositeTransition,opposingBoundaryFrame,installTransitionInspector,syncTransitionInspector,readSceneTransition} from "./transitions.mjs";
 import {initVisualControls,syncVisualControls,visualInspectionBusy} from "./visual.mjs";
 import {initYoutubeReference,syncYoutubeReference} from "./youtube.mjs";
 import {initSources,syncSources,sourceBusy,syncSourceExport} from "./sources.mjs";
@@ -34,7 +34,7 @@ initVoiceoverControls({
  context:()=>({project,projectId,time,selected:currentClip(),blocked:running||exporting||saving||proxyBusy()||visualInspectionBusy()||sourceBusy()||creativeRepairBusy()}),
  generate:generateLocalVoiceover,generateBatch:body=>generateLocalVoiceover(body,true),
  cancel:body=>api('/api/voiceover/cancel',body),progress:body=>api('/api/voiceover/progress',body),
- done:result=>{const clip=result.clip||result.clips?.[0];if(clip){select(clip.id);setTime(clip.start)}toast(result.clips?`Added ${result.clips.length} local scene narrations to Voice`:'Local synthetic voiceover added to Voice')}
+ done:result=>{const clip=result.clip||result.clips?.[0];if(clip){select(clip.id);setTime(clip.start)}toast(result.clips?`Added ${result.clips.length} scene narrations to Voice`:'Synthetic voiceover added to Voice')}
 });
 initProxyControls(api,()=>{renderSerial++;lastPreviewKey='';showStatus();requestPreview()},toast);
 initVisualControls(api,showStatus,toast);
@@ -224,7 +224,7 @@ async function generateLocalVoiceover(body,batch=false){
 async function edit(command,revision=project.revision){return saveChange('/api/edit',{revision,command})}
 function makeClip(track,start,duration,text='',style='paper'){return{id:crypto.randomUUID().replaceAll('-',''),track,start,duration,text,asset_id:'',style,color:'#bdec55',motion:'rise',source_in:0,volume:1,x:0,y:0,scale:1}}
 const symbols=[['Orbit','◎','orbit'],['Film','▧','cards'],['Steps','▥','steps'],['Rings','◉','rings'],['Spark','✳','spark'],['Tag','◈','stamp'],['Arrow','↗','steps'],['Headline','Aa','paper'],['Cutout','◇','cards'],['Metric card','◔','graphic:metric'],['Data bars','▤','graphic:comparison'],['Portrait columns','▥','graphic:portrait_columns'],['Diagram','⬡','diagram']];
-function assetGrid(){refreshAudioControls(project,running||exporting||saving);let g=$('assetGrid');g.innerHTML='';let models=activeTab==='Media'?project.assets.map(a=>[a.name,a.kind==='video'?'▷':a.kind==='audio'?'♪':'▧',a]):activeTab==='Text'?[['Headline','Aa','paper'],['Caption','T','paper'],['Stamp','◈','stamp']]:symbols;for(const [name,icon,v]of models){let card=document.createElement('div');card.className='asset-card';let mark=document.createElement('span');mark.className='icon';mark.textContent=icon;if(typeof v==='object'&&v.kind==='image'){const image=new Image();image.src=v.url;image.loading='lazy';image.decoding='async';image.alt='';const fallback=mark;image.onerror=()=>image.replaceWith(fallback);mark=image}let label=document.createElement('small');label.textContent=name;if(v?.source){card.title=v.source.license+' · '+v.source.author+' · Source credits in Find web media';card.dataset.webSource='true';}if(v?.voiceover){card.title='Synthetic narration · generated locally with Piper';card.dataset.voiceover='true';}card.append(mark,label);g.append(card);card.onclick=async()=>{if(running||exporting)return toast('Wait until the current job finishes');let length=Math.min(3,project.duration-time);if(v==='diagram'){const d=diagramPreset(Math.round(length*project.fps)),c=makeClip('Graphics',time,length,d.title,'diagram');c.diagram=d.spec;c.motion='none';if(await edit({op:'add',clip:c})){select(c.id);setTime(c.start+Math.min(1.5,c.duration/2))}return}const preset=graphicPreset(v,Math.round(length*project.fps));if(preset){const c=makeClip('Graphics',time,length,preset.title,'motion_card');c.graphic=preset.spec;c.motion='none';if(await edit({op:'add',clip:c})){select(c.id);setTime(c.start+Math.min(.65,c.duration/2));}return}if(typeof v==='object'){let c=makeClip(v.kind==='audio'?trackForAsset(project,v):'Media',time,v.duration>0?Math.min(v.duration,length):length,name,'media');c.asset_id=v.id;await edit({op:'add',clip:c})}else{let c=makeClip(activeTab==='Text'?'Graphics':'Media',time,length,activeTab==='Text'?'Your text':'',v);await edit({op:'add',clip:c})}}}}
+function assetGrid(){refreshAudioControls(project,running||exporting||saving);let g=$('assetGrid');g.innerHTML='';let models=activeTab==='Media'?project.assets.map(a=>[a.name,a.kind==='video'?'▷':a.kind==='audio'?'♪':'▧',a]):activeTab==='Text'?[['Headline','Aa','paper'],['Caption','T','paper'],['Stamp','◈','stamp']]:symbols;for(const [name,icon,v]of models){let card=document.createElement('div');card.className='asset-card';let mark=document.createElement('span');mark.className='icon';mark.textContent=icon;if(typeof v==='object'&&v.kind==='image'){const image=new Image();image.src=v.url;image.loading='lazy';image.decoding='async';image.alt='';const fallback=mark;image.onerror=()=>image.replaceWith(fallback);mark=image}let label=document.createElement('small');label.textContent=name;if(v?.source){card.title=v.source.license+' · '+v.source.author+' · Source credits in Find web media';card.dataset.webSource='true';}if(v?.voiceover){card.title=v.voiceover.engine==='elevenlabs'?'Synthetic narration · generated with ElevenLabs':'Synthetic narration · generated locally with Piper';card.dataset.voiceover='true';}card.append(mark,label);g.append(card);card.onclick=async()=>{if(running||exporting)return toast('Wait until the current job finishes');let length=Math.min(3,project.duration-time);if(v==='diagram'){const d=diagramPreset(Math.round(length*project.fps)),c=makeClip('Graphics',time,length,d.title,'diagram');c.diagram=d.spec;c.motion='none';if(await edit({op:'add',clip:c})){select(c.id);setTime(c.start+Math.min(1.5,c.duration/2))}return}const preset=graphicPreset(v,Math.round(length*project.fps));if(preset){const c=makeClip('Graphics',time,length,preset.title,'motion_card');c.graphic=preset.spec;c.motion='none';if(await edit({op:'add',clip:c})){select(c.id);setTime(c.start+Math.min(.65,c.duration/2));}return}if(typeof v==='object'){let c=makeClip(v.kind==='audio'?trackForAsset(project,v):'Media',time,v.duration>0?Math.min(v.duration,length):length,name,'media');c.asset_id=v.id;await edit({op:'add',clip:c})}else{let c=makeClip(activeTab==='Text'?'Graphics':'Media',time,length,activeTab==='Text'?'Your text':'',v);await edit({op:'add',clip:c})}}}}
 for(const p of document.querySelectorAll('[data-tab]'))p.onclick=()=>{activeTab=p.dataset.tab;document.querySelectorAll('[data-tab]').forEach(x=>x.classList.toggle('selected',x===p));assetGrid()};
 $('import').onchange=async()=>{for(const file of $('import').files){const form=new FormData();form.append('file',file);try{await api('/api/upload',form,'POST',null);toast('Imported '+file.name)}catch(e){toast(e.message,true)}}activeTab='Media';document.querySelector('[data-tab=Media]').click();$('import').value=''};
 $('trackArea').addEventListener('pointerdown',e=>{
@@ -306,7 +306,7 @@ const layouts={
  poster:{labelY:255,titleY:365,titleX:110,align:'left',size:112,lines:2,width:850,mediaY:1050,mediaScale:1.22,graphicY:1510,captionY:1645,underline:510}
 };
 function resolvePreviewAnchor(c,p,t){
- if((transitionAt(p,t)?.alpha||0)>=.975)return null;
+ const boundary=transitionAt(p,t);if(isCompositeTransition(boundary)||(boundary?.alpha||0)>=.975)return null;
  const scene=active(p,'Scenes',t).at(-1),spec=presentationLayout(scene,layouts[scene?.layout]||layouts.editorial);
  const m=motion(c,t,p.fps);if(m.alpha<.025)return null;
  if(c.typography&&lineMotion(c.typography,Math.round((t-c.start)*p.fps),Math.round(c.duration*p.fps),0,1,c.track==='Scenes'&&(!c.transition||c.transition.kind==='cut')).alpha<.025)return null;
@@ -318,16 +318,10 @@ function resolvePreviewAnchor(c,p,t){
  else return null;
  return {x:(x+m.x+scale*(offX*Math.cos(angle)-offY*Math.sin(angle)))/1080,y:(y+m.y+scale*(offX*Math.sin(angle)+offY*Math.cos(angle)))/1920};
 }
-let mediaPreviewBuffer=null;
-async function render(canvas,p,t,strict=false){
- const display=canvas,layers=mediaLayers(p.clips,t),resourceSerial=renderSerial;
- // Render imported-media preview frames offscreen until all layer seeks complete.
- // Reuse one viewport-size buffer; full-resolution exports already draw offscreen.
- if(!strict&&layers.some(c=>c.asset_id)){
-  mediaPreviewBuffer||=document.createElement('canvas');
-  if(mediaPreviewBuffer.width!==canvas.width||mediaPreviewBuffer.height!==canvas.height){mediaPreviewBuffer.width=canvas.width;mediaPreviewBuffer.height=canvas.height}
-  canvas=mediaPreviewBuffer;
- }
+let mediaPreviewBuffer=null,transitionCurrentBuffer=null,transitionOppositeBuffer=null,transitionCache=null;
+function sizedBuffer(buffer,canvas){buffer||=document.createElement('canvas');if(buffer.width!==canvas.width||buffer.height!==canvas.height){buffer.width=canvas.width;buffer.height=canvas.height}return buffer}
+async function renderComposition(canvas,p,t,strict=false){
+ const layers=mediaLayers(p.clips,t);let valid=true;
  const ctx=canvas.getContext('2d',{alpha:false}),scene=active(p,'Scenes',t).at(-1),spec=presentationLayout(scene,layouts[scene?.layout]||layouts.editorial),ink=scene?.style==='ink';
  const accent=scene?.color||active(p,'Graphics',t).at(-1)?.color||'#b9e85c';
  ctx.setTransform(canvas.width/1080,0,0,canvas.height/1920,0,0);if(spec.fullBleed){drawCinemaBackdrop(ctx,scene)}else{paperCached(ctx,canvas,ink,accent);ctx.save();
@@ -338,7 +332,7 @@ async function render(canvas,p,t,strict=false){
  // Seek and paint each layer in order, so overlapping clips of the same
  // video source cannot accidentally use the last clip's seek position.
  for(const media of layers){
-  if(media.asset_id){try{const asset=p.assets.find(x=>x.id===media.asset_id);if(!asset)throw Error('Unknown source');const loaded=await loadAsset(asset,strict);if(asset.kind==='video')await seekVideo(loaded,media.source_in+t-media.start);if(loaded){drawSource(ctx,loaded,media,t,p.fps,spec,accent,canvas.width);continue}}catch(e){if(strict)throw e;console.warn(e.message)}}
+  if(media.asset_id){try{const asset=p.assets.find(x=>x.id===media.asset_id);if(!asset)throw Error('Unknown source');const loaded=await loadAsset(asset,strict);if(asset.kind==='video')await seekVideo(loaded,media.source_in+t-media.start);if(loaded){drawSource(ctx,loaded,media,t,p.fps,spec,accent,canvas.width);continue}valid=false}catch(e){if(strict)throw e;valid=false;console.warn(e.message)}}
   if(spec.fullBleed)drawCinemaShape(ctx,media,t,p.fps,media.color||accent,scene,spec);else shape(ctx,media,t,media.color||accent,p.fps,spec);
  }
  if(!layers.length&&!scene){shape(ctx,{style:'orbit',start:0,motion:'drift',scale:1},t,accent,p.fps,spec)}
@@ -346,7 +340,36 @@ async function render(canvas,p,t,strict=false){
  for(const c of graphicLayers(p.clips,t)){if(c.diagram){drawDiagram(ctx,c,t,p.fps,strict);continue}if(c.graphic){drawGraphic(ctx,c,t,p.fps,strict);continue}let m=motion(c,t,p.fps);ctx.save();ctx.globalAlpha=m.alpha;ctx.translate(540+m.x,spec.graphicY+m.y);ctx.scale(m.s,m.s);ctx.rotate(-.05+m.rotation);if(c.typography){drawTypography(ctx,c,t,p.fps,spec,0,0,strict);ctx.restore();continue}ctx.fillStyle=c.color||accent;round(ctx,-220,-42,440,84,7);ctx.fill();ctx.fillStyle='#2b1c44';ctx.font='800 35px system-ui';ctx.textAlign='center';const lines=textWrap(ctx,c.text,400);ctx.fillText(lines[0]||'✦',0,13);ctx.restore()}
  for(const c of active(p,'Captions',t)){let m=motion(c,t,p.fps);ctx.save();ctx.globalAlpha=m.alpha;ctx.translate(540+m.x,spec.captionY+m.y);ctx.scale(m.s,m.s);ctx.rotate(m.rotation);if(c.typography){drawTypography(ctx,c,t,p.fps,spec,0,0,strict);ctx.restore();continue}let fs=48,lines;do{ctx.font=`700 ${fs}px system-ui`;lines=textWrap(ctx,c.text,860);if(lines.length<=3)break;fs-=4}while(fs>=28);lines=lines.slice(0,3);const dy=fs*1.25,h=lines.length*dy+44;ctx.fillStyle='#2c1948';round(ctx,-465,-30,930,h,17);ctx.fill();ctx.fillStyle='#fff4de';ctx.textAlign='center';lines.forEach((l,i)=>ctx.fillText(l,0,20+i*dy));ctx.restore()}
  if(!spec.fullBleed){ctx.fillStyle=ink?'#dac3f0':'#624332';ctx.font='600 25px system-ui';ctx.textAlign='left';ctx.fillText('CREATED WITH CARE',74,1840);ctx.textAlign='right';ctx.fillText(`${String(Math.floor(t)).padStart(2,'0')}s`,1005,1840);ctx.textAlign='left';}
- drawSceneTransition(ctx,canvas,p,t);
+ return valid;
+}
+async function render(canvas,p,t,strict=false){
+ const display=canvas,resourceSerial=renderSerial,b=transitionAt(p,t);
+ const composite=isCompositeTransition(b);
+ // Keep actual source seeks serialized and publish a complete composition only.
+ // The opposing frame is held at the exact boundary; no source trim overrun,
+ // hidden overlap, or reversal of active video playback.
+ if(composite){
+  transitionCurrentBuffer=sizedBuffer(transitionCurrentBuffer,canvas);
+  transitionOppositeBuffer=sizedBuffer(transitionOppositeBuffer,canvas);
+  const opposite=opposingBoundaryFrame(b);
+  await renderComposition(transitionCurrentBuffer,p,t,strict);
+  const cached=transitionCache;
+  if(!(cached&&cached.project===p&&cached.frame===opposite&&cached.width===canvas.width&&cached.height===canvas.height&&cached.serial===resourceSerial&&cached.strict===strict)){
+   transitionCache=null;
+   const valid=await renderComposition(transitionOppositeBuffer,p,opposite/p.fps,strict);
+   if(valid&&resourceSerial===renderSerial)transitionCache={project:p,frame:opposite,width:canvas.width,height:canvas.height,serial:resourceSerial,strict};
+  }
+  if(!strict&&(project!==p||resourceSerial!==renderSerial))return false;
+  const ctx=canvas.getContext('2d',{alpha:false});
+  const before=b.frame<b.cut;
+  drawCompositeTransition(ctx,canvas,b,before?transitionCurrentBuffer:transitionOppositeBuffer,before?transitionOppositeBuffer:transitionCurrentBuffer);
+  return true;
+ }
+ if(!strict&&mediaLayers(p.clips,t).some(c=>c.asset_id)){
+  mediaPreviewBuffer=sizedBuffer(mediaPreviewBuffer,canvas);canvas=mediaPreviewBuffer;
+ }
+ await renderComposition(canvas,p,t,strict);
+ drawSceneTransition(canvas.getContext('2d',{alpha:false}),canvas,p,t);
  if(canvas!==display){if(!strict&&(project!==p||resourceSerial!==renderSerial))return false;const dc=display.getContext('2d',{alpha:false});dc.save();dc.setTransform(1,0,0,1,0,0);dc.globalAlpha=1;dc.globalCompositeOperation='source-over';if('filter' in dc)dc.filter='none';dc.drawImage(canvas,0,0,display.width,display.height);dc.restore()}
  return true;
 }
@@ -399,4 +422,4 @@ if(headlessMode){
  };
 }
 $('provider').addEventListener('change',()=>{$('localDesign').disabled=$('provider').value!=='local'});
-async function boot(){try{let s=await api('/api/session');token=s.token;setVoiceoverAvailable(s.voiceover);setEfhubCaptureAvailable(s.efhub_capture);for(const o of $('provider').options){if(!s.providers[o.value]){o.disabled=true;o.textContent+=' (configure first)'}}await poll()}catch(e){toast(e.message,true)}}boot();
+async function boot(){try{let s=await api('/api/session');token=s.token;setVoiceoverAvailable(s.voiceover,s.elevenlabs_voiceover);setEfhubCaptureAvailable(s.efhub_capture);for(const o of $('provider').options){if(!s.providers[o.value]){o.disabled=true;o.textContent+=' (configure first)'}}await poll()}catch(e){toast(e.message,true)}}boot();

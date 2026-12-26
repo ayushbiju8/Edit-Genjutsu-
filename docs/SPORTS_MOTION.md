@@ -1,0 +1,7 @@
+# Sports motion layout
+
+The native Sports theme keeps the selected Base or observed Smart facts unchanged. It composes three role-relevant metrics into alternating asymmetric hero/secondary tile layouts or a horizontal midfield comparison ladder, with a larger exact-number focal point. The entry of each final measured bar is a geometric wipe, not fictitious count-up values. Delayed labels use a small clipped lift within their own box. Existing diagrams still use the backwards-compatible fade default.
+
+The larger contextual viewport aperture (.92 × .34 canvas fractions) improves source-page visibility without cropping or isolating artwork. Original aspect ratio and entire user-authorized screen remain intact. A slow 1.0 → 1.018 native transform on the metric layers adds subtle push-in; the original mapped visual is never transformed, and the exact source and build flags stay fixed and readable. All diagrams, entries and authored scale keyframes remain editable, undoable and part of the normal strict preview/encoding path.
+
+Use native diagram inspector Entry animation: fade (any), wipe (rectangle), or lift (label). Wipe geometry is bounded to the existing native rectangle, and lift remains clipped to the measured text box. Strict export still verifies every visible label's 28 logical pixel effective threshold. No browser DOM, third-party models, artwork downloads, external music, or new native dependency is required.

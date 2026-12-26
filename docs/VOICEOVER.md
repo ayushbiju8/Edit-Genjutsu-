@@ -1,5 +1,5 @@
 # Optional local native voiceover
-Voiceover is an explicit user action, separate from automatic editing and speech recognition. The editor has no bundled voice, paid model, cloud call or model downloader. Install a local Piper executable and an appropriate locally available licensed English eSpeak ONNX voice model/configuration; you are responsible for their licenses and installation. Configure absolute paths before starting the editor:
+Voiceover is an explicit user action, separate from automatic editing and speech recognition. Local Piper mode has no bundled voice, paid model, cloud call or model downloader. Install a local Piper executable and an appropriate locally available licensed English eSpeak ONNX voice model/configuration; you are responsible for their licenses and installation. Configure absolute paths before starting the editor:
 
 ```sh
 export EG_PIPER_BIN=/absolute/path/to/piper
@@ -7,7 +7,7 @@ export EG_PIPER_MODEL=/absolute/path/to/en_US-voice.onnx
 ./target/release/edit-genjutsu
 ```
 
-The corresponding `en_US-voice.onnx.json` must already exist. This initial implementation intentionally supports installed English eSpeak voices only; other languages and model types may require additional phonemizers and are not claimed offline. Use a trusted executable; the editor never accepts a binary path, shell command or arbitrary argument from a browser/API request. Its fixed Piper invocation reads only the user-provided text on stdin and emits PCM WAV to stdout. The native core performs no network request. The environment-configured executable/model and their libraries must themselves be trusted and fully installed.
+The corresponding `en_US-voice.onnx.json` must already exist. This initial implementation intentionally supports installed English eSpeak voices only; other languages and model types may require additional phonemizers and are not claimed offline. Use a trusted executable; the editor never accepts a binary path, shell command or arbitrary argument from a browser/API request. Its fixed Piper invocation reads only the user-provided text on stdin and emits PCM WAV to stdout. Local Piper mode performs no network request. The environment-configured executable/model and their libraries must themselves be trusted and fully installed.
 
 Click **Voiceover** in the Assets panel. The dialog shows availability, accepts one exact short plain-text paragraph (up to 500 characters and 1000 UTF-8 bytes, punctuation rather than newlines) and an explicit start/end frame range, initially the selected Scene interval or playhead to the project end. Click Generate locally. It does not automatically run when text changes or contact an external provider. The resulting original synthetic audio becomes a locally generated Asset plus a real **Voice** clip, inserted at the selected start with measured duration and at most one timeline frame of trailing silence. Existing speech, Music and SFX are untouched. Overlap with an existing Voice clip is refused; choose a different start or explicitly edit/remove the existing clip yourself. If the generated speech will not fit, shorten the text or select additional time; no automatic speech truncation or tempo/pitch change. Cancel requests are scoped to the exact local job and accepted only before the atomic commit.
 
@@ -31,3 +31,43 @@ Actual end-to-end integration test using already configured local Piper and Chro
 EG_PIPER_BIN=/absolute/piper EG_PIPER_MODEL=/absolute/en_US-voice.onnx EG_BINARY=target/release/edit-genjutsu EG_CHROMIUM=/path/to/chromium python3 tests/theme_narration_browser.py
 ```
 Original synthetic sports scripts only. Tests persisted exact scene text, all audible clips and waveforms, one undo/redo, 180-frame AAC/H.264 export, later-scene fit failure, exact job progress/cancellation and stale-project rollback after staged scene files.
+
+## Optional ElevenLabs BYOK cloud narration
+
+Offline Piper remains the default; no account, API call or fallback occurs
+automatically. To use an authorized ElevenLabs account, set these variables
+on the editor host before launch (do not put the key in the project, source
+code, command history, browser or screenshots):
+
+- `EG_ELEVENLABS_API_KEY`: your API key with text-to-speech permission.
+- `EG_ELEVENLABS_VOICE_ID`: an exact voice ID you are authorized to use, not
+  its display name. Choose a voice from your account or permitted voice library.
+- `EG_ELEVENLABS_MODEL_ID`: optional, defaults to `eleven_multilingual_v2`;
+  permitted alternatives: `eleven_flash_v2_5`, `eleven_turbo_v2_5`, `eleven_v3`.
+
+Restart the editor. Open **Voiceover**, select **ElevenLabs (BYOK cloud)**,
+review text or saved scene scripts, and explicitly acknowledge the cloud
+text/credit notice. Generate one voiceover or **Narrate this edit**. Each
+script is sent only when you invoke the chosen action. The provider may
+charge credits and process/retain text under its terms; do not submit
+private text unless you accept this. Cancellation, failure, and speech
+which doesn't fit the timeline may still consume credits; no retry, hidden
+paid fallback, or automatic rewrite is performed.
+
+The native backend uses the official
+[Create speech API](https://elevenlabs.io/docs/api-reference/text-to-speech/convert)
+with `output_format=pcm_24000`, fixed HTTPS destination, no redirects or
+proxy, a bounded 75-second per-request/180-second batch time limit, and a
+60-second raw PCM response cap. The resulting original 24 kHz mono PCM is
+validated and wrapped into WAV, then uses the same atomic revision,
+waveform, exact script, duration/overlap and cancellation checks as Piper.
+Each new asset records the ElevenLabs engine as synthetic provenance, not
+an API key or account/voice ID. No speech is cut off to make it fit. If
+your plan does not permit the requested format/model/voice, the error is
+reported without retrying or switching engine.
+
+Without credentials, the cloud option explains setup and cannot submit a
+job. The release is tested against an isolated localhost fake provider
+(synthetic PCM, invalid content, auth/limit, redirect, timeout, cancellation).
+No real paid ElevenLabs API request or specific cloud voice quality is
+claimed by those tests.

@@ -12,6 +12,14 @@ pub enum Kind {
     Label,
 }
 
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum RevealStyle {
+    #[default] Fade,
+    Wipe,
+    Lift,
+}
+impl RevealStyle {pub fn is_fade(&self)->bool{*self==Self::Fade}}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Primitive {
@@ -28,6 +36,8 @@ pub struct Primitive {
     pub opacity: f64,
     pub enter_frame: u32,
     pub enter_frames: u32,
+    #[serde(default,skip_serializing_if="RevealStyle::is_fade")]
+    pub reveal_style:RevealStyle,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -172,6 +182,7 @@ impl DiagramPlan {
             opacity: 1.,
             enter_frame: 0,
             enter_frames: 0,
+            reveal_style:RevealStyle::Fade,
         });
         spec.primitives.push(Primitive {
             kind: Kind::Label,
@@ -187,6 +198,7 @@ impl DiagramPlan {
             opacity: 1.,
             enter_frame: 0,
             enter_frames: 0,
+            reveal_style:RevealStyle::Fade,
         });
         spec
     }
@@ -214,6 +226,9 @@ impl Primitive {
             })
         {
             return Err("Diagram has invalid geometry, colors, text or reveal timing".into());
+        }
+        if (self.reveal_style==RevealStyle::Wipe && self.kind!=Kind::Rect) || (self.reveal_style==RevealStyle::Lift && self.kind!=Kind::Label) {
+            return Err("Wipe requires a rectangle; lift requires a label".into());
         }
         let dx = self.x2 - self.x;
         let dy = self.y2 - self.y;
@@ -266,6 +281,7 @@ mod tests {
             opacity: 1.,
             enter_frame: 0,
             enter_frames: 12,
+            reveal_style:RevealStyle::Fade,
         }
     }
     fn diagram_plan() -> DiagramPlan {
@@ -283,6 +299,7 @@ mod tests {
             opacity: 1.,
             enter_frame: 90,
             enter_frames: 60,
+            reveal_style:RevealStyle::Fade,
         };
         DiagramPlan {
             title: "Signal flow".into(),

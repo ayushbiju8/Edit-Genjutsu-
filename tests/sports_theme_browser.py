@@ -71,15 +71,19 @@ with tempfile.TemporaryDirectory(prefix="eg-sports-theme-") as tmp:
             p=st["project"];assert p.get("sports_build_mode","base")==("smart" if smart else "base");assert p["sports_dataset"]==dataset and p["sports_media"]=={first["efhub_id"]:asset["id"]}
             scenes=sorted((c for c in p["clips"] if c["track"]=="Scenes"),key=lambda c:c["start"])
             assert len(scenes)==n and all(c["presentation"]=="clean" and c["narration"] for c in scenes)
+            assert scenes[0]["transition"]["kind"]=="cut" and scenes[1]["transition"]["kind"]=="wipe_left" and scenes[-1]["transition"]["kind"]=="split_reveal"
+            assert all(abs(a["start"]+a["duration"]-b["start"])<1e-7 for a,b in zip(scenes,scenes[1:]))
             assert abs(scenes[-1]["start"]+scenes[-1]["duration"]-duration)<1e-7
             medias=[c for c in p["clips"] if c["track"]=="Media"]
             assert len(medias)==1 and medias[0]["asset_id"]==asset["id"]
-            assert medias[0]["effects"]["fit"]=="contain" and medias[0]["effects"]["inset"]=={"x":.075,"y":.15,"width":.85,"height":.29}
+            assert medias[0]["effects"]["fit"]=="contain" and medias[0]["effects"]["inset"]=={"x":.04,"y":.145,"width":.92,"height":.34}
             assert all(medias[0]["effects"][k]==1 for k in ["brightness","saturation","contrast"]) and medias[0]["effects"]["blur"]==0
             graphics=[c for c in p["clips"] if c.get("diagram")]
             assert len(graphics)>=n+len(dataset["cards"])
             assert len([e for e in events if e["worker"]=="Motion" and e["phase"]=="committed" and e.get("target")])==len(graphics)
             role_stats=[c for c in graphics if c["text"]==first["name"]+" · Stats"][0]
+            assert role_stats["keyframes"][0]["property"]=="scale" and role_stats["keyframes"][-1]["value"]>1
+            assert any(q.get("reveal_style")=="wipe" for q in role_stats["diagram"]["primitives"])
             header=[c for c in graphics if c["text"]==first["name"]+" · Full capture frame"][0]
             assert str(dataset["trained_builds"][first["efhub_id"]]["display_ovr"] if smart else first["base_ovr"]) in [q["text"] for q in header["diagram"]["primitives"]]
             assert role_stats["diagram"]["primitives"][0]["text"].startswith("SMART ATTRIBUTES" if smart else "BASE ATTRIBUTES")

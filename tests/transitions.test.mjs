@@ -34,3 +34,24 @@ test('painter covers the complete Canvas at cut and restores state',()=>{
  assert.deepEqual(ops,['save',[1,0,0,1,0,0],[0,0,540,960],'restore']);
  assert.equal(ctx.globalAlpha,1);assert.equal(ctx.fillStyle,'#ffffff');
 });
+import {isCompositeTransition,opposingBoundaryFrame,drawCompositeTransition} from '../web/transitions.mjs';
+test('composite modes use eased centered timing and exact opposing boundary samples',()=>{
+ for(const kind of ['wipe_left','push_up','split_reveal'])for(const fps of [24,25,30]){
+  const c=clip('b',1,1,6,kind),p={fps,clips:[clip('a',0,1),c]};
+  const before=transitionAt(p,(fps-3)/fps),mid=transitionAt(p,1),after=transitionAt(p,(fps+3)/fps);
+  assert.ok(isCompositeTransition(before));assert.equal(before.phase,.15625);assert.equal(mid.phase,.5);assert.equal(after.phase,.84375);
+  assert.equal(opposingBoundaryFrame(before),fps);assert.equal(opposingBoundaryFrame(mid),fps-1);assert.equal(opposingBoundaryFrame(after),fps-1);
+  assert.equal(transitionAt(p,(fps-6)/fps),null);assert.equal(transitionAt(p,(fps+6)/fps),null);
+  const short=clip('short',1,2/fps,60,kind);assert.equal(sceneBoundary({fps,clips:[clip('a',0,1),short]},short).half,1);
+ }
+});
+test('composite paints actual two sources with integer edges and no color overlay',()=>{
+ const out={},inc={},ops=[],ctx={save:()=>ops.push('save'),restore:()=>ops.push('restore'),setTransform:()=>{},drawImage:(...x)=>ops.push(x)};
+ const canvas={width:540,height:960};
+ drawCompositeTransition(ctx,canvas,{kind:'wipe_left',phase:.5},out,inc);
+ assert.deepEqual(ops,['save',[out,0,0,540,960],[inc,270,0,270,960,270,0,270,960],'restore']);ops.length=0;
+ drawCompositeTransition(ctx,canvas,{kind:'push_up',phase:.5},out,inc);
+ assert.deepEqual(ops,['save',[out,0,-480,540,960],[inc,0,480,540,960],'restore']);ops.length=0;
+ drawCompositeTransition(ctx,canvas,{kind:'split_reveal',phase:.5},out,inc);
+ assert.deepEqual(ops,['save',[out,0,0,540,960],[inc,135,0,270,960,135,0,270,960],'restore']);
+});

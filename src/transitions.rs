@@ -9,6 +9,9 @@ pub enum TransitionKind {
     Cut,
     DipBlack,
     DipWhite,
+    WipeLeft,
+    PushUp,
+    SplitReveal,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,7 +27,11 @@ impl SceneTransition {
         }
         match self.kind {
             TransitionKind::Cut if self.frames == 0 => Ok(()),
-            TransitionKind::DipBlack | TransitionKind::DipWhite
+            TransitionKind::DipBlack
+            | TransitionKind::DipWhite
+            | TransitionKind::WipeLeft
+            | TransitionKind::PushUp
+            | TransitionKind::SplitReveal
                 if (1..=60).contains(&self.frames) =>
             {
                 Ok(())
@@ -39,6 +46,25 @@ mod tests {
     use super::*;
     use crate::model::{Clip, Command, Project};
 
+    #[test]
+    fn composite_transitions_validate_and_do_not_change_legacy_defaults() {
+        for kind in [
+            TransitionKind::WipeLeft,
+            TransitionKind::PushUp,
+            TransitionKind::SplitReveal,
+        ] {
+            let t = SceneTransition { kind, frames: 6 };
+            assert!(t.validate(true).is_ok());
+            assert!(t.validate(false).is_err());
+            assert!(SceneTransition { kind, frames: 0 }.validate(true).is_err());
+            assert!(SceneTransition { kind, frames: 61 }.validate(true).is_err());
+            assert_eq!(
+                serde_json::from_value::<SceneTransition>(serde_json::to_value(t).unwrap())
+                    .unwrap(),
+                t
+            );
+        }
+    }
     #[test]
     fn transition_is_validated_and_survives_edits() {
         let mut c = Clip::new("Scenes", 1., 2., "Incoming");

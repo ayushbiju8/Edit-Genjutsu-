@@ -1,16 +1,22 @@
-// Explicit local voiceover action; no inference is triggered by editing text.
-let available=false,button,dialog,active=null,opened=null,options=null;
+// Explicit voiceover action; cloud is opt-in per job, never implicit.
+let available=false,cloudAvailable=false,button,dialog,active=null,opened=null,options=null;
 const $=id=>document.getElementById(id);
 const element=(tag,id,text)=>{const e=document.createElement(tag);if(id)e.id=id;if(text)e.textContent=text;return e};
 function field(label,input){const l=document.createElement('label');l.textContent=label;l.append(input);return l}
+function chosen(){return $('voiceoverEngine')?.value||'piper'}
+function ready(){return chosen()==='elevenlabs'?cloudAvailable&&$('voiceoverConsent').checked:available}
+function refreshEngine(){
+ const cloud=chosen()==='elevenlabs';$('voiceoverConsentWrap').hidden=!cloud;$('voiceoverConsent').checked=false;$('voiceoverSetup').hidden=cloud?cloudAvailable:available;$('voiceoverSetup').textContent=cloud?'Configure EG_ELEVENLABS_API_KEY, EG_ELEVENLABS_VOICE_ID and optional EG_ELEVENLABS_MODEL_ID on the editor host; restart. No API key in this browser.':'Set EG_PIPER_BIN and EG_PIPER_MODEL to absolute installed local paths, then restart the editor.';
+ $('voiceoverGenerate').textContent=cloud?'Generate with ElevenLabs':'Generate locally';
+}
 function hint(){
  if(!opened)return;
  const fps=opened.project.fps,a=Number($('voiceoverStart').value),b=Number($('voiceoverEnd').value);
  $('voiceoverTiming').textContent=Number.isInteger(a)&&Number.isInteger(b)&&b>a?`${(a/fps).toFixed(2)}s – ${(b/fps).toFixed(2)}s (max ${((b-a)/fps).toFixed(2)}s)`:'Choose a valid frame range.';
  const text=$('voiceoverText').value,invalid=/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(text);
  $('voiceoverCount').textContent=`${Array.from(text).length}/500 characters · ${new TextEncoder().encode(text).length}/1000 bytes`+(invalid?' · Use one paragraph without line breaks.':'');
- $('voiceoverBatch').disabled=!available||!!active||!opened.scripts?.length||!!opened.batchBlocked;
- $('voiceoverGenerate').disabled=!available||!!active||!text.trim()||text.length>1000||Array.from(text).length>500||new TextEncoder().encode(text).length>1000||invalid||!Number.isInteger(a)||!Number.isInteger(b)||a<0||b<=a||b>opened.total;
+ $('voiceoverBatch').disabled=!ready()||!!active||!opened.scripts?.length||!!opened.batchBlocked;
+ $('voiceoverGenerate').disabled=!ready()||!!active||!text.trim()||text.length>1000||Array.from(text).length>500||new TextEncoder().encode(text).length>1000||invalid||!Number.isInteger(a)||!Number.isInteger(b)||a<0||b<=a||b>opened.total;
 }
 function setRange(mode){
  if(!opened)return;
@@ -26,7 +32,7 @@ function renderScripts(){
  const totalChars=scripts.reduce((n,c)=>n+Array.from(c.narration).length,0),totalBytes=scripts.reduce((n,c)=>n+new TextEncoder().encode(c.narration).length,0),seconds=scripts.reduce((n,c)=>n+c.duration,0);
  const overlap=scripts.some(c=>opened.project.clips.some(v=>v.track==='Voice'&&v.start<c.start+c.duration-1e-6&&v.start+v.duration>c.start+1e-6));
  opened.batchBlocked=overlap||scripts.length>12||totalChars>2000||totalBytes>4000||seconds>60.00001;
- $('voiceoverBatchSummary').textContent=scripts.length?`${scripts.length} scripted scene${scripts.length===1?'':'s'} · ${seconds.toFixed(1)}s of ranges. Exact text, locally synthesized. Other scenes remain silent.`:'No saved scene narration scripts in this edit. Generate a themed edit, or create a single voiceover below.';
+ $('voiceoverBatchSummary').textContent=scripts.length?`${scripts.length} scripted scene${scripts.length===1?'':'s'} · ${seconds.toFixed(1)}s of ranges. Exact text, using the selected engine. Other scenes remain silent.`:'No saved scene narration scripts in this edit. Generate a themed edit, or create a single voiceover below.';
  if(overlap)$('voiceoverBatchSummary').textContent+=' Existing Voice overlaps a scripted scene; remove that clip explicitly or use a different range.';
  else if(opened.batchBlocked)$('voiceoverBatchSummary').textContent+=' Exceeds batch limits (12 scenes, 60 seconds, 2000 characters and 4000 UTF-8 bytes).';
  for(const c of scripts.slice(0,12)){
@@ -37,7 +43,8 @@ function renderScripts(){
  $('voiceoverBatch').textContent=scripts.length?`Narrate this edit (${scripts.length})`:'Narrate this edit';
 }
 function busyState(isBusy){
- for(const id of ['voiceoverText','voiceoverScope','voiceoverStart','voiceoverEnd'])$(id).disabled=isBusy||!available;
+ for(const id of ['voiceoverText','voiceoverScope','voiceoverStart','voiceoverEnd'])$(id).disabled=isBusy||!(chosen()==='elevenlabs'?cloudAvailable:available);
+ $('voiceoverEngine').disabled=isBusy;$('voiceoverConsent').disabled=isBusy||!cloudAvailable;
  $('voiceoverClose').disabled=isBusy;
  $('voiceoverCancel').hidden=!isBusy;$('voiceoverCancel').disabled=!isBusy;
  hint();
@@ -46,8 +53,10 @@ export function initVoiceoverControls(opts){
  if(button)return;options=opts;
  button=element('button','voiceoverButton','＋ Voiceover');button.type='button';button.className='small-btn';button.hidden=false;button.disabled=true;
  document.querySelector('.assets .panelhead').append(button);
- dialog=element('dialog','voiceoverDialog');const title=element('h3','', 'Generate local voiceover');
+ dialog=element('dialog','voiceoverDialog');const title=element('h3','', 'Generate voiceover');
  const setup=element('p','voiceoverSetup','Available only with an installed English Piper voice. No internet, account or paid provider. Set EG_PIPER_BIN and EG_PIPER_MODEL to absolute local paths, then restart the editor.');
+ const engine=element('select','voiceoverEngine');engine.append(new Option('Local Piper (offline)','piper'),new Option('ElevenLabs (BYOK cloud)','elevenlabs'));engine.setAttribute('aria-label','Voiceover engine');
+ const consent=element('input','voiceoverConsent');consent.type='checkbox';const consentWrap=element('label','voiceoverConsentWrap');consentWrap.append(consent,document.createTextNode(' Send exact narration text to ElevenLabs using my configured account. Credits/charges may apply even if canceled or speech does not fit.'));consentWrap.hidden=true;
  const description=element('p','','Speak exactly the supplied text. The new synthetic narration is added to Voice at the chosen frame range. Existing Voice overlaps are refused; Music and SFX remain unchanged.');
  const batchArea=element('section','voiceoverBatchArea');batchArea.append(element('h4','','Narrate a scripted edit'));
  const batchSummary=element('p','voiceoverBatchSummary','');
@@ -67,8 +76,9 @@ export function initVoiceoverControls(opts){
  const generate=element('button','voiceoverGenerate','Generate locally');generate.type='submit';generate.className='primary';
  const cancel=element('button','voiceoverCancel','Cancel generation');cancel.type='button';cancel.hidden=true;
  row.append(close,cancel,generate);form.append(field('Exact text',text),count,field('Range starting point',scope),field('Start frame',start),field('End frame (exclusive)',end),timing,status,row);
- dialog.append(title,setup,description,batchArea,status,form);document.body.append(dialog);
+ dialog.append(title,field('Voiceover engine',engine),setup,consentWrap,description,batchArea,status,form);document.body.append(dialog);
  const style=element('style');style.textContent=`
+ #voiceoverConsentWrap[hidden]{display:none}#voiceoverConsentWrap{display:block!important;color:#fedca2}#voiceoverConsentWrap[hidden]{display:none!important}#voiceoverDialog #voiceoverConsent{width:auto;margin-right:5px}
  #voiceoverButton{font-size:10px;white-space:nowrap;padding:3px 7px}
  #voiceoverDialog{background:#22163f;color:#f2eafb;border:1px solid #77539d;border-radius:10px;width:min(530px,92vw);max-height:88vh;overflow:auto;padding:20px;box-shadow:0 18px 80px #0008}
  #voiceoverDialog::backdrop{background:#0e0a19b8}#voiceoverDialog h3{font-size:16px;margin:0 0 8px}#voiceoverDialog p,#voiceoverDialog small{font-size:12px;color:#c6b6de;line-height:1.5}
@@ -82,30 +92,30 @@ export function initVoiceoverControls(opts){
   scope.options[1].disabled=opened.selected?.track!=='Scenes';scope.value=scope.options[1].disabled?'playhead':'scene';
   text.value='';status.textContent='';status.className='';
   start.max=opened.total-1;end.max=opened.total;
-  setup.hidden=available;renderScripts();setRange(scope.value);busyState(false);dialog.showModal();
+  engine.value="piper";refreshEngine();renderScripts();setRange(scope.value);busyState(false);dialog.showModal();
  };
- text.oninput=hint;start.oninput=hint;end.oninput=hint;
+ engine.onchange=()=>{refreshEngine();busyState(false)};consent.onchange=hint;text.oninput=hint;start.oninput=hint;end.oninput=hint;
  dialog.addEventListener('cancel',e=>{if(active)e.preventDefault()});
  async function runJob(batchMode){
   if(active||!opened||(batchMode?batch.disabled:generate.disabled))return;
   const current=options.context();
   if(current.projectId!==opened.projectId||current.project?.revision!==opened.project.revision){status.textContent='Project changed. Close and reopen this dialog.';status.className='error';return}
   const id=crypto.randomUUID().replaceAll('-','');active={id,projectId:opened.projectId,cancelling:false};
-  const job=active,body={request_id:id,project_id:opened.projectId,revision:opened.project.revision};
-  status.textContent=batchMode?`Synthesizing ${opened.scripts.length} scenes locally… no clips will be added until all are ready.`:'Synthesizing with local Piper…';
+  const cloud=chosen()==='elevenlabs';const job=active,body={request_id:id,project_id:opened.projectId,revision:opened.project.revision,engine:chosen(),cloud_consent:cloud&&consent.checked};
+  status.textContent=batchMode?`Synthesizing ${opened.scripts.length} scenes with ${cloud?'ElevenLabs':'local Piper'}… no clips will be added until all are ready.`:`Synthesizing with ${cloud?'ElevenLabs':'local Piper'}…`;
   status.className='';busyState(true);
   let timer=null,polling=false;
   if(batchMode&&options.progress)timer=setInterval(async()=>{
    if(active!==job||job.cancelling||polling)return;polling=true;
    try{const r=await options.progress({request_id:id,project_id:job.projectId});
-    if(active===job&&!job.cancelling&&r.active)status.textContent=`Synthesized ${r.completed}/${r.total} scenes locally. Committing only after all are ready…`;
+    if(active===job&&!job.cancelling&&r.active)status.textContent=`Synthesized ${r.completed}/${r.total} scenes. Committing only after all are ready…`;
    }catch{}finally{polling=false}
   },700);
   try{
    const result=batchMode?await options.generateBatch(body):await options.generate({...body,text:text.value,start_frame:Number(start.value),end_frame:Number(end.value)});
    active=null;busyState(false);dialog.close();options.done?.(result);
   }catch(error){
-   active=null;status.textContent=error.message;status.className='error';busyState(false);
+   active=null;consent.checked=false;status.textContent=error.message;status.className='error';busyState(false);
   }finally{if(timer)clearInterval(timer)}
  }
  form.onsubmit=e=>{e.preventDefault();void runJob(false)};
@@ -116,10 +126,10 @@ export function initVoiceoverControls(opts){
   try{
    const result=await options.cancel({request_id:job.id,project_id:job.projectId});
    if(active!==job)return;
-   status.textContent=result.cancelled?'Cancelling local synthesis…':'Job may have already ended; wait for its result.';
+   status.textContent=result.cancelled?'Cancelling synthesis…':'Job may have already ended; wait for its result.';
    if(!result.cancelled){job.cancelling=false;cancel.disabled=false}
   }catch(error){if(active===job){job.cancelling=false;status.textContent=error.message;cancel.disabled=false}}
  };
 }
-export function setVoiceoverAvailable(value){available=value===true;if(button)button.title=available?'Generate synthetic narration from exact text with local Piper':'Configure a local English Piper model first'}
+export function setVoiceoverAvailable(value,cloud=false){available=value===true;cloudAvailable=cloud===true;if(button)button.title=available||cloudAvailable?'Generate synthetic narration from exact text with the explicitly selected engine':'Configure local Piper or ElevenLabs BYOK first'}
 export function syncVoiceoverControls(blocked){if(button)button.disabled=!!blocked||!!active}

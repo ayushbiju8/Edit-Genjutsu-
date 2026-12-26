@@ -29,3 +29,14 @@ test('measured label fit checks width, box height and animated clip scale',()=>{
  assert.equal(fitDiagramLabel(ctx,{...p,x2:.235}).readable,false);
  assert.equal(fitDiagramLabel(ctx,{...p,y2:.225},.5).readable,false);
 });
+
+test('entry styles are typed, backward compatible and kind constrained',()=>{
+ const d=diagramPreset(90).spec;
+ assert.equal(validateDiagram(d),d);
+ d.primitives[0].reveal_style='wipe';d.primitives[1].reveal_style='lift';
+ assert.equal(validateDiagram(d),d);
+ for(const [i,style] of [[0,'lift'],[1,'wipe'],[0,'arbitrary_script']]){
+  const bad=structuredClone(d);bad.primitives[i].reveal_style=style;
+  assert.throws(()=>validateDiagram(bad));
+ }
+});

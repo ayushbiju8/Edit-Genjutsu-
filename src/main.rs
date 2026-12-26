@@ -24,6 +24,7 @@ mod transitions;
 mod typography;
 mod visual;
 mod voiceover;
+mod elevenlabs;
 mod workspace_lock;
 mod youtube;
 use axum::{
@@ -215,7 +216,7 @@ fn commit(
 }
 async fn info(State(a): State<App>) -> Json<Value> {
     Json(
-        json!({"token":*a.token,"voiceover":voiceover::available(),"efhub_capture":efhub_capture::available(),"mcp":std::env::var("EG_ALLOW_MCP").as_deref()==Ok("1"),"providers":{"local":true,"freellm":std::env::var("EG_LLM_KEY").is_ok()&&std::env::var("EG_LLM_MODEL").is_ok(),"antigravity":std::env::var("EG_ALLOW_AGY").as_deref()==Ok("1")}}),
+        json!({"token":*a.token,"voiceover":voiceover::available(),"elevenlabs_voiceover":voiceover::elevenlabs_available(),"efhub_capture":efhub_capture::available(),"mcp":std::env::var("EG_ALLOW_MCP").as_deref()==Ok("1"),"providers":{"local":true,"freellm":std::env::var("EG_LLM_KEY").is_ok()&&std::env::var("EG_LLM_MODEL").is_ok(),"antigravity":std::env::var("EG_ALLOW_AGY").as_deref()==Ok("1")}}),
     )
 }
 async fn snapshot(State(a): State<App>, Query(q): Query<SnapshotQuery>) -> Json<Snapshot> {
@@ -890,7 +891,7 @@ async fn run_sports_workers(a: &App, g: Generate) -> Result<(), String> {
         "Committing exact factual scene narration and role-aware outline",
     )
     .await;
-    for (scene, (lo, hi)) in scenes.iter().zip(&spans) {
+    for (index, (scene, (lo, hi))) in scenes.iter().zip(&spans).enumerate() {
         let mut c = Clip::new(
             "Scenes",
             *lo as f64 / fps,
@@ -901,6 +902,22 @@ async fn run_sports_workers(a: &App, g: Generate) -> Result<(), String> {
         c.style = "ink".into();
         c.motion = "none".into();
         c.narration = Some(scene.narration.clone());
+        // Deliberate transitions at changes of editorial purpose. Most card
+        // comparisons retain clean cuts, not an effect at every boundary.
+        let kind = if index == 1 {
+            transitions::TransitionKind::WipeLeft
+        } else if index == scenes.len().saturating_sub(1) {
+            transitions::TransitionKind::SplitReveal
+        } else if index == scenes.len().saturating_sub(2) && index > 1 {
+            transitions::TransitionKind::PushUp
+        } else if index > 1 && index % 3 == 0 {
+            transitions::TransitionKind::WipeLeft
+        } else {
+            transitions::TransitionKind::Cut
+        };
+        if kind != transitions::TransitionKind::Cut {
+            c.transition = transitions::SceneTransition { kind, frames: (snapshot.fps / 6).max(1) };
+        }
         job_commit(
             a,
             "Script",
@@ -985,6 +1002,15 @@ async fn run_sports_workers(a: &App, g: Generate) -> Result<(), String> {
             c.style = "diagram".into();
             c.motion = "none".into();
             c.diagram = Some(d);
+            // Deliberate camera-like push on the authored metric layer only.
+            // Screenshot aperture and factual source remain untouched.
+            if name.ends_with(" · Stats") {
+                let last=(*hi-*lo).saturating_sub(1);
+                c.keyframes=vec![
+                    crate::keyframes::Keyframe::new(crate::keyframes::Property::Scale,0,1.,crate::keyframes::EASE_OUT),
+                    crate::keyframes::Keyframe::new(crate::keyframes::Property::Scale,last,1.018,crate::keyframes::LINEAR),
+                ];
+            }
             job_commit(
                 a,
                 "Motion",
@@ -1032,7 +1058,7 @@ async fn run_sports_workers(a: &App, g: Generate) -> Result<(), String> {
         a,
         "Sound",
         "done",
-        "No automatic model or music calls; optional local voiceover available separately",
+        "No automatic model or music calls; optional explicitly selected voiceover available separately",
     )
     .await;
     job_event(
@@ -1194,6 +1220,9 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
             transitions::TransitionKind::Cut => "Created editable story beat",
             transitions::TransitionKind::DipBlack => "Created story beat with dip to black",
             transitions::TransitionKind::DipWhite => "Created story beat with dip to white",
+            transitions::TransitionKind::WipeLeft => "Created story beat with directional wipe",
+            transitions::TransitionKind::PushUp => "Created story beat with vertical push",
+            transitions::TransitionKind::SplitReveal => "Created story beat with split reveal",
         };
         let mut styled_message = message.to_owned();
         if c.typography.is_some() {

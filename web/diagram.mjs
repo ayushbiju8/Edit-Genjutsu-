@@ -10,7 +10,7 @@ const plain=s=>typeof s==='string'&&[...s].length<=48&&!/[\u0000-\u001f\u007f-\u
 export function validateDiagram(d){
  if(!int(d.layer,-8,8)||!Array.isArray(d.primitives)||d.primitives.length<1||d.primitives.length>24)throw Error('Diagram requires 1–24 primitive layers and clip layer -8..8');
  for(const p of d.primitives){
-  if(!kinds.includes(p.kind)||![p.x,p.y,p.x2,p.y2,p.opacity].every(v=>inRange(v,0,1))||
+  if(!['fade','wipe','lift'].includes(p.reveal_style||'fade')||(p.reveal_style==='wipe'&&p.kind!=='rect')||(p.reveal_style==='lift'&&p.kind!=='label')||!kinds.includes(p.kind)||![p.x,p.y,p.x2,p.y2,p.opacity].every(v=>inRange(v,0,1))||
     !color(p.fill)||!color(p.stroke)||!inRange(p.stroke_width,1,24)||!int(p.font_size,24,128)||
     !int(p.enter_frame,0,180)||!int(p.enter_frames,0,60)||!plain(p.text))throw Error('Invalid diagram geometry, colors, text or reveal timing');
   const dx=p.x2-p.x,dy=p.y2-p.y;
@@ -88,9 +88,12 @@ export function drawDiagram(ctx,c,t,fps,strict=false){
  const m=motion(c,t,fps);
  ctx.save();ctx.translate(W/2+m.x,H/2+m.y);ctx.rotate(m.rotation);ctx.scale(m.s,m.s);ctx.translate(-W/2,-H/2);
  for(const [i,p] of c.diagram.primitives.entries()){
-  const alpha=m.alpha*p.opacity*reveal(p,c,t,fps);if(alpha<=0)continue;
+  const progress=reveal(p,c,t,fps),style=p.reveal_style||'fade';
+  const alpha=m.alpha*p.opacity*(style==='wipe'?(progress>0?1:0):progress);if(alpha<=0)continue;
   const x=p.x*W,y=p.y*H,x2=p.x2*W,y2=p.y2*H,w=x2-x,h=y2-y;
-  ctx.save();ctx.globalAlpha*=alpha;ctx.lineWidth=p.stroke_width;ctx.lineJoin='round';ctx.lineCap='round';ctx.strokeStyle=p.stroke==='none'?'#000000':p.stroke;ctx.fillStyle=p.fill==='none'?'#000000':p.fill;
+  ctx.save();ctx.globalAlpha*=alpha;
+  if(style==='wipe'){ctx.beginPath();ctx.rect(x,y,w*progress,h);ctx.clip()}
+ctx.lineWidth=p.stroke_width;ctx.lineJoin='round';ctx.lineCap='round';ctx.strokeStyle=p.stroke==='none'?'#000000':p.stroke;ctx.fillStyle=p.fill==='none'?'#000000':p.fill;
   if(p.kind==='label'){
    const fit=fitDiagramLabel(ctx,p,m.s);
    // Ignore effectively transparent or wholly off-canvas entry frames.
@@ -101,7 +104,7 @@ export function drawDiagram(ctx,c,t,fps,strict=false){
    }
    ctx.beginPath();ctx.rect(x,y,w,h);ctx.clip();
    ctx.font=labelFont(fit.size);ctx.textAlign='center';ctx.textBaseline='middle';
-   ctx.fillText(p.text,x+w/2,y+h/2,fit.maxWidth);
+   ctx.fillText(p.text,x+w/2,y+h/2+(style==='lift'?Math.min(20,h*.18)*(1-progress):0),fit.maxWidth);
   }else if(p.kind==='line'||p.kind==='arrow'){
    ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x2,y2);ctx.stroke();
    if(p.kind==='arrow'){
@@ -127,6 +130,7 @@ function currentToDraft(){
  if(!draft)return;
  const p=draft.primitives[index];
  for(const k of numeric)p[k]=$('diagram_'+k).valueAsNumber;
+ p.reveal_style=$('diagram_reveal_style').value;if(p.reveal_style==='fade')delete p.reveal_style;
  for(const k of ['kind','fill','stroke','text'])p[k]=$('diagram_'+k).value.trim();
  draft.layer=$('diagramLayer').valueAsNumber;
 }
@@ -151,6 +155,7 @@ function showPrimitive(){
  picker.replaceChildren(...draft.primitives.map((v,i)=>new Option(`${i+1}. ${v.kind} ${v.text||''}`,String(i))));
  picker.value=index;
  for(const [k,v]of Object.entries(p))$('diagram_'+k).value=v;
+ $('diagram_reveal_style').value=p.reveal_style||'fade';
  $('diagramLayer').value=draft.layer;
  $('diagramUp').disabled=index===draft.primitives.length-1;
  $('diagramDown').disabled=index===0;
@@ -169,7 +174,8 @@ export function installDiagramInspector(){
  function move(delta){currentToDraft();const next=index+delta;if(next<0||next>=draft.primitives.length)return;[draft.primitives[index],draft.primitives[next]]=[draft.primitives[next],draft.primitives[index]];index=next;showPrimitive()}
  button(buttons,'diagramUp','Forward',()=>move(1));button(buttons,'diagramDown','Back',()=>move(-1));
  const type=control('diagram_kind','select');for(const k of kinds)type.add(new Option(k,k));label(panel,'Kind',type);
- type.onchange=()=>{if(type.value==='label'){if($('diagram_fill').value==='none')$('diagram_fill').value='#ffffff';if(!$('diagram_text').value)$('diagram_text').value='Label'}else $('diagram_text').value='';if(['line','arrow'].includes(type.value)&&$('diagram_stroke').value==='none')$('diagram_stroke').value='#83e6d1'};
+ const revealStyle=control('diagram_reveal_style','select');for(const k of ['fade','wipe','lift'])revealStyle.add(new Option(k,k));label(panel,'Entry animation',revealStyle);
+ type.onchange=()=>{revealStyle.value='fade';if(type.value==='label'){if($('diagram_fill').value==='none')$('diagram_fill').value='#ffffff';if(!$('diagram_text').value)$('diagram_text').value='Label'}else $('diagram_text').value='';if(['line','arrow'].includes(type.value)&&$('diagram_stroke').value==='none')$('diagram_stroke').value='#83e6d1'};
  const fields=[['x','Start / left X',0,1,.01],['y','Start / top Y',0,1,.01],['x2','End / right X',0,1,.01],['y2','End / bottom Y',0,1,.01],['stroke_width','Stroke px',1,24,1],['font_size','Label size',24,128,1],['opacity','Opacity',0,1,.05],['enter_frame','Reveal starts (frame)',0,180,1],['enter_frames','Fade frames',0,60,1]];
  for(const [k,t,min,max,step]of fields)label(panel,t,control('diagram_'+k,'number',{min,max,step}));
  for(const [k,t,maxLength]of [['fill','Fill (#hex / none)',7],['stroke','Stroke (#hex / none)',7],['text','Label text',48]])label(panel,t,control('diagram_'+k,'text',{maxLength}));

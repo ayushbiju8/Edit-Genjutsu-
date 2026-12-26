@@ -1,5 +1,5 @@
-//! Optional local Piper narration. The user explicitly supplies text and a
-//! frame range; no provider, model download, arbitrary args or shell execution.
+//! Explicit narration with offline Piper or opt-in ElevenLabs BYOK. Exact text,
+//! bounded duration, no fallback, and atomic timeline insertion.
 use crate::{
     Api, App, ErrApi, UploadGuard, busy, conflict, err, event,
     model::{Asset, Clip, Project},
@@ -41,10 +41,20 @@ const MAX_BATCH_SECONDS: u32 = 60;
 const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
 const BATCH_TIMEOUT: Duration = Duration::from_secs(180);
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceEngine {
+    #[default]
     Piper,
+    Elevenlabs,
+}
+impl VoiceEngine {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Piper => "Local Piper",
+            Self::Elevenlabs => "ElevenLabs",
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -118,6 +128,57 @@ fn configured() -> Result<Config, String> {
 pub fn available() -> bool {
     configured().is_ok()
 }
+pub fn elevenlabs_available() -> bool {
+    crate::elevenlabs::available()
+}
+#[derive(Clone)]
+enum EngineConfig {
+    Local(Config),
+    Cloud(crate::elevenlabs::Config),
+}
+fn engine_config(engine: VoiceEngine, cloud_consent: bool) -> Result<EngineConfig, String> {
+    match engine {
+        VoiceEngine::Piper => configured().map(EngineConfig::Local),
+        VoiceEngine::Elevenlabs => {
+            if !cloud_consent {
+                return Err("Explicitly confirm sending narration text to ElevenLabs and possible credit use".into());
+            }
+            crate::elevenlabs::configured().map(EngineConfig::Cloud)
+        }
+    }
+}
+async fn synthesize_engine(
+    cfg: EngineConfig,
+    scratch: &Path,
+    text: &str,
+    cancel: watch::Receiver<bool>,
+    limit: Duration,
+) -> Result<Vec<u8>, String> {
+    match cfg {
+        EngineConfig::Local(cfg) => synthesis(cfg, scratch, text, cancel, limit).await,
+        EngineConfig::Cloud(cfg) => {
+            let raw = crate::elevenlabs::synthesize(cfg, text, cancel, limit).await?;
+            // Wrap the actual raw PCM in RIFF without padding yet. The common
+            // validator/frame-pad below preserves all original spoken samples.
+            let rate = crate::elevenlabs::RATE;
+            let mut wav = Vec::with_capacity(raw.len() + 44);
+            wav.extend(b"RIFF");
+            wav.extend(((raw.len() + 36) as u32).to_le_bytes());
+            wav.extend(b"WAVEfmt ");
+            wav.extend(16u32.to_le_bytes());
+            wav.extend(1u16.to_le_bytes());
+            wav.extend(1u16.to_le_bytes());
+            wav.extend(rate.to_le_bytes());
+            wav.extend((rate * 2).to_le_bytes());
+            wav.extend(2u16.to_le_bytes());
+            wav.extend(16u16.to_le_bytes());
+            wav.extend(b"data");
+            wav.extend((raw.len() as u32).to_le_bytes());
+            wav.extend(raw);
+            Ok(wav)
+        }
+    }
+}
 
 struct Active {
     id: String,
@@ -187,6 +248,10 @@ pub struct Request {
     text: String,
     start_frame: u32,
     end_frame: u32,
+    #[serde(default)]
+    engine: VoiceEngine,
+    #[serde(default)]
+    cloud_consent: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -320,6 +385,7 @@ async fn synthesis(
         .arg(config.model.parent().ok_or("Missing model folder")?)
         .current_dir(scratch)
         .env("TMPDIR", scratch)
+        .env_remove("EG_ELEVENLABS_API_KEY")
         .env("HF_HUB_OFFLINE", "1")
         .env("TRANSFORMERS_OFFLINE", "1")
         .env("OMP_NUM_THREADS", "2")
@@ -393,7 +459,7 @@ fn parse_wav(b: &[u8]) -> Result<Pcm<'_>, String> {
         || b.get(8..12) != Some(b"WAVE")
         || u32le(b, 4).map(|n| n as usize + 8) != Some(b.len())
     {
-        return Err("Piper did not produce a complete RIFF WAV".into());
+        return Err("Voiceover did not produce a complete RIFF WAV".into());
     }
     let mut cursor = 12;
     let mut fmt = None;
@@ -418,7 +484,7 @@ fn parse_wav(b: &[u8]) -> Result<Pcm<'_>, String> {
                 || u32le(bytes, 8) != Some(rate * ch as u32 * 2)
             {
                 return Err(
-                    "Piper must emit mono/stereo 16-bit uncompressed PCM WAV (8–48 kHz)".into(),
+                    "Voiceover must emit mono/stereo 16-bit uncompressed PCM WAV (8–48 kHz)".into(),
                 );
             }
             fmt = Some((rate, ch));
@@ -448,7 +514,7 @@ fn parse_wav(b: &[u8]) -> Result<Pcm<'_>, String> {
         .chunks_exact(2)
         .any(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 64)
     {
-        return Err("Piper produced silent audio".into());
+        return Err("Voiceover produced silent audio".into());
     }
     Ok(Pcm {
         rate,
@@ -502,7 +568,7 @@ pub async fn generate(
         return Err(err("Invalid voiceover job ID"));
     }
     valid_text(&req.text).map_err(err)?;
-    let cfg = configured().map_err(err)?;
+    let cfg = engine_config(req.engine, req.cloud_consent).map_err(err)?;
     let (upload, job, rx, fps) = {
         let i = a.inner.lock().await;
         exact_context(&i, &headers, &req.project_id, req.revision)?;
@@ -534,11 +600,12 @@ pub async fn generate(
     let _upload = upload;
     let _job = job;
     let scratch = Scratch::create(&a.root).map_err(err)?;
-    let bytes = synthesis(cfg, &scratch.0, &req.text, rx.clone(), SYNTH_TIMEOUT)
+    let bytes = synthesize_engine(cfg, &scratch.0, &req.text, rx.clone(), SYNTH_TIMEOUT)
         .await
         .map_err(err)?;
     let pcm = parse_wav(&bytes).map_err(err)?;
-    let (wav, frames, provenance) = pad_wav(&pcm, fps).map_err(err)?;
+    let (wav, frames, mut provenance) = pad_wav(&pcm, fps).map_err(err)?;
+    provenance.engine = req.engine;
     if frames > req.end_frame - req.start_frame {
         return Err(err(format!(
             "Voiceover needs {:.2}s but the chosen range is {:.2}s; shorten text or select more time",
@@ -554,7 +621,7 @@ pub async fn generate(
     let mut staged = StagedFile::create(a.root.join("media").join(&filename), &wav).map_err(err)?;
     let duration = frames as f64 / fps as f64;
     let asset = Asset {
-        name: format!("Local Piper synthetic voiceover · {}", &id[..6]),
+        name: format!("{} synthetic voiceover · {}", req.engine.label(), &id[..6]),
         id,
         kind: "audio".into(),
         url: format!("/media/{filename}"),
@@ -616,7 +683,10 @@ pub async fn generate(
         &mut i,
         "Sound",
         "committed",
-        "Created local synthetic Voice clip from supplied text",
+        &format!(
+            "Created {} synthetic Voice clip from supplied text",
+            req.engine.label()
+        ),
         Some(&clip),
     );
     Ok(Json(
@@ -629,6 +699,10 @@ pub struct BatchRequest {
     request_id: String,
     project_id: String,
     revision: u64,
+    #[serde(default)]
+    engine: VoiceEngine,
+    #[serde(default)]
+    cloud_consent: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -739,7 +813,7 @@ pub async fn narrate_scenes(
     if !valid_id(&req.request_id) {
         return Err(err("Invalid voiceover job ID"));
     }
-    let cfg = configured().map_err(err)?;
+    let cfg = engine_config(req.engine, req.cloud_consent).map_err(err)?;
     let (upload, job, rx, fps, cues) = {
         let i = a.inner.lock().await;
         exact_context(&i, &headers, &req.project_id, req.revision)?;
@@ -781,11 +855,12 @@ pub async fn narrate_scenes(
         } else {
             format!("Scene {} ({})", k + 1, cue.label)
         };
-        let bytes = synthesis(cfg.clone(), &scratch.0, &cue.text, rx.clone(), remaining)
+        let bytes = synthesize_engine(cfg.clone(), &scratch.0, &cue.text, rx.clone(), remaining)
             .await
             .map_err(|e| err(format!("{label}: {e}")))?;
         let pcm = parse_wav(&bytes).map_err(|e| err(format!("{label}: {e}")))?;
-        let (wav, frames, provenance) = pad_wav(&pcm, fps).map_err(err)?;
+        let (wav, frames, mut provenance) = pad_wav(&pcm, fps).map_err(err)?;
+        provenance.engine = req.engine;
         if frames > cue.end_frame - cue.start_frame {
             return Err(err(format!(
                 "{label} needs {:.2}s of speech but has {:.2}s; shorten its script or extend that scene before trying again. No Voice clips were added.",
@@ -806,7 +881,7 @@ pub async fn narrate_scenes(
         let filename = format!("{id}.wav");
         let staged = StagedFile::create(a.root.join("media").join(&filename), &wav).map_err(err)?;
         let asset = Asset {
-            name: format!("Local Piper scene {} · {}", k + 1, &id[..6]),
+            name: format!("{} scene {} · {}", req.engine.label(), k + 1, &id[..6]),
             id,
             kind: "audio".into(),
             url: format!("/media/{filename}"),
@@ -882,7 +957,10 @@ pub async fn narrate_scenes(
             &mut i,
             "Sound",
             "committed",
-            "Added local synthetic narration for exact Scene script",
+            &format!(
+                "Added {} synthetic narration for exact Scene script",
+                req.engine.label()
+            ),
             Some(&item.clip),
         );
     }
@@ -1063,6 +1141,18 @@ mod tests {
         let mut silent = wav;
         silent[44..].fill(0);
         assert!(parse_wav(&silent).is_err());
+    }
+    #[test]
+    fn cloud_requires_explicit_consent_and_legacy_defaults_local() {
+        assert!(
+            engine_config(VoiceEngine::Elevenlabs, false)
+                .err()
+                .unwrap()
+                .contains("Explicitly confirm")
+        );
+        let request:Request=serde_json::from_value(json!({"request_id":"abc","project_id":"abc","revision":0,"text":"test","start_frame":0,"end_frame":30})).unwrap();
+        assert_eq!(request.engine, VoiceEngine::Piper);
+        assert!(!request.cloud_consent);
     }
     #[test]
     fn exact_input_and_scope() {

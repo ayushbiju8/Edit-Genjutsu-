@@ -266,7 +266,7 @@ impl Project {
                     || (asset.duration - v.padded_samples as f64 / v.sample_rate as f64).abs()
                         > 1e-6
                 {
-                    return Err("Invalid synthetic local voiceover provenance".into());
+                    return Err("Invalid synthetic voiceover provenance".into());
                 }
             }
         }

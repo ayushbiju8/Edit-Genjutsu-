@@ -224,7 +224,7 @@ fn dip_windows(p: &Project, scenes: &[usize]) -> Vec<DipWindow> {
         let kind = match c.transition.kind {
             TransitionKind::DipBlack => "black",
             TransitionKind::DipWhite => "white",
-            TransitionKind::Cut => continue,
+            TransitionKind::Cut | TransitionKind::WipeLeft | TransitionKind::PushUp | TransitionKind::SplitReveal => continue,
         };
         let end = c.start + c.duration;
         if !exact(c.start) || !exact(end) {
@@ -638,6 +638,7 @@ mod tests {
                     opacity: 1.,
                     enter_frame: 0,
                     enter_frames: 0,
+                    reveal_style:crate::diagram::RevealStyle::Fade,
                 }],
             });
             p.clips.push(c);

@@ -517,7 +517,7 @@ fn selected_stats(c: &SportsCard) -> ([Stat; 3], Stat) {
         "LWF" | "RWF" => ([Dribbling, Acceleration, Finishing], LowPass),
         "DMF" => ([Engagement, Tackling, LowPass], Speed),
         "CMF" if c.playstyle.eq_ignore_ascii_case("Box-to-Box") => {
-            ([Stamina, Tackling, Engagement], Finishing)
+            ([LowPass, Stamina, Tackling], Engagement)
         }
         "CMF" => ([LowPass, Tight, LoftedPass], DefAwareness),
         _ => ([LowPass, Tight, Dribbling], DefAwareness),
@@ -602,6 +602,7 @@ fn primitive(
         opacity: 1.,
         enter_frame: delay,
         enter_frames: fade,
+        reveal_style: crate::diagram::RevealStyle::Fade,
     }
 }
 fn rect(x: f64, y: f64, x2: f64, y2: f64, fill: &str, stroke: &str, delay: u32) -> Primitive {
@@ -629,7 +630,7 @@ fn label(
     color: &str,
     delay: u32,
 ) -> Primitive {
-    primitive(
+    let mut p=primitive(
         Kind::Label,
         x,
         y,
@@ -640,8 +641,10 @@ fn label(
         text,
         size,
         delay,
-        if delay == 0 { 0 } else { 6 },
-    )
+        if delay == 0 { 0 } else { 10 },
+    );
+    if delay>0{p.reveal_style=crate::diagram::RevealStyle::Lift;}
+    p
 }
 fn line(x: f64, y: f64, x2: f64, y2: f64, color: &str, delay: u32, width: f64) -> Primitive {
     let mut p = primitive(
@@ -729,45 +732,56 @@ fn base(p: Palette, date: &str, mode:BuildMode) -> Vec<Primitive> {
         ),
     ]
 }
-fn bar(
-    p: &mut Vec<Primitive>,
-    y: f64,
-    name: &str,
-    value: u16,
-    scale: u16,
-    accent: &str,
-    delay: u32,
-) {
-    p.push(label(0.075, y, 0.76, y + 0.039, name, 38, WHITE, delay));
-    p.push(label(
-        0.77,
-        y,
-        0.94,
-        y + 0.039,
-        &value.to_string(),
-        52,
-        accent,
-        delay,
-    ));
-    let x = 0.08;
-    let end = 0.92;
-    let dy = y + 0.043;
-    p.push(rect(x, dy, end, dy + 0.03, RAIL, "none", delay));
-    let len = (end - x) * f64::from(value) / f64::from(scale);
-    if len >= 0.036 {
-        p.push(rect(x, dy, x + len, dy + 0.03, accent, "none", delay + 4))
-    } else if len >= 0.015 {
-        p.push(line(
-            x,
-            dy + 0.015,
-            x + len,
-            dy + 0.015,
-            accent,
-            delay + 4,
-            18.,
-        ))
+// Native wipe clips the exact final metric geometry; values never count up
+// through fictitious statistics. Entry animations are frame-relative and editable.
+fn metric_fill(x:f64,y:f64,x2:f64,y2:f64,color:&str,delay:u32)->Primitive {
+    let mut p=rect(x,y,x2,y2,color,"none",delay);
+    p.reveal_style=crate::diagram::RevealStyle::Wipe;
+    p.enter_frames=17;
+    p
+}
+fn stat_tile(v:&mut Vec<Primitive>, d:&SportsDataset,c:&SportsCard,mode:BuildMode,s:Stat,
+    bounds:(f64,f64,f64,f64),accent:&str,delay:u32,hero:bool) {
+    let (x,y,x2,y2)=bounds; let h=y2-y;
+    let value=d.value(mode,c,s);
+    v.push(rect(x,y,x2,y2,palette(&c.role).panel,RAIL,delay));
+    v.push(label(x+0.014,y+0.004,x2-0.014,y+h*0.29,s.label(),if hero{38}else{33},WHITE,delay+2));
+    v.push(label(x+0.014,y+h*0.30,x2-0.014,y+h*0.66,&value.to_string(),if hero{128}else{78},accent,delay+3));
+    let left=x+0.025;let right=x2-0.025;let top=y2-0.031;
+    v.push(rect(left,top,right,y2-0.005,RAIL,"none",delay+1));
+    let len=(right-left)*value as f64/d.scale(mode) as f64;
+    if len>=0.035 {v.push(metric_fill(left,top,left+len,y2-0.005,accent,delay+4))}
+    else if len>=0.015{v.push(line(left,top+0.013,left+len,top+0.013,accent,delay+4,12.))}
+}
+fn metric_composition(v:&mut Vec<Primitive>,d:&SportsDataset,c:&SportsCard,mode:BuildMode,index:usize,y:f64,end:f64){
+    let p=palette(&c.role);
+    let (sel,_)=selected_stats(c);
+    let primary=role_stat(&c.role);
+    // Lead with the exact role-specific statistic used in narration.
+    let hero=sel.iter().position(|s|s.key()==primary.key()).unwrap_or(0);
+    let other:Vec<Stat>=sel.iter().enumerate().filter_map(|(i,s)|(i!=hero).then_some(*s)).collect();
+    let h=end-y;
+    let ladder=matches!(c.role.as_str(),"CMF"|"AMF"|"DMF"|"LMF"|"RMF") && index%3==0;
+    if ladder{
+        for (i,s) in sel.iter().enumerate(){
+            let top=y+i as f64*h/3.;
+            let row=h/3.;
+            v.push(label(0.07,top,0.74,top+row*0.42,s.label(),36,WHITE,5+i as u32*8));
+            v.push(label(0.76,top,0.93,top+row*0.42,&d.value(mode,c,*s).to_string(),56,p.accent,5+i as u32*8));
+            let rail_y=top+row*0.45;
+            v.push(rect(0.08,rail_y,0.92,rail_y+0.026,RAIL,"none",5+i as u32*8));
+            let len=0.84*d.value(mode,c,*s) as f64/d.scale(mode) as f64;
+            if len>=0.035{v.push(metric_fill(0.08,rail_y,0.08+len,rail_y+0.026,p.accent,9+i as u32*8))}
+        }
+    }else{
+        // Alternate left/right emphasis, not a recoloured repetition.
+        let hero_left=index%2==0;
+        let (hx,hx2,sx,sx2)=if hero_left{(0.065,0.495,0.515,0.935)}else{(0.505,0.935,0.065,0.485)};
+        stat_tile(v,d,c,mode,sel[hero],(hx,y,hx2,end),p.accent,4,true);
+        let mid=y+(h-0.012)/2.;
+        stat_tile(v,d,c,mode,other[0],(sx,y,sx2,mid),p.accent,12,false);
+        stat_tile(v,d,c,mode,other[1],(sx,mid+0.012,sx2,end),p.accent,20,false);
     }
-    // Values too small for a bounded native shape still have exact numeric labels.
 }
 #[derive(Clone, Debug)]
 pub struct SportsScene {
@@ -939,18 +953,8 @@ fn player(d: &SportsDataset, c: &SportsCard, index: usize, mode:BuildMode) -> Sp
         WHITE,
         0,
     )];
-    let (sel, other) = selected_stats(c);
-    for (i, s) in sel.iter().enumerate() {
-        bar(
-            &mut stats,
-            0.36 + i as f64 * 0.108,
-            s.label(),
-            d.value(mode,c,*s),
-            d.scale(mode),
-            p.accent,
-            5 + i as u32 * 8,
-        )
-    }
+    let (_, other) = selected_stats(c);
+    metric_composition(&mut stats,d,c,mode,index,0.36,0.695);
     stats.push(rect(0.09, 0.715, 0.91, 0.835, p.panel, p.accent, 25));
     stats.push(label(
         0.12,
@@ -992,11 +996,11 @@ fn player(d: &SportsDataset, c: &SportsCard, index: usize, mode:BuildMode) -> Sp
 fn player_with_capture(d: &SportsDataset, c: &SportsCard, index: usize, mode:BuildMode) -> SportsScene {
     let p = palette(&c.role);
     let mut h = vec![
-        rect(0., 0., 1., 0.145, p.bg, "none", 0),
-        rect(0., 0.45, 1., 1., p.bg, "none", 0),
-        rect(0., 0.145, 0.06, 0.45, p.bg, "none", 0),
-        rect(0.94, 0.145, 1., 0.45, p.bg, "none", 0),
-        rect(0.06, 0.145, 0.94, 0.45, "none", p.accent, 0),
+        rect(0., 0., 1., 0.140, p.bg, "none", 0),
+        rect(0., 0.49, 1., 1., p.bg, "none", 0),
+        rect(0., 0.140, 0.035, 0.49, p.bg, "none", 0),
+        rect(0.965, 0.140, 1., 0.49, p.bg, "none", 0),
+        rect(0.035, 0.140, 0.965, 0.49, "none", p.accent, 0),
         label(
             0.07,
             0.019,
@@ -1022,9 +1026,9 @@ fn player_with_capture(d: &SportsDataset, c: &SportsCard, index: usize, mode:Bui
     h.push(label(0.75, 0.112, 0.95, 0.139, if mode.is_base(){"BASE OVR"}else{"SMART OVR"}, 29, MUTED, 0));
     h.push(label(
         0.07,
-        0.451,
+        0.491,
         0.93,
-        0.479,
+        0.52,
         if mode.is_base(){"User capture · overlay: base"}else{"User capture · overlay: Smart"},
         32,
         p.accent,
@@ -1038,8 +1042,8 @@ fn player_with_capture(d: &SportsDataset, c: &SportsCard, index: usize, mode:Bui
             c.height_cm, c.foot, c.live_condition
         )
     };
-    h.push(label(0.07, 0.481, 0.93, 0.513, &mode_meta(d,c,mode,meta), 34, MUTED, 0));
-    h.push(label(0.07, 0.515, 0.93, 0.545, &c.playstyle, 36, WHITE, 0));
+    h.push(label(0.07, 0.521, 0.93, 0.553, &mode_meta(d,c,mode,meta), 34, MUTED, 0));
+    h.push(label(0.07, 0.555, 0.93, 0.585, &c.playstyle, 36, WHITE, 0));
     h.push(label(
         0.07,
         0.935,
@@ -1052,66 +1056,18 @@ fn player_with_capture(d: &SportsDataset, c: &SportsCard, index: usize, mode:Bui
     ));
     let mut stats = vec![label(
         0.08,
-        0.548,
+        0.587,
         0.92,
-        0.578,
+        0.620,
         &format!("{} ATTRIBUTES · 0–{}",if mode.is_base(){"BASE"}else{"SMART"}, d.scale(mode)),
         32,
         p.accent,
         0,
     )];
-    let (sel, other) = selected_stats(c);
-    for (i, s) in sel.iter().enumerate() {
-        let y = 0.584 + i as f64 * 0.083;
-        let delay = 5 + i as u32 * 6;
-        let value = d.value(mode,c,*s);
-        stats.push(label(
-            0.075,
-            y,
-            0.76,
-            y + 0.035,
-            s.label(),
-            34,
-            WHITE,
-            delay,
-        ));
-        stats.push(label(
-            0.77,
-            y,
-            0.94,
-            y + 0.035,
-            &value.to_string(),
-            48,
-            p.accent,
-            delay,
-        ));
-        let dy = y + 0.038;
-        stats.push(rect(0.08, dy, 0.92, dy + 0.028, RAIL, "none", delay));
-        let len = 0.84 * f64::from(value) / f64::from(d.scale(mode));
-        if len >= 0.036 {
-            stats.push(rect(
-                0.08,
-                dy,
-                0.08 + len,
-                dy + 0.028,
-                p.accent,
-                "none",
-                delay + 3,
-            ))
-        } else if len >= 0.015 {
-            stats.push(line(
-                0.08,
-                dy + 0.014,
-                0.08 + len,
-                dy + 0.014,
-                p.accent,
-                delay + 3,
-                18.,
-            ))
-        }
-    }
+    let (_, other) = selected_stats(c);
+    metric_composition(&mut stats,d,c,mode,index,0.626,0.84);
     let skill = selected_skill(d,c,mode).unwrap_or("No skill listed in snapshot");
-    stats.push(label(0.06, 0.827, 0.94, 0.863, skill, 36, p.accent, 24));
+    stats.push(label(0.06, 0.844, 0.94, 0.877, skill, 36, p.accent, 24));
     stats.push(label(
         0.08,
         0.884,
@@ -1134,10 +1090,10 @@ fn player_with_capture(d: &SportsDataset, c: &SportsCard, index: usize, mode:Bui
 }
 pub fn capture_inset() -> crate::effects::MediaInset {
     crate::effects::MediaInset {
-        x: 0.075,
-        y: 0.15,
-        width: 0.85,
-        height: 0.29,
+        x: 0.04,
+        y: 0.145,
+        width: 0.92,
+        height: 0.34,
     }
 }
 fn groups(d: &SportsDataset) -> Vec<(&str, Vec<&SportsCard>)> {
@@ -1219,15 +1175,7 @@ fn comparison(d: &SportsDataset, role: &str, cards: &[&SportsCard], mode:BuildMo
         rows.push(rect(0.08, dy, 0.92, dy + 0.03, RAIL, "none", delay));
         let len = 0.84 * f64::from(value) / f64::from(d.scale(mode));
         if len >= 0.036 {
-            rows.push(rect(
-                0.08,
-                dy,
-                0.08 + len,
-                dy + 0.03,
-                p.accent,
-                "none",
-                delay + 4,
-            ))
+            rows.push(metric_fill(0.08,dy,0.08+len,dy+0.03,p.accent,delay+4))
         } else if len >= 0.015 {
             rows.push(line(
                 0.08,
@@ -1509,6 +1457,8 @@ mod tests {
         for (i,c) in d.cards.iter().enumerate() {
             let observed=d.trained_builds[&c.efhub_id].display_ovr.to_string();
             assert!(scenes[i+1].diagrams[0].1.primitives.iter().any(|p|p.text==observed));
+            let label=role_stat(&c.role).label();
+            assert!(scenes[i+1].diagrams[1].1.primitives.iter().any(|p|p.text==label));
         }
     }
     #[test]
@@ -1577,10 +1527,10 @@ mod tests {
                 .iter()
                 .all(|p| p.kind != Kind::Rect
                     || p.fill == "none"
-                    || p.y2 <= 0.15
-                    || p.y >= 0.44
-                    || p.x2 <= 0.075
-                    || p.x >= 0.925)
+                    || p.y2 <= 0.145
+                    || p.y >= 0.485
+                    || p.x2 <= 0.04
+                    || p.x >= 0.96)
         );
         let mut bad = a.clone();
         bad.url = "https://example.invalid/art.png".into();
