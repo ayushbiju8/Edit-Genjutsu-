@@ -64,7 +64,7 @@ Data lives in `.edit-genjutsu/` by default (or set `EG_DATA` to a private absolu
 
 ## Architecture and verification
 
-See [architecture](docs/ARCHITECTURE.md) and [upstream baseline](docs/BASELINE.md).
+See [architecture](docs/ARCHITECTURE.md), [upstream baseline](docs/BASELINE.md) and [verified test results](docs/TEST_RESULTS.md).
 
 ```sh
 cargo test --locked

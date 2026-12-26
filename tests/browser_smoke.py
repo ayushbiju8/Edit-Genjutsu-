@@ -66,8 +66,11 @@ with tempfile.TemporaryDirectory(prefix="eg-browser-") as tmp:
    subprocess.run(["ffmpeg","-v","error","-i",str(video),"-f","null","-"],check=True)
    # Check imported image is actually present inside the exported frame (regression for stale Canvas clipping).
    frame=tmp/"rendered.png";subprocess.run(["ffmpeg","-v","error","-ss","1.5","-i",str(video),"-frames:v","1","-threads","1",str(frame)],check=True)
-   pixel=Image.open(frame).convert("RGB").getpixel((540,1060))
+   rendered=Image.open(frame).convert("RGB")
+   pixel=rendered.getpixel((540,1060))
+   background=rendered.getpixel((400,920))
    assert pixel[1]>160 and pixel[0]>100 and pixel[2]<155,("export missing lime fixture",pixel)
+   assert background[2]>background[1]+25 and background[0]<150,("export missing purple fixture",background)
    page.screenshot(path=str(tmp/"export.png"))
    print("PASS: generated",len(snap["project"]["clips"]),"clips,",len(snap["events"]),"events, 900 frames + AAC; browser errors:",errors,"export seconds:",round(time.monotonic()-start,2),flush=True)
    if os.environ.get("EG_TEST_OUTPUT"):
