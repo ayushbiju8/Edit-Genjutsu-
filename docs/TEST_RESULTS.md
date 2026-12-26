@@ -50,3 +50,21 @@ Verified on the same cloud Linux host class, Rust debug build, FFmpeg 7.1.6. Phy
 | Peak staged JPEG bytes | 87,422,608 | 0 |
 
 For this fixed-input workload, elapsed time decreased by 21.2% and observed scratch storage by 99.6%. This is a small synthetic comparison, not a general claim about all exports; preview drawing, real media seeking, browser load, and laptop speed will affect results. Lower preview setting draws one quarter as many pixels as the default half-resolution preview (270×480 versus 540×960), without changing project coordinates or output resolution.
+
+## Creative direction and media selection (v0.4)
+
+All tests below used local synthetic media and mock provider responses, not a paid or signed-in model.
+
+| Test | Result |
+|---|---|
+| Rust / JS | 12 Rust and 4 JS unit tests passed, including weighted integer-frame allocation, semantic filename matching, alias validation, legacy plan defaults and provider inventory privacy. |
+| Provider and MCP regression | Local FreeLLMAPI and Antigravity mock tests passed. Local stdio MCP handshake, scoped edits, stale revision rejection and export request passed. |
+| Creative browser regression | Mock-model plan drove three different layouts, pacing weights, colours, explicit asset selection, procedural graphic selection, motion keys and sticker labels. Default request omitted filenames, paths and actual IDs; explicit UI opt-in included filenames. An invented alias was rejected without modifying the existing project. |
+| Real editable controls | Changed scene layout and actual imported media from the inspector, verified their preview pixels, then undid both edits. Changed audio source in and gain to 0.4, measured decoded AAC RMS ratio 0.420 relative to the original synthetic tone. |
+| Creative export | 5 s, 720×1280, 150 H.264 frames + AAC, full decode, correct selected red/blue synthetic imagery at the two designated layout positions, zero JS errors; 7.3 s elapsed on the final cloud fixture. |
+| Short media | Imported a real 0.7 s synthetic WebM; three source selections stayed within source bounds, three procedural fill clips covered the remainder, all 150 timeline frames were contiguous. This test checks source timing and selection, not browser decoding of that video. |
+| Full browser regression | After layout and save-lock changes, 30 s, 1080×1920, 900 frames + AAC, 21 clips and 52 events, full decode and expected sample pixels; no JS errors, 79.32 s elapsed. Subsequent minor cursor-position and gain-range updates were verified by the short creative/motion tests. |
+
+The model contract is constrained creative direction, not unrestricted autonomous editing. Asset decisions use aliases and optional metadata, not image understanding; local matching uses filename tokens. Actual Antigravity and FreeLLMAPI accounts, arbitrary source codecs, local Whisper transcription, and physical laptop performance remain unverified. Preview and output share one renderer; manual changes use a serialized save/revision refresh to prevent rapid key edits overwriting each other.
+
+Final short motion regression: 150 frames, 11.8 s, preview/export movement 149.9/148.3 px, no JS errors, including cancellation and restart.

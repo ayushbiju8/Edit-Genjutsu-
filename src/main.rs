@@ -385,6 +385,8 @@ struct Generate {
     brief: String,
     provider: String,
     duration: f64,
+    #[serde(default)]
+    share_asset_labels: bool,
 }
 async fn generate(State(a): State<App>, Json(g): Json<Generate>) -> Api<Value> {
     if g.brief.trim().is_empty()
@@ -438,16 +440,42 @@ async fn job_commit(a: &App, w: &str, cmd: Command, msg: &str) -> Result<(), Str
     Ok(())
 }
 async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
-    let (plan, used) = provider::plan(&g.brief, &g.provider).await?;
+    let snapshot = a.inner.lock().await.p.clone();
+    let fps = snapshot.fps as f64;
+    let total_frames = (g.duration * fps).round() as u32;
+    let duration = total_frames as f64 / fps;
+    let assets = snapshot.assets;
+    let visuals: Vec<_> = assets
+        .iter()
+        .filter(|x| x.kind == "image" || x.kind == "video")
+        .take(30)
+        .cloned()
+        .collect();
+    let audio = assets.iter().find(|x| x.kind == "audio");
+    let (plan, used) = provider::plan(
+        &g.brief,
+        &g.provider,
+        duration,
+        &visuals,
+        g.share_asset_labels,
+    )
+    .await?;
+    for s in &plan.scenes {
+        s.creative.validate(visuals.len())?;
+    }
+    let spans = scene_spans(&plan, total_frames);
     job_commit(
         a,
         "Director",
         Command::Reset {
             title: plan.title.clone(),
-            duration: g.duration,
+            duration,
             brief: g.brief.clone(),
         },
-        &format!("Scene plan accepted ({used})"),
+        &format!(
+            "Scene plan accepted ({used}): {} creative beats",
+            plan.scenes.len()
+        ),
     )
     .await?;
     job_event(
@@ -457,22 +485,17 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         "Writing scene headlines and supporting copy",
     )
     .await;
-    let assets = a.inner.lock().await.p.assets.clone();
-    let visuals: Vec<_> = assets
-        .iter()
-        .filter(|x| x.kind == "image" || x.kind == "video")
-        .collect();
-    let audio = assets.iter().find(|x| x.kind == "audio");
     let n = plan.scenes.len();
     let span = |k: usize| {
-        let start = (g.duration * 30. * k as f64 / n as f64).round() / 30.;
-        let end = (g.duration * 30. * (k + 1) as f64 / n as f64).round() / 30.;
-        (start, end - start)
+        let (start, len) = spans[k];
+        (start as f64 / fps, len as f64 / fps)
     };
     for (k, s) in plan.scenes.iter().enumerate() {
         let (start, dur) = span(k);
         let mut c = Clip::new("Scenes", start, dur, &s.headline);
-        c.style = if k % 2 == 0 { "paper" } else { "ink" }.into();
+        c.style = s.creative.theme.clone();
+        c.layout = s.creative.layout.clone();
+        c.color = s.creative.accent.clone();
         c.motion = "none".into();
         job_commit(
             a,
@@ -493,36 +516,50 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
     for (k, s) in plan.scenes.iter().enumerate() {
         let (start, dur) = span(k);
         let mut c = Clip::new("Media", start, dur, "");
-        if let Some(asset) = visuals.get(k % visuals.len().max(1)) {
+        let selected = match_visual(s, &visuals, k).and_then(|idx| visuals.get(idx));
+        let usable = selected.filter(|asset| asset.kind != "video" || asset.duration >= 1. / fps);
+        let visual_name;
+        if let Some(asset) = usable {
             c.asset_id = asset.id.clone();
-            if asset.kind == "video" && asset.duration > 0. {
-                c.duration = dur.min(asset.duration)
+            if asset.kind == "video" {
+                let available = (asset.duration * fps).floor() / fps;
+                c.duration = dur.min(available);
+                // Reused footage gets a deterministic in-point inside source bounds.
+                c.source_in =
+                    (((available - c.duration) * k as f64 / n.max(1) as f64) * fps).floor() / fps;
             }
             c.style = "media".into();
+            visual_name = asset.name.clone();
         } else {
-            c.style = ["orbit", "steps", "rings", "cards", "spark"][k % 5].into();
+            c.style = if SHAPES.contains(&s.creative.visual.as_str()) {
+                s.creative.visual.clone()
+            } else {
+                SHAPES[k % 5].into()
+            };
             c.text = (k + 1).to_string();
+            visual_name = format!("{} template", c.style);
         }
-        c.color = ["#afec49", "#fa9670", "#e7c34f", "#9b80ed"][k % 4].into();
-        c.motion = "drift".into();
+        c.color = s.creative.accent.clone();
+        c.motion = s.creative.motion.clone();
         let remaining = dur - c.duration;
         let next_start = start + c.duration;
         job_commit(
             a,
             "Assets",
             Command::Add { clip: c },
-            &format!("Placed visual on scene {}: {}", k + 1, s.headline),
+            &format!("Scene {}: selected {}", k + 1, visual_name),
         )
         .await?;
-        if remaining >= 1. / 30. {
+        if remaining >= 1. / fps - 1e-6 {
             let mut fill = Clip::new("Media", next_start, remaining, "");
-            fill.style = "orbit".into();
-            fill.motion = "drift".into();
+            fill.style = SHAPES[k % 5].into();
+            fill.color = s.creative.accent.clone();
+            fill.motion = s.creative.motion.clone();
             job_commit(
                 a,
                 "Assets",
                 Command::Add { clip: fill },
-                "Filled remaining scene with motion graphic",
+                "Filled short footage with frame-aligned motion graphic",
             )
             .await?;
         }
@@ -540,8 +577,8 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         .cloned()
         .collect::<Vec<_>>();
     for mut c in scene_clips {
-        c.start = (c.start * 30.).round() / 30.;
-        c.duration = ((c.start + c.duration).min(g.duration) - c.start).max(1. / 30.);
+        c.start = (c.start * fps).round() / fps;
+        c.duration = ((c.start + c.duration).min(duration) - c.start).max(1. / fps);
         job_commit(
             a,
             "Cut",
@@ -562,7 +599,7 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
                         "Transcribing audio locally with Whisper",
                     )
                     .await;
-                    let clips = transcribe::transcribe(&a.root, audio_asset, g.duration).await?;
+                    let clips = transcribe::transcribe(&a.root, audio_asset, duration).await?;
                     for clip in clips {
                         job_commit(
                             a,
@@ -591,7 +628,8 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
             .await;
             for (k, s) in plan.scenes.iter().enumerate() {
                 let (start, dur) = span(k);
-                let mut c = Clip::new("Captions", start + 0.15, (dur - 0.3).max(0.2), &s.detail);
+                let pad = (0.15_f64.min(dur / 5.) * fps).floor() / fps;
+                let mut c = Clip::new("Captions", start + pad, dur - 2. * pad, &s.detail);
                 c.motion = "rise".into();
                 job_commit(
                     a,
@@ -618,22 +656,41 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
                 "Adding editable graphic accents and Bézier keyframes",
             )
             .await;
-            for (k, _) in plan.scenes.iter().enumerate() {
+            for (k, scene) in plan.scenes.iter().enumerate() {
                 let (start, dur) = span(k);
-                let mut c = Clip::new(
-                    "Graphics",
-                    start,
-                    (dur - 0.05).max(0.2),
-                    &format!("{:02}  /  {:02}", k + 1, n),
-                );
+                let sticker = if scene.creative.sticker.is_empty() {
+                    format!("{:02}  /  {:02}", k + 1, n)
+                } else {
+                    scene.creative.sticker.clone()
+                };
+                let mut c = Clip::new("Graphics", start, (dur - 1. / fps).max(1. / fps), &sticker);
+                c.color = scene.creative.accent.clone();
                 c.style = "stamp".into();
                 c.motion = "none".into();
-                let settle = ((c.duration * 30.).floor() as u32).min(16).max(1);
+                let settle = ((c.duration * fps).floor() as u32).clamp(1, 16);
                 use keyframes::{EASE_OUT, Keyframe, LINEAR, Property};
                 c.keyframes = vec![
-                    Keyframe::new(Property::Y, 0, 100., EASE_OUT),
+                    Keyframe::new(
+                        Property::Y,
+                        0,
+                        if scene.creative.motion == "pop" {
+                            0.
+                        } else {
+                            100.
+                        },
+                        EASE_OUT,
+                    ),
                     Keyframe::new(Property::Y, settle, 0., LINEAR),
-                    Keyframe::new(Property::Scale, 0, 0.8, EASE_OUT),
+                    Keyframe::new(
+                        Property::Scale,
+                        0,
+                        if scene.creative.motion == "pop" {
+                            0.6
+                        } else {
+                            0.9
+                        },
+                        EASE_OUT,
+                    ),
                     Keyframe::new(Property::Scale, settle, 1., LINEAR),
                     Keyframe::new(Property::Opacity, 0, 0., EASE_OUT),
                     Keyframe::new(Property::Opacity, settle, 1., LINEAR),
@@ -670,7 +727,7 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         .cloned()
         .collect::<Vec<_>>();
     for (k, mut c) in cs.into_iter().enumerate() {
-        c.color = ["#b5ec43", "#ff9d73", "#e9c457", "#a58efa"][k % 4].into();
+        c.color = plan.scenes[k].creative.accent.clone();
         job_commit(
             a,
             "Colour",
@@ -683,11 +740,11 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
     job_event(a, "Sound", "editing", "Inspecting local audio assets").await;
     if let Some(adj) = audio {
         let length = if adj.duration > 0. {
-            g.duration.min(adj.duration)
+            duration.min(adj.duration)
         } else {
-            g.duration
+            duration
         };
-        if length >= 1. / 30. {
+        if length >= 1. / fps {
             let mut c = Clip::new("Voice", 0., length, "Imported audio");
             c.asset_id = adj.id.clone();
             c.volume = 0.9;
@@ -718,13 +775,37 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
     .await;
     let i = a.inner.lock().await;
     i.p.validate()?;
+    for track in ["Scenes", "Media"] {
+        let mut spans =
+            i.p.clips
+                .iter()
+                .filter(|c| c.track == track)
+                .map(|c| {
+                    (
+                        (c.start * fps).round() as u32,
+                        ((c.start + c.duration) * fps).round() as u32,
+                    )
+                })
+                .collect::<Vec<_>>();
+        spans.sort_unstable();
+        let mut end = 0;
+        for (start, next) in spans {
+            if start != end || next <= start {
+                return Err(format!("QA found a gap or overlap in {track}"));
+            }
+            end = next;
+        }
+        if end != total_frames {
+            return Err(format!("QA found incomplete {track} coverage"));
+        }
+    }
     let count = i.p.clips.len();
     drop(i);
     job_event(
         a,
         "QA",
         "done",
-        &format!("Validated {count} editable clips; export checks run after encoding"),
+        &format!("Validated {count} clips and full scene/media frame coverage; export checks follow encoding"),
     )
     .await;
     job_event(

@@ -26,6 +26,8 @@ pub struct Clip {
     pub color: String,
     #[serde(default)]
     pub motion: String,
+    #[serde(default = "default_layout")]
+    pub layout: String,
     #[serde(default)]
     pub source_in: f64,
     #[serde(default = "one")]
@@ -44,6 +46,9 @@ pub struct Clip {
     pub motion_offset: f64,
     #[serde(default)]
     pub keyframes: Vec<Keyframe>,
+}
+fn default_layout() -> String {
+    "editorial".into()
 }
 fn one() -> f64 {
     1.0
@@ -93,6 +98,7 @@ impl Clip {
             style: "paper".into(),
             color: "#c2ef54".into(),
             motion: "rise".into(),
+            layout: default_layout(),
             source_in: 0.,
             volume: 1.,
             x: 0.,
@@ -203,6 +209,7 @@ impl Project {
                 || c.volume < 0.
                 || c.volume > 2.
                 || c.text.len() > 1024
+                || !["editorial", "hero", "poster"].contains(&c.layout.as_str())
             {
                 return Err("Invalid clip properties or time range".into());
             }
@@ -330,14 +337,130 @@ pub struct Event {
     pub track: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Creative {
+    pub weight: u32,
+    pub layout: String,
+    pub theme: String,
+    pub accent: String,
+    pub visual: String,
+    pub motion: String,
+    pub sticker: String,
+}
+impl Default for Creative {
+    fn default() -> Self {
+        Self {
+            weight: 1,
+            layout: default_layout(),
+            theme: "paper".into(),
+            accent: "#b5ec43".into(),
+            visual: "auto".into(),
+            motion: "drift".into(),
+            sticker: String::new(),
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Scene {
     pub headline: String,
     pub detail: String,
+    #[serde(default)]
+    pub creative: Creative,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Plan {
     pub title: String,
     pub scenes: Vec<Scene>,
+}
+pub const SHAPES: [&str; 5] = ["orbit", "steps", "rings", "cards", "spark"];
+pub fn valid_color(value: &str) -> bool {
+    value.len() == 7 && value.starts_with('#') && value[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+impl Creative {
+    pub fn validate(&self, visuals: usize) -> Result<(), String> {
+        let visual_ok = self.visual == "auto"
+            || SHAPES.contains(&self.visual.as_str())
+            || self
+                .visual
+                .strip_prefix("asset_")
+                .and_then(|v| v.parse::<usize>().ok())
+                .is_some_and(|n| n >= 1 && n <= visuals);
+        if !(1..=5).contains(&self.weight)
+            || !["editorial", "hero", "poster"].contains(&self.layout.as_str())
+            || !["paper", "ink"].contains(&self.theme.as_str())
+            || !valid_color(&self.accent)
+            || !["none", "rise", "pop", "drift"].contains(&self.motion.as_str())
+            || !visual_ok
+            || self.sticker.chars().count() > 24
+        {
+            return Err(
+                "Invalid creative direction: use supported layout, palette, motion and asset alias"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+/// Allocate all frames to contiguous scenes. Every scene receives at least 12
+/// frames, remaining frames follow the supplied editorial pacing weights.
+pub fn scene_spans(plan: &Plan, total: u32) -> Vec<(u32, u32)> {
+    let n = plan.scenes.len() as u32;
+    if n == 0 {
+        return vec![];
+    }
+    let minimum = 12.min(total / n);
+    let left = total - minimum * n;
+    let sum = plan
+        .scenes
+        .iter()
+        .map(|s| s.creative.weight)
+        .sum::<u32>()
+        .max(1);
+    let mut cumulative = 0;
+    let mut start = 0;
+    plan.scenes
+        .iter()
+        .map(|s| {
+            let before = cumulative;
+            cumulative += s.creative.weight;
+            let len = minimum + (left * cumulative / sum) - (left * before / sum);
+            let span = (start, len);
+            start += len;
+            span
+        })
+        .collect()
+}
+/// Local semantic filename matching. Never transmit labels unless the user
+/// explicitly enables the external provider's label-sharing option.
+pub fn match_visual(scene: &Scene, assets: &[Asset], fallback: usize) -> Option<usize> {
+    if let Some(v) = scene
+        .creative
+        .visual
+        .strip_prefix("asset_")
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        return v.checked_sub(1).filter(|n| *n < assets.len());
+    }
+    if scene.creative.visual != "auto" || assets.is_empty() {
+        return None;
+    }
+    let text = format!("{} {}", scene.headline, scene.detail).to_lowercase();
+    let words = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4)
+        .collect::<std::collections::HashSet<_>>();
+    let mut best = (0, fallback % assets.len());
+    for (k, a) in assets.iter().enumerate() {
+        let name = a.name.to_lowercase();
+        let score = name
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| words.contains(w))
+            .count();
+        if score > best.0 {
+            best = (score, k);
+        }
+    }
+    Some(best.1)
 }
 pub fn rule_plan(brief: &str) -> Plan {
     let segments: Vec<&str> = brief
@@ -353,6 +476,7 @@ pub fn rule_plan(brief: &str) -> Plan {
             scenes.push(Scene {
                 headline: w.iter().take(6).copied().collect::<Vec<_>>().join(" "),
                 detail: s.chars().take(180).collect(),
+                creative: Creative::default(),
             })
         }
     } else {
@@ -371,8 +495,18 @@ pub fn rule_plan(brief: &str) -> Plan {
             scenes.push(Scene {
                 headline: h,
                 detail: d,
+                creative: Creative::default(),
             })
         }
+    }
+    // Rules provide restrained variation without pretending to be a model.
+    for (k, scene) in scenes.iter_mut().enumerate() {
+        scene.headline = scene.headline.chars().take(80).collect();
+        scene.creative.layout = ["editorial", "hero", "poster"][k % 3].into();
+        scene.creative.theme = if k % 2 == 0 { "paper" } else { "ink" }.into();
+        scene.creative.accent = ["#b5ec43", "#ff9d73", "#e9c457", "#a58efa"][k % 4].into();
+        scene.creative.motion = ["drift", "rise", "pop"][k % 3].into();
+        scene.creative.sticker = ["INTRO", "FOCUS", "TAKEAWAY", "DETAIL", "NEXT"][k % 5].into();
     }
     Plan {
         title: scenes
@@ -385,6 +519,36 @@ pub fn rule_plan(brief: &str) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn creative_pacing_covers_exact_frames() {
+        let mut p = rule_plan("First. Second. Third.");
+        p.scenes[1].creative.weight = 5;
+        let spans = scene_spans(&p, 151);
+        assert_eq!(spans[0].0, 0);
+        assert_eq!(spans[0].1, spans[1].0);
+        assert_eq!(spans[2].0 + spans[2].1, 151);
+        assert!(spans[1].1 > spans[0].1 * 2);
+    }
+    #[test]
+    fn creative_selection_is_bounded_and_semantic() {
+        let a = |name: &str| Asset {
+            id: name.into(),
+            name: name.into(),
+            kind: "image".into(),
+            url: String::new(),
+            duration: 0.,
+        };
+        let assets = vec![a("forest.jpg"), a("ocean-wave.jpg")];
+        let mut scene = rule_plan("Ocean waves. Second. Third.").scenes.remove(0);
+        assert_eq!(match_visual(&scene, &assets, 0), Some(1));
+        scene.creative.visual = "asset_1".into();
+        assert_eq!(match_visual(&scene, &assets, 1), Some(0));
+        scene.creative.visual = "asset_3".into();
+        assert!(scene.creative.validate(2).is_err());
+        scene.creative.visual = "orbit".into();
+        assert_eq!(match_visual(&scene, &assets, 0), None);
+        assert!(scene.creative.validate(2).is_ok());
+    }
     #[test]
     fn invalid_edit_is_atomic() {
         let p = Project::default();
