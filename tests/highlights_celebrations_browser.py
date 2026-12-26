@@ -76,7 +76,12 @@ def validate(p,portrait,decorations,source):
   if h>1e-7:
    assert abs(voice[i]["fade_in"]-h)<1e-7 and abs(voice[i-1]["fade_out"]-h)<1e-7
  assert len([a for a in p["assets"] if a["kind"]=="video"])==1
- assert len([a for a in p["assets"] if a["kind"]=="audio"])==1
+ audio_assets=[a for a in p["assets"] if a["kind"]=="audio"]
+ # Previous original-audio derivatives remain in history for undo; only
+ # the current Voice lane must reference one genuine derived original.
+ assert audio_assets and all(a["url"].endswith("-original.wav") for a in audio_assets)
+ assert len({v["asset_id"] for v in voice})==1
+ assert all(v["asset_id"] in {a["id"] for a in audio_assets} for v in voice)
  assert not any(a.get("source") for a in p["assets"])
  assert all(c["track"] in ("Scenes","Media","Voice","Graphics") for c in p["clips"])
  assert bool(fx)==decorations,fx
@@ -178,6 +183,7 @@ def run(name,duration,portrait):
      if picks:samples.add(round((picks[-1]["start"]+picks[-1]["duration"]*.48)*FPS))
     samples=sorted(k for k in samples if 0<k<round(decorated["duration"]*FPS)-1)
     d={k:capture(page,decorated,k,(W,H)) for k in samples}
+    np.savez_compressed(out/"decorated-preview.npz",**{str(k):v for k,v in d.items()})
     page.locator("#exportQuality").select_option("720p");page.locator("#export").click()
     page.wait_for_function("!document.querySelector('#resultLink').hidden",timeout=600000)
     export=data/page.locator("#resultLink").get_attribute("href").lstrip("/")
@@ -187,8 +193,23 @@ def run(name,duration,portrait):
     assert (v["width"],v["height"],int(v["nb_frames"]))==((720,1280,round(decorated["duration"]*FPS)) if portrait else (1280,720,round(decorated["duration"]*FPS))),probe
     assert any(s["codec_type"]=="audio" for s in probe["streams"])
     raw=rgb_frames(export,(W,H));assert len(raw)==round(decorated["duration"]*FPS)
+    original=rgb_frames(src,(W,H)); seam_checks=0
+    for s in track(decorated,"Scenes")[1:]:
+     cut=round(s["start"]*FPS)
+     for frame in range(cut-2,cut+3):
+      t=frame/FPS
+      active=[c for c in track(decorated,"Media") if c["start"]-1e-7<=t<end(c)-1e-7]
+      inputs=[float(np.mean(area(original[round((c["source_in"]+t-c["start"])*FPS)],(.28,.24,.72,.58)))) for c in active]
+      # Don't report an intentionally dark source as a seam. If all
+      # active source inputs are lit, an actual decoded black dip is a bug.
+      if inputs and min(inputs)>32:
+       got=float(np.mean(area(raw[frame],(.28,.24,.72,.58))))
+       assert got>min(inputs)-16,(frame,got,inputs)
+       seam_checks+=1
+    print("decoded lit seam frames checked",seam_checks,flush=True)
     # Explicit opt-out must preserve identical source timing, transition
-    # durations, and titles. Pixel comparison is from actual native preview.
+    # durations, and restore the old unthemed titles. Pixel comparison is
+    # from actual native preview.
     baseline=generate("Edit this video. Birthday video. No effects.")
     validate(baseline,portrait,False,source_asset)
     assert signature(decorated)==signature(baseline)
@@ -204,7 +225,15 @@ def run(name,duration,portrait):
     page.locator("#undo").click();page.wait_for_timeout(1100)
     restored=get()["project"];assert restored["clips"]==decorated["clips"]
     one=next(c for c in effects(restored) if c["style"]=="celebrate_balloons")
-    page.locator(f'.clip[data-id="{one["id"]}"]').click();page.locator("#clipColor").fill("#22ee77");page.locator("#apply").click()
+    # Clusters share one Graphics timeline lane; the visible title can
+    # cover a balloon clip's hitbox. Use the native all-graphics layer
+    # picker, rather than synthetic clicks through overlapping elements.
+    visible_title=title(restored)[0]
+    box=page.locator(f'.clip[data-id="{visible_title["id"]}"]')
+    box.scroll_into_view_if_needed();r=box.bounding_box()
+    page.mouse.click(r["x"]+r["width"]/2,r["y"]+r["height"]/2)
+    page.locator("#graphicLayerClip").select_option(one["id"])
+    page.locator("#clipColor").fill("#22ee77");page.locator("#apply").click()
     page.wait_for_timeout(750);changed=get()["project"]
     assert next(c for c in changed["clips"] if c["id"]==one["id"])["color"]=="#22ee77"
     assert signature(changed)==signature(decorated)
