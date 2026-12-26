@@ -1,0 +1,54 @@
+# Reference Edit
+
+Import two distinct original local videos: the example/reference whose
+general editing characteristics you want to study, and the raw footage
+you want edited. Select the local **Reference Edit** theme, choose both
+files and confirm you have permission to analyze the reference. Analysis
+is local; the optional **Analyze reference** preview measures the same
+bounded aggregate signals used by Generate.
+
+The local FFmpeg analyzer estimates shot cadence (median/percentiles,
+coarse duration bins and evidence strength), orientation, brightness,
+contrast, saturation, global motion, and optional broad audio-energy
+transient statistics. It discards reference samples; no reference frames,
+audio samples, melody, speech, titles, logos or exact timestamp sequence
+enter the output. The optional raw look sample supports a gentle relative
+exposure/color adjustment, bounded to conservative factors. A sparse
+sample does not represent every scene. Fast cadence tends toward direct
+cuts; slower cadence can use matched real moving-frame dissolves where
+there are usable raw source handles. The analyzer does not infer exact
+transition effects, object identity, beat sequences or proprietary style.
+
+Generate uses the raw footage's local salience/quality analysis and
+adjusts preferred shot count and distribution based on the reference
+cadence, only when evidence is sufficient. Low-confidence measurements
+retain the existing Highlights selector. Actual selected windows remain
+chronological, non-overlapping, frame-aligned and non-repeating; adjacent
+windows merge, and short/near-full source ranges cannot be artificially
+chopped just to match a cut count. The output uses the reference's broad
+portrait or landscape orientation and contains the raw image rather than
+cropping away people or objects. Native effects are editable. Modest
+push/pull keys may be added when raw motion is low relative to the
+reference, without enlarging past the full-frame aperture.
+
+**Keep original raw audio** defaults on. Audio is derived only from the
+raw footage and follows its source intervals with complementary fades
+where needed. Turning it off makes a silent edit. Reference audio is never
+copied. No soundtrack or generated footage is invented; this is not a
+tool for cloning a copyrighted trend, music, hook or exact edit.
+
+The aggregate style profile and distinct asset IDs are stored in the
+editable project; the reference remains analysis-only and is absent from
+the generated timeline. The native generation is one undoable revision.
+The optional analysis response is project/revision-bound; it is not a
+client-supplied edit plan. Invalid/same-file inputs, cancellation and
+recordings outside bounded limits are rejected. Reference max 90s/200 MiB;
+raw footage max 300s/200 MiB. Raw original audio extraction is bounded to
+120s recordings; select shorter footage or explicitly mute. Edit duration
+is a ceiling, not a promise to pad or repeat a short source.
+
+**What this verifies:** measurable relative style adaptation on original
+synthetic references and raw footage, with no reference-content reuse.
+It does not establish indistinguishable editing quality for an arbitrary
+Instagram trend. To test a specific trend, provide your authorized
+reference video and raw footage; compare actual rendered outputs.

@@ -101,3 +101,19 @@ the same complete entity snapshot before generating with imported image
 IDs. Optional local Piper authored-script narration runs after the native
 generation commits and before auto-export; measured batch-fit failure,
 cancel or stale snapshot prevents a misleading silent narrated export.
+
+## v0.21 — reference-driven raw footage editing
+
+Two distinct authorized original local videos are bound to Reference
+Edit. Bounded FFmpeg samples create a coarse immutable reference profile
+(cadence distribution and strength, appearance, motion, optional broad
+energy statistics; comparative raw look when available), without
+retaining reference sample content or exact cut sequence. The raw-video
+planner uses measured cadence only when strong enough, while preserving
+chronological source-only windows, bounded semantic/salience and
+cut-boundary checks. Native composition uses conservative relative color
+and motion, reference orientation category with contain fit, and crisp
+or restrained real-frame transitions based on broad pace. An optional
+raw audio derivative is source-aligned; reference sound is never used.
+The validated native timeline commits atomically with one Undo. Existing
+Highlights and other themes clear reference metadata when reset.

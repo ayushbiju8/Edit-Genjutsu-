@@ -219,22 +219,105 @@ fn window_score(values:&[f64],source:u32,start:u32,len:u32)->f64{
 fn select_windows(values:&[f64],source:u32,target:u32,fps:u32)->Vec<Shot>{
     select_protected_windows(values,source,target,fps,&[],&[],&[])
 }
-fn select_protected_windows(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics])->Vec<Shot>{
-    debug_assert!(target>0&&target<=source&&!values.is_empty());
-    if target==source{return vec![Shot{source_in_frames:0,frames:target,score:window_score(values,source,0,target)}];}
-    let gap=source-target;
-    // Target ~3-5s coherent clips rather than many disconnected microcuts.
-    // Soft temporal bins favor diverse moments in chronological order, even
-    // when one noisy moment dominates. If there is little material to remove,
-    // prefer a single continuous trim rather than artificial tiny gaps.
+/// Aggregate reference cadence; no reference frames, source timecodes, or
+/// ordering are accepted. Low-confidence or malformed measurements fall
+/// back to the ordinary Highlights planner exactly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ReferenceCadence {
+    target_seconds:f64,
+    confidence:f64,
+    tempo_fractions:[f64;4],
+}
+const REFERENCE_MIN_CONFIDENCE:f64=0.45;
+const REFERENCE_FULL_CONFIDENCE:f64=0.85;
+const REFERENCE_MAX_SHOTS:u32=24;
+
+fn ordinary_lengths(target:u32,gap:u32,fps:u32)->Vec<u32>{
     let mut n=(target.div_ceil(4*fps)).clamp(1,12);
     n=n.min((target/(2*fps)).max(1));
     if gap<fps{n=1;}
-    let lengths=(0..n).map(|i|target/n+u32::from(i<target%n)).collect::<Vec<_>>();
+    (0..n).map(|i|target/n+u32::from(i<target%n)).collect()
+}
+
+/// Use aggregate proportions to give the source optimizer a bounded set of
+/// *preferred* durations. Quantile buckets are interleaved, not copied from
+/// reference shot ordering. The exact frame budget is distributed using
+/// deterministic largest remainders, and selected adjacent windows merge.
+fn reference_lengths(target:u32,gap:u32,fps:u32,c:ReferenceCadence)->Option<(Vec<u32>,u32)>{
+    if !c.confidence.is_finite()||!(REFERENCE_MIN_CONFIDENCE..=1.).contains(&c.confidence)
+       || !c.target_seconds.is_finite()||c.target_seconds<=0.
+       || c.tempo_fractions.iter().any(|v|!v.is_finite()||*v<0.||*v>1.){
+        return None;
+    }
+    let sum=c.tempo_fractions.iter().sum::<f64>();
+    if !(0.90..=1.10).contains(&sum){return None;}
+    // The confidence weight makes uncertain measurements progressively
+    // approach the existing four-second default, rather than forcing fast
+    // cuts based on weak evidence.
+    let strength=((c.confidence-REFERENCE_MIN_CONFIDENCE)/(REFERENCE_FULL_CONFIDENCE-REFERENCE_MIN_CONFIDENCE)).clamp(0.,1.);
+    if strength<=0.{return None;}
+    let seconds=(4.*(1.-strength)+c.target_seconds.clamp(0.65,6.)*strength).clamp(0.65,6.);
+    let min_len=(0.65*fps as f64).ceil() as u32;
+    // A reference-inspired cut must skip meaningful real source material,
+    // not create a one-frame discontinuity. Contiguous windows are allowed
+    // and will be merged; short raw footage remains a continuous trim.
+    let min_gap=(0.5*fps as f64).ceil() as u32;
+    if gap<fps.max(target/10)||target<min_len.saturating_mul(2){return Some((vec![target],min_gap));}
+    let mut n=(target as f64/(seconds*fps as f64)).round().max(1.) as u32;
+    n=n.min(REFERENCE_MAX_SHOTS).min((target/min_len).max(1)).min(1+gap/min_gap);
+    if n<=1{return Some((vec![target],min_gap));}
+    let mut weights=Vec::with_capacity(n as usize);
+    let mut acc=[0.;4];
+    for i in 0..4 {acc[i]=(if i==0{0.}else{acc[i-1]})+c.tempo_fractions[i]/sum;}
+    // Short-to-long qualitative cadence buckets, not measured individual
+    // shot lengths. Interleave low/high quantiles for source-led variation.
+    // Measured bins: <0.5s, 0.5–<1.5s, 1.5–<3s, >=3s.
+    // The first preference is deliberately clamped away from microcuts.
+    let centers=[0.65_f64,1.0,2.25,4.5];
+    for i in 0..n {
+        let q=if i%2==0{i/2}else{n-1-i/2};
+        let quantile=(q as f64+0.5)/n as f64;
+        let bucket=acc.iter().position(|a|quantile<=*a).unwrap_or(3);
+        // Moderate the distribution so the average cadence remains the
+        // primary target and long buckets do not consume the whole edit.
+        weights.push(1.+strength*0.55*(centers[bucket]/seconds-1.).clamp(-0.8,1.8));
+    }
+    let spare=target-n*min_len;
+    let total_weight=weights.iter().sum::<f64>();
+    let mut lengths=Vec::with_capacity(n as usize);
+    let mut fractions=Vec::with_capacity(n as usize);
+    for (i,w) in weights.into_iter().enumerate() {
+        let exact=spare as f64*w/total_weight;
+        lengths.push(min_len+exact.floor() as u32);
+        fractions.push((i,exact-exact.floor()));
+    }
+    let assigned=lengths.iter().sum::<u32>();
+    // Refuse an anomalous floating-point allocation instead of subtracting
+    // an invalid remainder or emitting a frame-budget mismatch.
+    let remaining=target.checked_sub(assigned)?;
+    if remaining>n{return None;}
+    fractions.sort_by(|a,b|b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    for &(i,_) in fractions.iter().take(remaining as usize){lengths[i]+=1;}
+    debug_assert_eq!(lengths.iter().sum::<u32>(),target);
+    Some((lengths,min_gap))
+}
+fn select_protected_windows(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics])->Vec<Shot>{
+    select_with_cadence(values,source,target,fps,protected,quality,motion,None)
+}
+fn select_with_cadence(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cadence:Option<ReferenceCadence>)->Vec<Shot>{
+    debug_assert!(target>0&&target<=source&&!values.is_empty());
+    if target==source{return vec![Shot{source_in_frames:0,frames:target,score:window_score(values,source,0,target)}];}
+    let gap=source-target;
+    // Default Highlights remain byte-for-byte equivalent in shot selection.
+    let style=cadence.and_then(|c|reference_lengths(target,gap,fps,c));
+    let preferred=style.is_some();
+    let (lengths,min_gap)=style.unwrap_or_else(||(ordinary_lengths(target,gap,fps),0));
+    let n=lengths.len() as u32;
     // A monotone dynamic program selects real disjoint starts globally.
     // Soft temporal-bin preference covers diverse moments but may relocate
     // a window if its nominal region is black or devoid of usable signal.
-    // At most 12 × 9,001 states on the allowed five-minute source.
+    // At most 24 × 9,001 states on the allowed five-minute source;
+    // ordinary Highlights keep their existing 12-window maximum.
     let size=source as usize+1;
     let mut cut_penalty=vec![0.0_f64;size];
     for &(lo,hi,confidence) in protected {
@@ -265,13 +348,17 @@ fn select_protected_windows(values:&[f64],source:u32,target:u32,fps:u32,protecte
                 // windows physically touch there is no actual cut in the
                 // final timeline, so refund their shared semantic edge cost.
                 let v=previous[candidate as usize];
-                if v>best_previous{best_previous=v;best_start=candidate;}
+                if candidate>=min_gap{
+                    let separated=candidate-min_gap;
+                    let eligible=previous[separated as usize];
+                    if eligible>best_previous{best_previous=eligible;best_start=separated;}
+                }
                 let contiguous=v+2.*cut_penalty[start as usize];
                 if contiguous>best_previous {chosen_previous=candidate;contiguous}
                 else{chosen_previous=best_start;best_previous}
             };
             if !prior.is_finite(){continue;}
-            let v=window_score(values,source,start,len);
+            let v=window_score(values,source,start,len)*if preferred{len as f64*n as f64/target as f64}else{1.};
             let displacement=(start as f64+len as f64*0.5-center)/width as f64;
             let diversity_penalty=(0.08*displacement.powi(2)).min(0.13);
             let preference=if i==0&&start==0||i+1==lengths.len()&&start+len==source{0.045}else{0.};
@@ -296,12 +383,18 @@ fn select_protected_windows(values:&[f64],source:u32,target:u32,fps:u32,protecte
     result
 }
 pub async fn analyze(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,cancel:&AtomicBool)->Result<FootagePlan,String>{
-    analyze_inner(root,asset,fps,requested_frames,None,cancel).await.map(|(plan,_)|plan)
+    analyze_inner(root,asset,fps,requested_frames,None,cancel,None).await.map(|(plan,_)|plan)
 }
 pub async fn analyze_with_brief(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:&str,cancel:&AtomicBool)->Result<(FootagePlan,crate::semantic::Report),String>{
-    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel).await
+    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,None).await
 }
-async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:Option<&str>,cancel:&AtomicBool)->Result<(FootagePlan,crate::semantic::Report),String>{
+/// Reference-inspired cadence only; raw source salience/semantic and
+/// boundary quality analysis are reused. No reference media or exact
+/// shot boundaries enter this function.
+pub async fn analyze_with_style(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:&str,cancel:&AtomicBool,target_shot_seconds:f64,confidence:f64,tempo_fractions:[f64;4])->Result<(FootagePlan,crate::semantic::Report),String>{
+    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions})).await
+}
+async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:Option<&str>,cancel:&AtomicBool,cadence:Option<ReferenceCadence>)->Result<(FootagePlan,crate::semantic::Report),String>{
     stopped(cancel)?;
     if ![24,25,30].contains(&fps)||requested_frames==0||requested_frames>120*fps{
         return Err("Choose a valid footage duration and project frame rate".into());
@@ -335,7 +428,8 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
     stopped(cancel)?;
     let final_meta=std::fs::symlink_metadata(&path).map_err(|_|"Original media unavailable after analysis")?;
     if !final_meta.file_type().is_file()||initial.len()!=final_meta.len()||initial.modified().ok()!=final_meta.modified().ok(){return Err("Original video changed during analysis; review again".into());}
-    let shots=select_protected_windows(&values,source_frames,target,fps,&protected,&quality,&motion);
+    let shots=select_with_cadence(&values,source_frames,target,fps,&protected,&quality,&motion,cadence);
+    stopped(cancel)?;
     Ok((FootagePlan{shots,source_frames,sample_count:values.len(),has_audio,duration_frames:target,display_aspect,landscape:display_aspect>1.},report))
 }
 
@@ -361,6 +455,80 @@ mod tests {
         let shots=select_windows(&[0.7;60],source,target,30);
         assert_eq!(shots.first().unwrap().source_in_frames,0);
         assert_eq!(shots.last().unwrap().source_in_frames+shots.last().unwrap().frames,source);
+    }
+    fn pace(seconds:f64,confidence:f64,fractions:[f64;4])->ReferenceCadence{
+        ReferenceCadence{target_seconds:seconds,confidence,tempo_fractions:fractions}
+    }
+    fn valid_plan(shots:&[Shot],source:u32,target:u32,min_gap:u32){
+        assert_eq!(shots.iter().map(|s|s.frames).sum::<u32>(),target);
+        assert!(shots.iter().all(|s|s.frames>0&&s.source_in_frames+s.frames<=source&&(0.0..=1.0).contains(&s.score)));
+        assert!(shots.windows(2).all(|w|w[1].source_in_frames>=w[0].source_in_frames+w[0].frames+min_gap));
+    }
+    #[test]
+    fn reference_aggregate_fast_vs_slow_and_low_confidence(){
+        let fps=30;let source=30*fps;let target=12*fps;
+        let values=vec![0.7;60];
+        let fast=pace(0.85,0.85,[0.2,0.75,0.05,0.]);
+        let slow=pace(5.5,0.85,[0.,0.,0.1,0.9]);
+        let fs=select_with_cadence(&values,source,target,fps,&[],&[],&[],Some(fast));
+        let ss=select_with_cadence(&values,source,target,fps,&[],&[],&[],Some(slow));
+        assert!(fs.len()>ss.len(),"fast {} vs slow {}",fs.len(),ss.len());
+        assert!(fs.len()<=24);
+        valid_plan(&fs,source,target,15);
+        valid_plan(&ss,source,target,15);
+        let default=select_windows(&values,source,target,fps);
+        let low=pace(0.65,0.3,[1.,0.,0.,0.]);
+        assert_eq!(select_with_cadence(&values,source,target,fps,&[],&[],&[],Some(low)),default);
+        let invalid=pace(f64::NAN,0.85,[1.,0.,0.,0.]);
+        assert_eq!(select_with_cadence(&values,source,target,fps,&[],&[],&[],Some(invalid)),default);
+        assert_eq!(select_with_cadence(&values,source,target,fps,&[],&[],&[],Some(fast)),fs);
+        println!("same source/target: fast {} vs slow {} disjoint real scenes",fs.len(),ss.len());
+    }
+    #[test]
+    fn reference_lengths_exact_bounds_no_artificial_tiny_gap(){
+        for fps in [24,25,30]{
+            for target in [1,3*fps+1,12*fps,60*fps,120*fps]{
+                for gap in [1,fps-1,fps,4*fps,100*fps]{
+                    let source=target+gap;let values=vec![0.8;120];
+                    let c=pace(0.05,0.85,[0.4,0.3,0.2,0.1]);
+                    let (lengths,min_gap)=reference_lengths(target,gap,fps,c).unwrap();
+                    assert_eq!(lengths.iter().sum::<u32>(),target);
+                    assert!(lengths.len()<=24);
+                    if lengths.len()>1{assert!(lengths.iter().all(|v|*v>=(0.65*fps as f64).ceil() as u32));}
+                    let shots=select_with_cadence(&values,source,target,fps,&[],&[],&[],Some(c));
+                    valid_plan(&shots,source,target,min_gap);
+                    if gap<fps.max(target/10){assert_eq!(shots.len(),1);}
+                }
+            }
+            let source=12*fps;
+            let full=select_with_cadence(&[0.8;24],source,source,fps,&[],&[],&[],Some(pace(0.65,0.85,[1.,0.,0.,0.])));
+            assert_eq!(full.len(),1);assert_eq!(full[0].source_in_frames,0);
+        }
+        // A mixed duration distribution produces varied preferred lengths,
+        // while equal short/long weights never impose the reference order.
+        let (lengths,_)=reference_lengths(360,540,30,pace(1.6,0.85,[0.25,0.25,0.25,0.25])).unwrap();
+        assert!(lengths.windows(2).any(|p|p[0]!=p[1]));
+    }
+    #[tokio::test]
+    async fn actual_synthetic_raw_video_reference_cadence(){
+        if std::process::Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_err(){return;}
+        let root=std::env::temp_dir().join(format!("eg-reference-pace-{}",uuid::Uuid::new_v4().simple()));
+        struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(root.clone());std::fs::create_dir_all(root.join("media")).unwrap();
+        let id="abcdef1234567890abcdef1234567890".to_string();let path=root.join("media").join(format!("{id}.mp4"));
+        // Original synthetic source: a moving test pattern interspersed with
+        // dim intervals. The reference is only aggregate cadence, not media.
+        let status=std::process::Command::new("ffmpeg").args(["-v","error","-y","-f","lavfi","-i","testsrc2=size=128x96:rate=30:duration=30",
+           "-vf","drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='lt(mod(t,2.5),0.5)'","-c:v","mpeg4","-q:v","4","-threads","1"]).arg(&path).status().unwrap();
+        assert!(status.success());
+        let asset=Asset{id:id.clone(),name:"Synthetic cadence footage".into(),kind:"video".into(),url:format!("/media/{id}.mp4"),duration:30.,source:None,voiceover:None,efhub_capture:None};
+        let stop=AtomicBool::new(false);
+        let (fast,_)=analyze_with_style(&root,&asset,30,360,"Original synthetic footage",&stop,0.85,0.85,[0.2,0.75,0.05,0.]).await.unwrap();
+        let (slow,_)=analyze_with_style(&root,&asset,30,360,"Original synthetic footage",&stop,5.5,0.85,[0.,0.,0.1,0.9]).await.unwrap();
+        valid_plan(&fast.shots,900,360,15);valid_plan(&slow.shots,900,360,15);
+        assert!(fast.shots.len()>slow.shots.len(),"actual decoded fast {} vs slow {}",fast.shots.len(),slow.shots.len());
+        println!("actual FFmpeg synthetic source: {} fast vs {} slow scenes, {} raw samples",fast.shots.len(),slow.shots.len(),fast.sample_count);
+        stop.store(true,Ordering::Relaxed);assert_eq!(analyze_with_style(&root,&asset,30,360,"",&stop,0.85,0.85,[1.,0.,0.,0.]).await.unwrap_err(),CANCELLED);
     }
     #[test]
     fn avoids_dark_spans_and_uses_measured_movement(){

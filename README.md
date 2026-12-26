@@ -73,6 +73,10 @@ Antigravity receives the brief and returns a constrained scene-plan JSON. Both o
 
 Sources: [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi), [Antigravity headless mode](https://antigravity.google/docs/cli/headless/), [FFmpeg](https://ffmpeg.org/documentation.html).
 
+## Edit your footage using a reference
+
+Import an authorized reference video and distinct raw footage, choose **Reference Edit** with the local planner, then authorize analysis. Genjutsu measures broad cadence, motion, orientation and color and uses those aggregates to choose native raw-source cuts and editable effects. Raw original audio is optional; reference clips, music, exact captions and logos are never copied. See [Reference Edit](docs/REFERENCE_EDIT.md) for supported inputs and honest limits.
+
 ## Research a public topic into an editable Fact Explainer
 
 Select the local **Fact Explainer** theme and **Research public topic**. Review the exact Wikidata entity and supported source values; the native planner creates source-attributed, editable cards and exact narration scripts without inventing facts. Optional licensed Commons photos and configured local Piper narration can run before automatic export. Source credits are saved alongside the MP4. See [Fact Explainer](docs/FACT_EXPLAINER.md) for source limits, review and optional voice setup.

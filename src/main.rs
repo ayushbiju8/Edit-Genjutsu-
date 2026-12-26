@@ -9,6 +9,8 @@ mod graphics;
 mod footage;
 mod fact_explainer;
 mod topic_research;
+mod reference_style;
+mod reference_edit;
 mod footage_audio;
 mod semantic;
 mod skill_library;
@@ -249,6 +251,40 @@ async fn snapshot(State(a): State<App>, Query(q): Query<SnapshotQuery>) -> Json<
         project_id: i.active_id.clone(),
         project_label: i.label.clone(),
     })
+}
+async fn reference_js_module()->impl IntoResponse{
+    ([(axum::http::header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../web/reference-edit.mjs"))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferencePreview{
+    reference_asset_id:String,footage_asset_id:String,reference_authorized:bool,project_id:String,revision:u64,
+}
+async fn reference_preview(State(a):State<App>,headers:HeaderMap,Json(r):Json<ReferencePreview>)->Api<Value>{
+    if !r.reference_authorized { return Err(err("Confirm permission to analyze the reference")); }
+    let (reference,raw,_guard)={
+        let i=a.inner.lock().await;
+        require_context(&i,&headers)?;
+        if headers.get("x-eg-project").is_none()||i.active_id!=r.project_id||i.p.revision!=r.revision {
+            return Err(conflict("Project changed; select the reference and raw footage again"));
+        }
+        if busy(&i)||a.uploads.load(Ordering::SeqCst)!=0||a.proxies.is_busy()||a.visual_inspector.is_busy(){
+            return Err(conflict("Finish the active editing/media job first"));
+        }
+        let reference=i.p.assets.iter().find(|x|x.id==r.reference_asset_id).cloned().ok_or_else(||err("Reference video not found"))?;
+        let raw=i.p.assets.iter().find(|x|x.id==r.footage_asset_id).cloned().ok_or_else(||err("Raw footage not found"))?;
+        reference_style::validate_assets(&a.root,&reference,&raw).map_err(err)?;
+        a.uploads.fetch_add(1,Ordering::SeqCst);
+        (reference,raw,UploadGuard(a.uploads.clone()))
+    };
+    // Preview is bounded locally and never changes project state.
+    let stop=AtomicBool::new(false);
+    let profile=reference_style::analyze(&a.root,&reference,&raw,&stop).await.map_err(err)?;
+    let i=a.inner.lock().await;
+    if i.active_id!=r.project_id||i.p.revision!=r.revision {
+        return Err(conflict("Project changed during reference analysis; review again"));
+    }
+    Ok(Json(json!({"profile":profile})))
 }
 async fn fact_card_js_module() -> impl IntoResponse {
     ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/fact-card.mjs"))
@@ -640,7 +676,14 @@ struct Generate {
     share_skills: bool,
     #[serde(default)]
     topic_fact_pack_id: Option<String>,
+    #[serde(default)]
+    reference_asset_id: Option<String>,
+    #[serde(default)]
+    reference_authorized: bool,
+    #[serde(default="preserve_audio_default")]
+    preserve_original_audio: bool,
 }
+fn preserve_audio_default()->bool{true}
 
 /// Explicit per-job snapshot only. Imported instruction text is never added
 /// to the durable project brief or worker events. Only the structured chat
@@ -688,7 +731,22 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
         if g.topic_fact_pack_id.is_some(){return Err(err("Research pack requires Fact Explainer theme"));}
         None
     };
-    let footage = highlight_source(&i.p.assets, &g).map_err(err)?;
+    let reference_pair = if g.local_design==typography::LocalDesign::ReferenceEdit {
+        if g.provider!="local"||!g.reference_authorized||g.visual_asset_ids.is_some()
+            ||g.share_asset_labels||g.audio_roles.is_some()||!skills.is_empty(){
+            return Err(err("Reference Edit is local-only. Confirm reference permission, choose distinct original videos, and do not use external or separate audio/visual scope."));
+        }
+        let ref_id=g.reference_asset_id.as_deref().ok_or_else(||err("Choose a local reference video"))?;
+        let raw_id=g.footage_asset_id.as_deref().ok_or_else(||err("Choose raw footage distinct from the reference"))?;
+        let reference=i.p.assets.iter().find(|x|x.id==ref_id).cloned().ok_or_else(||err("Reference video not found"))?;
+        let raw=i.p.assets.iter().find(|x|x.id==raw_id).cloned().ok_or_else(||err("Raw footage not found"))?;
+        reference_style::validate_assets(&a.root,&reference,&raw).map_err(err)?;
+        Some((reference,raw))
+    }else{
+        if g.reference_asset_id.is_some()||g.reference_authorized{return Err(err("Reference video requires Reference Edit theme"));}
+        None
+    };
+    let footage = if reference_pair.is_some(){None}else{highlight_source(&i.p.assets, &g).map_err(err)?};
     if g.local_design == typography::LocalDesign::Sports {
         if g.visual_asset_ids.is_some() {
             return Err(err(
@@ -736,13 +794,15 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
         &mut i,
         "Director",
         "planning",
-        if fact_plan.is_some() { "Preparing native video from the reviewed public fact pack" } else if footage.is_some() { "Preparing a local edit of the imported footage" } else { "Reading brief and requesting creative plan" },
+        if reference_pair.is_some() { "Preparing reference-style edit from separate raw footage" } else if fact_plan.is_some() { "Preparing native video from the reviewed public fact pack" } else if footage.is_some() { "Preparing a local edit of the imported footage" } else { "Reading brief and requesting creative plan" },
         None,
     );
     if !skills.is_empty() { event(&mut i, "Director", "planning", &format!("Loaded {} explicitly approved skill guide(s) for the structured planner", skills.len()), None); }
     drop(i);
     tokio::spawn(async move {
-        let r = if let Some(plan)=fact_plan {
+        let r = if let Some((reference,raw))=reference_pair {
+            run_reference_workers(&a,g,reference,raw).await
+        } else if let Some(plan)=fact_plan {
             run_fact_workers(&a,plan).await
         } else {
             match footage {
@@ -1562,6 +1622,117 @@ fn compose_highlight(
     Ok(next)
 }
 
+fn compose_reference(
+    snapshot:&Project,g:&Generate,raw:&Asset,reference:&Asset,plan:&footage::FootagePlan,
+    profile:&reference_style::ReferenceStyle,source_audio:Option<&Asset>
+)->Result<Project,String>{
+    use reference_edit::{ReferenceEditSnapshot,grade,transition_brief};
+    let mut source_plan=plan.clone();
+    // Match the reference orientation category, but contain the full raw frame.
+    source_plan.landscape=profile.landscape;
+    let mut timing_request:Generate=serde_json::from_value(json!({
+        "brief":transition_brief(profile),"duration":g.duration,"provider":"local"
+    })).map_err(|_|"Reference timing request invalid")?;
+    // An explicit user hard-cut preference takes precedence.
+    let user=g.brief.to_lowercase();
+    if user.contains("hard cut")||user.contains("no transition")||user.contains("no dissolve"){
+        timing_request.brief="hard cuts".into();
+    }
+    let mut next=compose_highlight(snapshot,&timing_request,raw,&source_plan,source_audio)?;
+    // The Highlights helper authors neutral title overlays; reference mode
+    // must not copy a caption or add baseline template text. Keep raw only.
+    next.clips.retain(|c|c.track!="Graphics");
+    next.title="Reference Edit".into();
+    next.brief=if g.brief.trim().is_empty(){"Reference-style raw footage edit".into()}else{g.brief.clone()};
+    let adjustment=grade(profile);
+    for (k,c) in next.clips.iter_mut().filter(|c|c.track=="Media").enumerate(){
+        c.effects.brightness=adjustment.brightness;
+        c.effects.contrast=adjustment.contrast;
+        c.effects.saturation=adjustment.saturation;
+        c.effects.fit="contain".into();
+        // A modest native push/pull may preserve the energy of a more mobile
+        // reference when the raw footage is relatively static. Never crop,
+        // synthesize frames or copy an exact camera path.
+        let more_motion=profile.raw_look.as_ref().is_some_and(|r|r.motion_samples>=2
+            &&profile.look.motion_samples>=2&&profile.look.global_motion>r.global_motion+0.025);
+        let last=(c.duration*snapshot.fps as f64).round()as u32;
+        if more_motion&&last>=snapshot.fps{
+            use keyframes::{Keyframe,Property,LINEAR};
+            let (from,to)=if k%2==0{(0.96,1.0)}else{(1.0,0.96)};
+            c.keyframes.extend([
+                Keyframe::new(Property::Scale,0,from,[0.42,0.,0.58,1.]),
+                Keyframe::new(Property::Scale,last-1,to,LINEAR)
+            ]);
+        }
+        if c.asset_id!=raw.id{return Err("Reference analysis attempted to use non-raw media".into());}
+    }
+    next.reference_edit=Some(ReferenceEditSnapshot{
+        reference_asset_id:reference.id.clone(),raw_asset_id:raw.id.clone(),
+        profile:profile.clone(),preserve_original_audio:g.preserve_original_audio
+    });
+    next.validate()?;
+    Ok(next)
+}
+async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Result<(),String>{
+    let snapshot=a.inner.lock().await.p.clone();let fps=snapshot.fps;
+    job_event(a,"Assets","editing","Measuring local reference cadence, color, motion and broad audio-energy rhythm; no reference media copied").await;
+    let profile=reference_style::analyze(&a.root,&reference,&raw,&a.cancel).await?;
+    let target=profile.target_shot_seconds().unwrap_or(4.);
+    job_event(a,"Director","planning",&format!("Reference median shot {:.2}s, evidence {:.2}; raw editing target {:.2}s per preferred shot",profile.cadence.median_shot_seconds,profile.cadence.confidence,target)).await;
+    let requested=(g.duration*fps as f64).round()as u32;
+    let source_frames=(raw.duration*fps as f64+1e-6).floor()as u32;
+    let maximum=requested.min(source_frames);
+    // If plenty of raw footage exists, create genuine source gaps. If the
+    // duration is close to all available raw footage, do not fake jump cuts.
+    let want=if source_frames>=fps*7{maximum.min(source_frames.saturating_mul(3).saturating_div(4).max(fps*5))}else{maximum};
+    let (plan,report)=footage::analyze_with_style(&a.root,&raw,fps,want,&g.brief,&a.cancel,
+        target,profile.cadence.confidence,profile.cadence.duration_fractions).await?;
+    for message in report.messages(){job_event(a,"Assets","editing",&message).await;}
+    job_event(a,"Cut","editing",&format!("Selected {} real chronological raw shots, {} raw frames; no repeated footage",plan.shots.len(),plan.duration_frames)).await;
+    if g.preserve_original_audio&&plan.has_audio&&raw.duration>120. {
+        return Err("Raw original audio extraction supports recordings up to 120 seconds; choose shorter footage or explicitly mute raw audio".into());
+    }
+    // Validate native clip coverage and aggregate grade BEFORE deriving audio.
+    compose_reference(&snapshot,&g,&raw,&reference,&plan,&profile,None)?;
+    let original=if g.preserve_original_audio&&plan.has_audio{
+        job_event(a,"Sound","editing","Extracting only raw original audio locally, reference audio remains analysis-only").await;
+        Some(footage_audio::extract(&a.root,&raw,&a.cancel).await?.ok_or("Raw original audio could not be recovered")?)
+    }else{None};
+    let result=async{
+        let next=compose_reference(&snapshot,&g,&raw,&reference,&plan,&profile,original.as_ref())?;
+        let mut i=a.inner.lock().await;
+        if a.cancel.load(Ordering::SeqCst)||i.p.revision!=snapshot.revision{
+            return Err("Edit cancelled or timeline changed; previous project preserved".into());
+        }
+        let mut history=i.history.clone();history.push(i.p.clone());projects::bound(&mut history);
+        save_current(&a.root,&i,&next,&history,&[])?;
+        i.history=history;i.redo.clear();i.p=next;
+        let clips=i.p.clips.clone();
+        for c in &clips{
+            let (worker,msg)=match c.track.as_str(){
+                "Scenes"=>("Director","Placed native raw-source scene timed by aggregate reference style"),
+                "Media"=>("Cut","Placed non-overlapping original raw footage interval with native grade"),
+                "Voice"=>("Sound","Placed synchronized original raw-source audio"),
+                _=>("Motion","Placed editable native effect"),
+            };
+            event(&mut i,worker,"committed",msg,Some(c));
+        }
+        event(&mut i,"Assets","done","Reference measured locally; all timeline media comes from raw source",None);
+        event(&mut i,"Script","done","No reference captions or unsupported event descriptions copied",None);
+        event(&mut i,"Captions","done","No invented or copied speech captions",None);
+        let adj=reference_edit::grade(&profile);
+        event(&mut i,"Colour","done",&format!("Bounded relative look: brightness {:.2}, contrast {:.2}, saturation {:.2}; contained full raw frame",adj.brightness,adj.contrast,adj.saturation),None);
+        event(&mut i,"Motion","done","Native direct cuts, moving-frame handles and bounded motion adaptation follow broad style, not reference cut sequence",None);
+        event(&mut i,"Sound","done",if original.is_some(){"Raw original audio follows selected source intervals"}else{"No reference sound or music copied; output silent"},None);
+        event(&mut i,"Cut","done",&format!("Actual edit: {} chronological source shots, exact {} output frames",plan.shots.len(),plan.duration_frames),None);
+        event(&mut i,"QA","done","Validated reference-independent raw media, source bounds and timing; full decode follows export",None);
+        event(&mut i,"Director","done","Reference-style edit ready; local measured approximation, not a cloned video",None);
+        Ok(())
+    }.await;
+    if result.is_err(){if let Some(asset)=original.as_ref(){footage_audio::cleanup(&a.root,asset);}}
+    result
+}
+
 async fn run_highlight_workers(a: &App, g: Generate, asset: Asset) -> Result<(), String> {
     let snapshot = a.inner.lock().await.p.clone();
     let fps = snapshot.fps;
@@ -1667,6 +1838,40 @@ mod footage_workflow_tests {
     fn asset(id: &str, kind: &str) -> Asset {
         Asset { id:id.into(), name:format!("{kind} fixture"), kind:kind.into(),
             url:format!("/media/{id}.mp4"), duration:12., source:None, voiceover:None, efhub_capture:None }
+    }
+    #[test]
+    fn reference_edit_contains_only_raw_media_and_aggregate_style(){
+        use crate::{footage::{FootagePlan,Shot},reference_style::{ReferenceStyle,Cadence,Look}};
+        let reference=asset(&"a".repeat(32),"video");let raw=asset(&"b".repeat(32),"video");
+        let original=asset(&"c".repeat(32),"audio");
+        let mut snapshot=Project::default();snapshot.assets.extend([reference.clone(),raw.clone()]);
+        let profile=ReferenceStyle{
+            duration_seconds:8.,display_aspect:9./16.,landscape:false,sampling_fps:8.,sample_count:64,
+            cadence:Cadence{cut_candidates:7,median_shot_seconds:1.,p25_shot_seconds:1.,p75_shot_seconds:1.,
+                shots_per_minute:60.,duration_fractions:[0.,1.,0.,0.],confidence:0.8},
+            look:Look{brightness:0.6,contrast:0.25,saturation:0.6,global_motion:0.09,motion_samples:45},
+            raw_look:Some(Look{brightness:0.4,contrast:0.2,saturation:0.3,global_motion:0.02,motion_samples:7}),
+            raw_look_sample_count:8,raw_look_sampled_seconds:Some(8.),audio:None,
+        };
+        profile.validate_profile().unwrap();
+        let mut g=request("Reference Edit");g.duration=5.;g.local_design=typography::LocalDesign::ReferenceEdit;
+        let plan=FootagePlan{shots:vec![Shot{source_in_frames:0,frames:75,score:0.8},Shot{source_in_frames:120,frames:75,score:0.9}],
+            source_frames:360,sample_count:30,has_audio:true,duration_frames:150,landscape:true,display_aspect:16./9.};
+        let edited=compose_reference(&snapshot,&g,&raw,&reference,&plan,&profile,Some(&original)).unwrap();
+        assert_eq!((edited.width,edited.height),(1080,1920));
+        assert_eq!(edited.duration,5.);assert!(edited.clips.iter().all(|c|c.asset_id!=reference.id));
+        assert!(!edited.clips.iter().any(|c|c.track=="Graphics"));
+        let media=edited.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
+        assert_eq!(media.len(),2);assert!(media.iter().all(|c|c.asset_id==raw.id&&c.effects.fit=="contain"&&c.effects.brightness>1.&&c.effects.saturation>1.));
+        assert!(media.iter().any(|c|c.keyframes.iter().any(|k|k.property==keyframes::Property::Scale)));
+        let voice=edited.clips.iter().filter(|c|c.track=="Voice").collect::<Vec<_>>();
+        assert_eq!(voice.len(),2);assert!(voice.iter().all(|c|c.asset_id==original.id));
+        let saved:Project=serde_json::from_str(&serde_json::to_string(&edited).unwrap()).unwrap();saved.validate().unwrap();
+        assert!(saved.reference_edit.is_some());
+        let normal=saved.apply(Command::Reset{title:"Next".into(),duration:5.,brief:"".into()}).unwrap();
+        assert!(normal.reference_edit.is_none());
+        let muted=compose_reference(&snapshot,&g,&raw,&reference,&plan,&profile,None).unwrap();
+        assert!(!muted.clips.iter().any(|c|c.track=="Voice"));
     }
     #[test]
     fn existing_video_is_selected_only_when_intent_or_scope_is_explicit() {
@@ -3162,6 +3367,8 @@ async fn main() {
         .route("/sources.mjs", get(sources::module))
         .route("/youtube.mjs", get(youtube::module))
         .route("/api/sources/youtube", post(youtube::search))
+        .route("/reference-edit.mjs",get(reference_js_module))
+        .route("/api/reference/analyze",post(reference_preview).layer(DefaultBodyLimit::max(4096)))
         .route("/fact-card.mjs", get(fact_card_js_module))
         .route("/topic-research.mjs", get(topic_research_js_module))
         .route("/api/topic-research/search", post(topic_research::search).layer(DefaultBodyLimit::max(4096)))

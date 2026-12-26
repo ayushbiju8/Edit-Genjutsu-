@@ -1,0 +1,16 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {referenceSelection,referenceCandidates,styleProfileRows} from '../web/reference-edit.mjs';
+const p={assets:[{id:'a',kind:'video'},{id:'b',kind:'video'},{id:'x',kind:'video',source:{kind:'remote'}},{id:'y',kind:'video',efhub_capture:{}},{id:'z',kind:'audio'}]};
+test('distinct imported local video IDs, explicit authorization and audio defaults',()=>{
+ assert.deepEqual(referenceCandidates(p).map(a=>a.id),['a','b']);
+ assert.throws(()=>referenceSelection(p,'a','a',true,true));
+ assert.throws(()=>referenceSelection(p,'a','b'));
+ assert.throws(()=>referenceSelection(p,'x','b',true,true));
+ assert.deepEqual(referenceSelection(p,'a','b',undefined,true),{reference_asset_id:'a',footage_asset_id:'b',reference_authorized:true,preserve_original_audio:true});
+ assert.equal(referenceSelection(p,'a','b',false,true).preserve_original_audio,false);
+});
+test('measured profile fields only, no guessed style',()=>{
+ const rows=Object.fromEntries(styleProfileRows({display_aspect:'9:16',duration_seconds:12.5,cadence:{median_shot_seconds:1,shots_per_minute:60},look:{brightness:.6,contrast:.5,saturation:.2,global_motion:.03,motion_samples:20},sample_count:30,sampling_fps:2}));
+ assert.equal(rows.Aspect,'9:16');assert.equal(rows.Duration,'12.50 s');assert.match(rows.Pacing,/1.00 s median/);assert.match(rows.Motion,/0.03/);assert.match(rows.Sampling,/30 frames/);
+});
