@@ -26,7 +26,7 @@ export function filterString(e,canvasWidth=1080){
  return filters.join(' ')||'none';
 }
 export function drawSource(ctx,loaded,clip,t,fps,spec,accent,canvasWidth){
- const m=motion(clip,t,fps),e=effectsOf(clip),g=mediaGeometry(spec);
+ const m=motion(clip,t,fps),e=effectsOf(clip),g=mediaGeometry(spec,clip);
  ctx.save();
  try{
   ctx.translate(g.x+m.x,g.y+m.y);
@@ -85,7 +85,7 @@ export function installMediaEffectsInspector(onFade,onSelect){
  }
  const fit=document.createElement('select');fit.id='effectFit';for(const [v,name]of [['cover','Cover / crop'],['contain','Contain / full source']]){const o=new Option(name,v);fit.append(o)}labeled(panel,'Source fit',fit);
  const frame=document.createElement('input');frame.type='checkbox';frame.id='effectFrame';labeled(panel,'Accent border',frame);
- const help=document.createElement('small');help.textContent='Higher layers draw above lower ones. Fit and colour affect media; accent border is legacy/framed only.';help.className='effect-help';panel.append(help);
+ const help=document.createElement('small');help.textContent='Higher layers draw above lower ones. Fit and colour affect media; accent border is legacy/framed only.';help.className='effect-help';help.id='effectHelp';panel.append(help);
  const fade=document.createElement('details');fade.id='fadeEffects';fade.hidden=true;const ftitle=document.createElement('summary');ftitle.textContent='Opacity fade preset';fade.append(ftitle);
  const mode=document.createElement('select');mode.id='effectFade';for(const [v,name]of [['in','Fade in'],['out','Fade out'],['both','Fade in + out']])mode.append(new Option(name,v));labeled(fade,'Preset',mode);
  const frames=document.createElement('input');Object.assign(frames,{id:'effectFadeFrames',type:'number',min:1,max:90,step:1,value:12});labeled(fade,'Fade frames',frames);
@@ -105,10 +105,10 @@ export function syncMediaEffectsInspector(c,locked,project){
   }
   picker.value=c.id;
  }
- const e=effectsOf(c);
+ const e=effectsOf(c),inset=!!e.inset;$('effectHelp').textContent=inset?'Full-source inset preserves the complete user-provided screenshot/video. Fit and color filters are locked; native position/scale keys remain editable.':'Higher layers draw above lower ones. Fit and colour affect media; accent border is legacy/framed only.';
  const fields=[['effectLayer','layer'],['effectBrightness','brightness'],['effectContrast','contrast'],['effectSaturation','saturation'],['effectBlur','blur'],['effectFit','fit']];
- for(const [id,key]of fields){$(id).value=e[key];$(id).disabled=locked||!media||(key!=='layer'&&!c?.asset_id)}
- $('effectFrame').checked=e.frame;$('effectFrame').disabled=locked||!media||!c?.asset_id;
+ for(const [id,key]of fields){$(id).value=e[key];$(id).disabled=locked||!media||(key!=='layer'&&!c?.asset_id)||(inset&&key!=='layer')}
+ $('effectFrame').checked=e.frame;$('effectFrame').disabled=locked||!media||!c?.asset_id||inset;
  for(const id of ['effectFade','effectFadeFrames','effectFadeApply'])$(id).disabled=locked||!visual;
 }
 export function readMediaEffects(c){

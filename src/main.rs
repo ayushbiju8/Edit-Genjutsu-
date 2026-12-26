@@ -3,6 +3,7 @@ mod creative_qa;
 mod creative_repair;
 mod diagram;
 mod effects;
+mod efhub_research;
 mod graphics;
 mod keyframes;
 mod mcp;
@@ -14,6 +15,7 @@ mod proxy;
 mod quality;
 mod revision;
 mod sources;
+mod sports;
 mod stock_video;
 mod transcribe;
 mod transitions;
@@ -323,7 +325,7 @@ async fn agent_edit(State(a): State<App>, Json(e): Json<AgentEdit>) -> Api<Value
     {
         return Err(err("Unknown worker"));
     }
-    if matches!(&e.command, Command::AddAsset { .. } | Command::Reset { .. }) {
+    if matches!(&e.command, Command::AddAsset { .. } | Command::Reset { .. } | Command::ResetSports { .. }) {
         return Err(err("Only clip edits are exposed to MCP"));
     }
     let mut i = a.inner.lock().await;
@@ -601,9 +603,15 @@ struct Generate {
     visual_asset_ids: Option<Vec<String>>,
     #[serde(default)]
     local_design: typography::LocalDesign,
+    #[serde(default)]
+    sports_dataset: Option<sports::SportsDataset>,
+    #[serde(default)]
+    sports_media: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    sports_media_confirmed: bool,
 }
 async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Generate>) -> Api<Value> {
-    if g.brief.trim().is_empty()
+    if (g.brief.trim().is_empty() && g.local_design != typography::LocalDesign::Sports)
         || g.brief.len() > 8000
         || !g.duration.is_finite()
         || g.duration < 5.
@@ -624,6 +632,49 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
     }
     if g.provider != "local" && g.local_design != typography::LocalDesign::Classic {
         return Err(err("Local design preset requires the local planner"));
+    }
+    if g.local_design == typography::LocalDesign::Sports {
+        if g.visual_asset_ids.is_some() {
+            return Err(err(
+                "Sports theme uses a structured card snapshot, not selected stock visual assets",
+            ));
+        }
+        let dataset = g
+            .sports_dataset
+            .as_ref()
+            .ok_or_else(|| err("Import a Sports dataset before generating"))?;
+        if !g.sports_media.is_empty() && !g.sports_media_confirmed {
+            return Err(err(
+                "Confirm the mapped full card-screen captures are your authorized local files and match each exact player ID",
+            ));
+        }
+        sports::validate_media(dataset, &g.sports_media, &i.p.assets).map_err(err)?;
+        sports::validate_media_files(&a.root, &g.sports_media, &i.p.assets).map_err(err)?;
+        let scenes = if g.sports_media.is_empty() {
+            sports::build(dataset)
+        } else {
+            sports::build_with_media(dataset, &g.sports_media)
+        }
+        .map_err(err)?;
+        let minimum = 3. * scenes.len() as f64;
+        if g.duration < minimum {
+            return Err(err(&format!(
+                "Sports analysis needs at least {minimum:.0} seconds for {} scenes; choose a longer duration",
+                scenes.len()
+            )));
+        }
+        sports::validate_media_duration(
+            &scenes,
+            &g.sports_media,
+            &i.p.assets,
+            (g.duration * i.p.fps as f64).round() as u32,
+            i.p.fps,
+        )
+        .map_err(err)?;
+    } else if g.sports_dataset.is_some() || !g.sports_media.is_empty() || g.sports_media_confirmed {
+        return Err(err(
+            "Sports dataset requires the Sports / Player Card Analysis local theme",
+        ));
     }
     audio::assignments(&i.p.assets, g.audio_roles.as_ref()).map_err(err)?;
     sources::scoped_visuals(&i.p.assets, g.visual_asset_ids.as_deref()).map_err(err)?;
@@ -785,7 +836,222 @@ async fn job_commit(a: &App, w: &str, cmd: Command, msg: &str) -> Result<(), Str
     sleep(Duration::from_millis(100)).await;
     Ok(())
 }
+async fn run_sports_workers(a: &App, g: Generate) -> Result<(), String> {
+    let dataset = g.sports_dataset.ok_or("Sports dataset missing")?;
+    let mapping = g.sports_media;
+    let scenes = sports::build_with_media(&dataset, &mapping)?;
+    let snapshot = a.inner.lock().await.p.clone();
+    sports::validate_media(&dataset, &mapping, &snapshot.assets)?;
+    sports::validate_media_files(&a.root, &mapping, &snapshot.assets)?;
+    let fps = snapshot.fps as f64;
+    let total = (g.duration * fps).round() as u32;
+    let duration = total as f64 / fps;
+    let count = scenes.len() as u32;
+    sports::validate_media_duration(&scenes, &mapping, &snapshot.assets, total, snapshot.fps)?;
+    if total < count * 3 * snapshot.fps {
+        return Err("Sports scene duration is too short".into());
+    }
+    let assigned = audio::assignments(&snapshot.assets, g.audio_roles.as_ref())?;
+    // Allocate exact integer frames while giving longer factual player
+    // scripts more room. The optional Piper action measures actual cue length.
+    let spans=sports::scene_spans(&scenes,total,snapshot.fps)?;
+    let title = "Sports · Player card analysis".to_string();
+    let brief = if g.brief.trim().is_empty() {
+        "Supplied base card analysis".into()
+    } else {
+        g.brief
+    };
+    job_commit(
+        a,
+        "Director",
+        Command::ResetSports {
+            title,
+            duration,
+            brief,
+            dataset,
+            media: mapping.clone(),
+        },
+        "Accepted validated supplied base-card dataset; no model or external media requested",
+    )
+    .await?;
+    job_event(
+        a,
+        "Director",
+        "done",
+        "Selected original Sports / Player Card Analysis theme",
+    )
+    .await;
+    job_event(
+        a,
+        "Script",
+        "editing",
+        "Committing exact factual scene narration and role-aware outline",
+    )
+    .await;
+    for (scene, (lo, hi)) in scenes.iter().zip(&spans) {
+        let mut c = Clip::new(
+            "Scenes",
+            *lo as f64 / fps,
+            (*hi - *lo) as f64 / fps,
+            &scene.heading,
+        );
+        c.presentation = presentation::ScenePresentation::Clean;
+        c.style = "ink".into();
+        c.motion = "none".into();
+        c.narration = Some(scene.narration.clone());
+        job_commit(
+            a,
+            "Script",
+            Command::Add { clip: c },
+            "Placed editable scene and supplied-fact narration script",
+        )
+        .await?;
+    }
+    job_event(
+        a,
+        "Script",
+        "done",
+        "Scene scripts saved; optional local narration is a separate explicit action",
+    )
+    .await;
+    if !mapping.is_empty() {
+        job_event(
+            a,
+            "Assets",
+            "editing",
+            "Placing only explicitly mapped local full card-screen captures",
+        )
+        .await;
+        for (scene, (lo, hi)) in scenes.iter().zip(&spans) {
+            if let Some(asset_id) = scene.card_id.as_ref().and_then(|id| mapping.get(id)) {
+                let mut c = Clip::new(
+                    "Media",
+                    *lo as f64 / fps,
+                    (*hi - *lo) as f64 / fps,
+                    &format!("{} · Full supplied capture", scene.heading),
+                );
+                c.asset_id = asset_id.clone();
+                c.style = "media".into();
+                c.motion = "none".into();
+                c.effects.fit = "contain".into();
+                c.effects.frame = false;
+                c.effects.inset = Some(sports::capture_inset());
+                job_commit(a,"Assets",Command::Add{clip:c},"Placed mapped full-source local capture; original aspect and complete frame preserved").await?;
+            }
+        }
+    }
+    job_event(a,"Assets","done","Mapped local full captures / original neutral role badges; no game art fetch or visual download").await;
+    job_event(
+        a,
+        "Cut",
+        "done",
+        "Contiguous integer-frame scene allocation without generic template footage",
+    )
+    .await;
+    job_event(
+        a,
+        "Captions",
+        "done",
+        "All data labels native and editable; no invented speech captions",
+    )
+    .await;
+    job_event(
+        a,
+        "Motion",
+        "editing",
+        "Building native role cards, same-role comparisons and conditional choices",
+    )
+    .await;
+    for (scene, (lo, hi)) in scenes.iter().zip(&spans) {
+        for (name, diagram) in &scene.diagrams {
+            let mut d = diagram.clone();
+            sports::fit_frames(&mut d, *hi - *lo);
+            let mut c = Clip::new("Graphics", *lo as f64 / fps, (*hi - *lo) as f64 / fps, name);
+            c.style = "diagram".into();
+            c.motion = "none".into();
+            c.diagram = Some(d);
+            job_commit(
+                a,
+                "Motion",
+                Command::Add { clip: c },
+                "Committed editable sports card layers and frame-relative stat/label reveals",
+            )
+            .await?;
+        }
+    }
+    job_event(
+        a,
+        "Motion",
+        "done",
+        "Native Graphics layers committed; selected scene data remains editable",
+    )
+    .await;
+    job_event(
+        a,
+        "Colour",
+        "done",
+        "Role-specific dark palettes and visible base-stat scale applied",
+    )
+    .await;
+    job_event(
+        a,
+        "Sound",
+        "editing",
+        "Inspecting explicitly selected imported audio",
+    )
+    .await;
+    let starts = spans
+        .iter()
+        .map(|(lo, _)| *lo as f64 / fps)
+        .collect::<Vec<_>>();
+    for c in audio::plan_audio(&assigned, duration, fps, &starts) {
+        job_commit(
+            a,
+            "Sound",
+            Command::Add { clip: c },
+            "Placed user-selected imported audio",
+        )
+        .await?;
+    }
+    job_event(
+        a,
+        "Sound",
+        "done",
+        "No automatic model or music calls; optional local voiceover available separately",
+    )
+    .await;
+    job_event(
+        a,
+        "QA",
+        "validating",
+        "Checking typed source snapshot, clip geometry and frame coverage",
+    )
+    .await;
+    let p = a.inner.lock().await.p.clone();
+    p.validate()?;
+    let actual = p
+        .clips
+        .iter()
+        .filter(|c| c.track == "Scenes")
+        .map(|c| {
+            (
+                (c.start * fps).round() as u32,
+                ((c.start + c.duration) * fps).round() as u32,
+            )
+        })
+        .collect::<Vec<_>>();
+    if actual != spans {
+        return Err("Sports scene frame coverage mismatch".into());
+    }
+    let review = creative_qa::assess(&p);
+    job_event(a, "QA", "done", &review.summary()).await;
+    job_event(a,"QA","done","Sports theme complete: supplied base stats and conditional role choices, not a verified ranking").await;
+    Ok(())
+}
 async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
+    if g.local_design == typography::LocalDesign::Sports {
+        return run_sports_workers(a, g).await;
+    }
     let snapshot = a.inner.lock().await.p.clone();
     let fps = snapshot.fps as f64;
     let total_frames = (g.duration * fps).round() as u32;
@@ -1951,6 +2217,15 @@ async fn diagram_module() -> impl IntoResponse {
         include_str!("../web/diagram.mjs"),
     )
 }
+async fn sports_module() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("../web/sports.mjs"),
+    )
+}
 async fn graphics_module() -> impl IntoResponse {
     (
         [(
@@ -2082,6 +2357,7 @@ async fn main() {
         .route("/motion.mjs", get(motion_module))
         .route("/effects.mjs", get(effects_module))
         .route("/graphics.mjs", get(graphics_module))
+        .route("/sports.mjs", get(sports_module))
         .route("/diagram.mjs", get(diagram_module))
         .route("/presentation.mjs", get(presentation_module))
         .route("/transitions.mjs", get(transitions_module))
@@ -2099,6 +2375,9 @@ async fn main() {
         .route("/api/sources/search", post(sources::search))
         .route("/api/sources/import", post(sources::import))
         .route("/api/stock-video/search", post(stock_video::search))
+        .route("/sports-research.mjs", get(efhub_research::module))
+        .route("/api/sports-research/efhub", post(efhub_research::research_endpoint))
+        .route("/api/sports-research/cancel", post(efhub_research::cancel_endpoint))
         .route("/api/stock-video/import", post(stock_video::import))
         .route("/api/video/proxies", get(video_proxy_status))
         .route("/api/video/{id}/proxy", post(start_video_proxy))
@@ -2106,6 +2385,8 @@ async fn main() {
         .route("/api/audio/{id}/waveform", get(audio_waveform))
         .route("/api/voiceover", post(voiceover::generate).layer(DefaultBodyLimit::max(4096)))
         .route("/api/voiceover/cancel", post(voiceover::cancel).layer(DefaultBodyLimit::max(4096)))
+        .route("/api/voiceover/scenes", post(voiceover::narrate_scenes).layer(DefaultBodyLimit::max(1024)))
+        .route("/api/voiceover/progress", post(voiceover::progress).layer(DefaultBodyLimit::max(1024)))
         .route("/api/projects", get(project_list).post(create_project))
         .route("/api/projects/open", post(open_project))
         .route("/api/session", get(info))

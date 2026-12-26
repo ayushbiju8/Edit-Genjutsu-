@@ -1207,6 +1207,13 @@ pub fn credits(project: &Project) -> Option<String> {
             ));
         }
     }
+    if let Some(dataset) = &project.sports_dataset {
+        count += 1;
+        out.push_str(&dataset.credits());
+        if !project.sports_media.is_empty() {
+            out.push_str("User explicitly mapped local full card-screen captures to player IDs; no artwork was fetched or isolated. Verify publishing rights for these captures.\n");
+        }
+    }
     (count > 0).then_some(out)
 }
 pub async fn module() -> impl IntoResponse {

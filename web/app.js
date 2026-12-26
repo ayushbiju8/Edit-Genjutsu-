@@ -1,3 +1,5 @@
+import {installSportsResearch} from "./sports-research.mjs";
+import {installSports,syncSportsProject,sportsDatasetForGeneration,sportsMediaForGeneration} from "./sports.mjs";
 import {initVoiceoverControls,setVoiceoverAvailable,syncVoiceoverControls} from "./voiceover.mjs";
 import {showCreativeReview} from "./creative-qa.mjs";
 import {initCreativeRepair,syncCreativeRepair,creativeRepairBusy} from "./creative-repair.mjs";
@@ -29,8 +31,9 @@ const timelineNav=new TimelineNavigator({scroll:$('timelineScroll'),area:$('trac
 initAudioControls(()=>project,()=>projectId);
 initVoiceoverControls({
  context:()=>({project,projectId,time,selected:currentClip(),blocked:running||exporting||saving||proxyBusy()||visualInspectionBusy()||sourceBusy()||creativeRepairBusy()}),
- generate:generateLocalVoiceover,cancel:body=>api('/api/voiceover/cancel',body),
- done:result=>{select(result.clip.id);setTime(result.clip.start);toast('Local synthetic voiceover added to Voice')}
+ generate:generateLocalVoiceover,generateBatch:body=>generateLocalVoiceover(body,true),
+ cancel:body=>api('/api/voiceover/cancel',body),progress:body=>api('/api/voiceover/progress',body),
+ done:result=>{const clip=result.clip||result.clips?.[0];if(clip){select(clip.id);setTime(clip.start)}toast(result.clips?`Added ${result.clips.length} local scene narrations to Voice`:'Local synthetic voiceover added to Voice')}
 });
 initProxyControls(api,()=>{renderSerial++;lastPreviewKey='';showStatus();requestPreview()},toast);
 initVisualControls(api,showStatus,toast);
@@ -90,6 +93,7 @@ function acceptProjectSnapshot(s,force=false){
    project=s.project;$('projectTitle').textContent=project.title;$('revision').textContent=`r${project.revision} · Saved locally`;
    $('scrub').max=Math.max(0,project.duration-1/project.fps);$('scrub').step=1/project.fps;time=clamp(time,0,Math.max(0,project.duration-1/project.fps));
    if(switched||first){if(switched||project.brief)$('brief').value=project.brief||'';const duration=$('duration'),v=String(project.duration);if(![...duration.options].some(o=>o.value===v))duration.add(new Option(project.duration+' sec',v));duration.value=v;}
+   syncSportsProject(project,projectId);
    assetGrid();timeline();syncInspector();setTime(time);requestPreview();
  }
  if(switched||first||s.reset)void refreshProjectPicker();
@@ -205,12 +209,12 @@ $('framePrev').onclick=()=>seekByFrames(-1);
 $('frameNext').onclick=()=>seekByFrames(1);
 function seekByFrames(n){if(!project)return;manualFocus();setPlaying(false);setTime(time+n/project.fps);timelineNav.reveal(time)}
 async function saveChange(path,body){if(saving||running||exporting)return false;saving=true;showStatus();syncInspector();try{while(polling)await new Promise(r=>setTimeout(r,10));if(path.startsWith('/api/projects'))while(previewBusy)await new Promise(r=>setTimeout(r,20));await api(path,body);let s=await api('/api/state');running=s.running;acceptProjectSnapshot(s,true);processEvents(s.events);hasSnapshot=true;return true}catch(e){toast(e.message,true);return false}finally{saving=false;showStatus();syncInspector();}}
-async function generateLocalVoiceover(body){
+async function generateLocalVoiceover(body,batch=false){
  if(saving||running||exporting||proxyBusy()||visualInspectionBusy()||sourceBusy()||creativeRepairBusy())throw Error('Finish active edits and jobs first');
  setPlaying(false);saving=true;showStatus();syncInspector();
  try{
   while(polling)await new Promise(r=>setTimeout(r,10));
-  const result=await api('/api/voiceover',body);
+  const result=await api(batch?'/api/voiceover/scenes':'/api/voiceover',body);
   const state=await api('/api/state');acceptProjectSnapshot(state,true);processEvents(state.events);hasSnapshot=true;
   activeTab='Media';document.querySelector('[data-tab=Media]').click();
   return result;
@@ -268,7 +272,7 @@ $('revisionForm').onsubmit=async e=>{
   workerState={};running=true;$('revisionDialog').close();
  }catch(e){toast(e.message,true)}finally{saving=false;$('revisionApply').disabled=false;showStatus()}
 };
-async function runGeneration(visualAssetIds=null){try{setPlaying(false);lastFailure=false;presence.reset();presence.updateProject(project);setFollow(true);lastPreviewKey='';for(const d of $('workerDots').children)d.classList.remove('active','done');for(const w of Object.values(widgets)){w.classList.remove('done','active');w.querySelector('.state').textContent='QUEUED';w.querySelector('.desc').textContent='Awaiting task'}workerState={};await api('/api/generate',{brief:$('brief').value,provider:$('provider').value,duration:Number($('duration').value),local_design:$('provider').value==='local'?$('localDesign').value:'classic',share_asset_labels:$('shareLabels').checked,audio_roles:audioRoles(project),caption_mode:audioCaptionMode(),...(visualAssetIds?{visual_asset_ids:visualAssetIds}:{})});running=true;showStatus()}catch(e){toast(e.message,true)}}
+async function runGeneration(visualAssetIds=null){try{const sportsDataset=sportsDatasetForGeneration(),sportsMedia=sportsMediaForGeneration();setPlaying(false);lastFailure=false;presence.reset();presence.updateProject(project);setFollow(true);lastPreviewKey='';for(const d of $('workerDots').children)d.classList.remove('active','done');for(const w of Object.values(widgets)){w.classList.remove('done','active');w.querySelector('.state').textContent='QUEUED';w.querySelector('.desc').textContent='Awaiting task'}workerState={};await api('/api/generate',{brief:$('brief').value,provider:$('provider').value,duration:Number($('duration').value),local_design:$('provider').value==='local'?$('localDesign').value:'classic',share_asset_labels:$('shareLabels').checked,audio_roles:audioRoles(project),caption_mode:audioCaptionMode(),...(sportsDataset?{sports_dataset:sportsDataset,sports_media:sportsMedia,sports_media_confirmed:Object.keys(sportsMedia).length>0}:{}),...(visualAssetIds?{visual_asset_ids:visualAssetIds}:{})});running=true;showStatus()}catch(e){toast(e.message,true)}}
 $('run').onclick=()=>runGeneration();
 $('stop').onclick=async()=>{await api('/api/cancel',{});toast('Cancellation requested')};$('play').onclick=$('previewPlay').onclick=()=>setPlaying(!playing);$('restart').onclick=()=>{manualFocus();setTime(0)};$('scrub').oninput=()=>{manualFocus();setTime(Number($('scrub').value))};document.addEventListener('keydown',e=>{
  if(!project||e.defaultPrevented||e.target.isContentEditable||['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)||document.querySelector('dialog[open]'))return;
@@ -307,7 +311,7 @@ function resolvePreviewAnchor(c,p,t){
  if(c.typography&&lineMotion(c.typography,Math.round((t-c.start)*p.fps),Math.round(c.duration*p.fps),0,1,c.track==='Scenes'&&(!c.transition||c.transition.kind==='cut')).alpha<.025)return null;
  let x,y,offX=0,offY=0,scale=m.s,angle=m.rotation;
  if(c.track==='Scenes'){if(scene?.id!==c.id||(spec.fullBleed&&(!spec.showTitle||!c.text?.trim())))return null;x=spec.titleX;y=spec.titleY;offX=spec.align==='left'?38:-Math.min(270,spec.width*.3);offY=-35;}
- else if(c.track==='Media'){const g=mediaGeometry(spec);x=g.x;y=g.y;offX=g.anchorX;offY=g.anchorY;scale*=g.scale;angle+=g.tilt;}
+ else if(c.track==='Media'){const g=mediaGeometry(spec,c);x=g.x;y=g.y;offX=g.anchorX;offY=g.anchorY;scale*=g.scale;angle+=g.tilt;}
  else if(c.track==='Graphics'){if(c.diagram)return diagramAnchor(c,t,p.fps);if(c.graphic)return graphicAnchor(c,t,p.fps);x=540;y=spec.graphicY;offX=115;angle-=.05;}
  else if(c.track==='Captions'){x=540;y=spec.captionY;offX=-240;}
  else return null;
@@ -364,6 +368,8 @@ $('export').onclick=()=>doExport($('exportQuality').value);
 function cancelCurrentExport(){exportCancelled=true;$('cancelExport').disabled=true;$('exportProgress').textContent='Cancelling…';if(exportId&&!cancelRequest)cancelRequest=api(`/api/export/${exportId}/abort`,{}).catch(()=>{})}
 $('cancelExport').onclick=cancelCurrentExport;
 async function doExport(quality,started=null){if(exporting||!project?.clips.length){toast('Generate or edit a project first');return null}exporting=true;presence.invalidatePreview();lastPreviewKey='';exportCancelled=false;exportId=started?.id||null;cancelRequest=null;showStatus();setPlaying(false);$('exportBox').hidden=false;$('resultLink').hidden=true;syncSourceExport();showCreativeReview(null);$('cancelExport').disabled=false;$('renderProgress').value=0;try{while(previewBusy)await new Promise(r=>setTimeout(r,20));if(exportCancelled)throw Error('Export cancelled');let x=started??await api('/api/export',{revision:project.revision,quality});exportId=x.id;const c=document.createElement('canvas');c.width=x.width;c.height=x.height;for(let i=0;i<x.frames;i++){if(exportCancelled)throw Error('Export cancelled');await render(c,x.project,i/x.project.fps,true);let blob=await new Promise(resolve=>c.toBlob(resolve,'image/jpeg',.93));if(!blob)throw Error('Frame encoding failed');if(exportCancelled)throw Error('Export cancelled');await api(`/api/export/${exportId}/frame/${i}`,blob,'POST','image/jpeg');$('renderProgress').value=95*(i+1)/x.frames;$('exportProgress').textContent=`${i+1} / ${x.frames} frames`;if(i%15===0){await new Promise(r=>setTimeout(r,0))}}if(exportCancelled)throw Error('Export cancelled');$('exportProgress').textContent='Finalizing MP4…';let result=await api(`/api/export/${exportId}/finish`,{});$('renderProgress').value=100;$('exportProgress').textContent=`${result.width} × ${result.height} · verified`;$('resultLink').href=result.url;$('resultLink').download='edit-genjutsu.mp4';$('resultLink').hidden=false;syncSourceExport(result);showCreativeReview(result);toast('Video exported and frame count verified');return result}catch(e){if(exportId&&!cancelRequest)cancelRequest=api(`/api/export/${exportId}/abort`,{}).catch(()=>{});if(cancelRequest)await cancelRequest;const msg=exportCancelled?'Export cancelled':e.message;$('exportProgress').textContent=msg;toast(msg,!exportCancelled);return null}finally{exporting=false;exportId=null;cancelRequest=null;$('cancelExport').disabled=true;showStatus();syncInspector();requestPreview()}}
+installSports();
+installSportsResearch(api,toast);
 installDiagramInspector();
 installGraphicInspector(id=>{const c=project?.clips.find(x=>x.id===id&&x.track==="Graphics");if(!c||running||exporting||saving)return;select(id);setTime(c.start+Math.min(c.duration/2,.4));});
 installMediaEffectsInspector(async(kind,frames)=>{const c=currentClip();if(!visual(c)||running||exporting||saving)return;try{await edit({op:'update',clip:{...c,keyframes:fadeKeys(c,kind,frames,project.fps)}})}catch(e){toast(e.message,true)}},id=>{const c=project?.clips.find(x=>x.id===id&&x.track==='Media');if(!c||running||exporting||saving)return;select(id);setTime(c.start+Math.min(c.duration/2,.4))});

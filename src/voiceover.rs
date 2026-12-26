@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -34,6 +34,12 @@ const MAX_TEXT_CHARS: usize = 500;
 const MAX_WAV: usize = 8 * 1024 * 1024;
 const MAX_SECONDS: f64 = 60.;
 const SYNTH_TIMEOUT: Duration = Duration::from_secs(75);
+const MAX_BATCH_SCENES: usize = 12;
+const MAX_BATCH_CHARS: usize = 2000;
+const MAX_BATCH_TEXT_BYTES: usize = 4000;
+const MAX_BATCH_SECONDS: u32 = 60;
+const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
+const BATCH_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +57,7 @@ pub struct Provenance {
     pub padded_samples: u64,
 }
 
+#[derive(Clone)]
 struct Config {
     bin: PathBuf,
     model: PathBuf,
@@ -116,6 +123,8 @@ struct Active {
     id: String,
     project_id: String,
     cancel: watch::Sender<bool>,
+    completed: usize,
+    total: usize,
 }
 pub struct Manager {
     active: Mutex<Option<Active>>,
@@ -130,6 +139,7 @@ impl Manager {
         self: &Arc<Self>,
         id: &str,
         project: &str,
+        total: usize,
     ) -> Result<(JobGuard, watch::Receiver<bool>), ErrApi> {
         let mut lock = self
             .active
@@ -143,6 +153,8 @@ impl Manager {
             id: id.into(),
             project_id: project.into(),
             cancel: tx,
+            completed: 0,
+            total,
         });
         Ok((
             JobGuard {
@@ -185,7 +197,7 @@ pub struct Cancel {
 fn valid_id(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
-fn valid_text(s: &str) -> Result<(), String> {
+pub(crate) fn valid_text(s: &str) -> Result<(), String> {
     if s.trim().is_empty()
         || s.len() > MAX_TEXT_BYTES
         || s.chars().count() > MAX_TEXT_CHARS
@@ -291,6 +303,7 @@ async fn synthesis(
     scratch: &Path,
     text: &str,
     mut cancel: watch::Receiver<bool>,
+    limit: Duration,
 ) -> Result<Vec<u8>, String> {
     if *cancel.borrow() {
         return Err("Voiceover cancelled".into());
@@ -349,7 +362,7 @@ async fn synthesis(
         Ok(bytes)
     };
     let result = tokio::select! {
-        r=timeout(SYNTH_TIMEOUT,run)=>match r{Ok(v)=>v,Err(_)=>Err("Local voiceover timed out after 75 seconds".into())},
+        r=timeout(limit,run)=>match r{Ok(v)=>v,Err(_)=>Err("Local voiceover exceeded its synthesis time limit".into())},
         _=cancel.wait_for(|v|*v)=>Err("Voiceover cancelled".into())
     };
     if result.is_err() {
@@ -514,14 +527,14 @@ pub async fn generate(
                 "Voiceover would overlap an existing Voice clip; choose another start or remove that clip explicitly",
             ));
         }
-        let (job, rx) = a.voiceover.begin(&req.request_id, &req.project_id)?;
+        let (job, rx) = a.voiceover.begin(&req.request_id, &req.project_id, 1)?;
         a.uploads.fetch_add(1, Ordering::SeqCst);
         (UploadGuard(a.uploads.clone()), job, rx, i.p.fps)
     };
     let _upload = upload;
     let _job = job;
     let scratch = Scratch::create(&a.root).map_err(err)?;
-    let bytes = synthesis(cfg, &scratch.0, &req.text, rx.clone())
+    let bytes = synthesis(cfg, &scratch.0, &req.text, rx.clone(), SYNTH_TIMEOUT)
         .await
         .map_err(err)?;
     let pcm = parse_wav(&bytes).map_err(err)?;
@@ -609,6 +622,301 @@ pub async fn generate(
         json!({"asset":asset,"clip":clip,"revision":i.p.revision}),
     ))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchRequest {
+    request_id: String,
+    project_id: String,
+    revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Cue {
+    scene_id: String,
+    label: String,
+    start_frame: u32,
+    end_frame: u32,
+    text: String,
+}
+fn collect_cues(p: &Project) -> Result<Vec<Cue>, String> {
+    let fps = p.fps as f64;
+    let mut cues = Vec::new();
+    for c in p.clips.iter().filter(|c| c.track == "Scenes") {
+        let Some(text) = &c.narration else {
+            continue;
+        };
+        valid_text(text)?;
+        let start = c.start * fps;
+        let end = (c.start + c.duration) * fps;
+        if !start.is_finite()
+            || !end.is_finite()
+            || start < 0.
+            || (start - start.round()).abs() > 1e-4
+            || (end - end.round()).abs() > 1e-4
+        {
+            return Err("Snap narrated scene boundaries to the frame grid before narrating".into());
+        }
+        let start_frame = start.round() as u32;
+        let end_frame = end.round() as u32;
+        scope(p, start_frame, end_frame)?;
+        cues.push(Cue {
+            scene_id: c.id.clone(),
+            label: c.text.chars().take(48).collect(),
+            start_frame,
+            end_frame,
+            text: text.clone(),
+        });
+    }
+    cues.sort_by_key(|c| c.start_frame);
+    if cues.is_empty() {
+        return Err("This edit has no Scene narration scripts. Generate a themed edit or use the single voiceover action.".into());
+    }
+    if cues.len() > MAX_BATCH_SCENES
+        || cues.iter().map(|c| c.text.chars().count()).sum::<usize>() > MAX_BATCH_CHARS
+        || cues.iter().map(|c| c.text.len()).sum::<usize>() > MAX_BATCH_TEXT_BYTES
+    {
+        return Err("Batch narration is limited to 12 scenes and 2000 characters (4000 UTF-8 bytes). Shorten the edit.".into());
+    }
+    if cues.windows(2).any(|v| v[0].end_frame > v[1].start_frame) {
+        return Err(
+            "Narrated scenes overlap. Separate their timeline ranges before narrating.".into(),
+        );
+    }
+    let total_frames = cues
+        .iter()
+        .map(|c| c.end_frame - c.start_frame)
+        .sum::<u32>();
+    if total_frames > p.fps * MAX_BATCH_SECONDS {
+        return Err(
+            "Batch narration supports up to 60 seconds of scripted scene ranges. Shorten the edit."
+                .into(),
+        );
+    }
+    Ok(cues)
+}
+fn check_existing_voice(p: &Project, cues: &[Cue]) -> Result<(), String> {
+    let fps = p.fps as f64;
+    for cue in cues {
+        if overlaps(
+            p,
+            cue.start_frame as f64 / fps,
+            (cue.end_frame - cue.start_frame) as f64 / fps,
+        ) {
+            return Err(format!(
+                "An existing Voice clip intersects the scripted scene at {:.2}s. Remove that Voice clip explicitly or choose individual voiceovers; batch narration does not overwrite.",
+                cue.start_frame as f64 / fps
+            ));
+        }
+    }
+    Ok(())
+}
+struct Prepared {
+    asset: Asset,
+    clip: Clip,
+    staged: StagedFile,
+}
+fn mark_progress(a: &App, id: &str, completed: usize) -> Result<(), ErrApi> {
+    let mut lock = a
+        .voiceover
+        .active
+        .lock()
+        .map_err(|_| err("Voiceover job unavailable"))?;
+    let Some(active) = lock.as_mut().filter(|j| j.id == id) else {
+        return Err(err("Voiceover cancelled"));
+    };
+    if *active.cancel.borrow() {
+        return Err(err("Voiceover cancelled"));
+    }
+    active.completed = completed.min(active.total);
+    Ok(())
+}
+pub async fn narrate_scenes(
+    State(a): State<App>,
+    headers: HeaderMap,
+    Json(req): Json<BatchRequest>,
+) -> Api<Value> {
+    if !valid_id(&req.request_id) {
+        return Err(err("Invalid voiceover job ID"));
+    }
+    let cfg = configured().map_err(err)?;
+    let (upload, job, rx, fps, cues) = {
+        let i = a.inner.lock().await;
+        exact_context(&i, &headers, &req.project_id, req.revision)?;
+        if busy(&i)
+            || a.uploads.load(Ordering::SeqCst) != 0
+            || a.proxies.is_busy()
+            || a.visual_inspector.is_busy()
+        {
+            return Err(conflict(
+                "Finish active jobs or imports before narrating the edit",
+            ));
+        }
+        let cues = collect_cues(&i.p).map_err(err)?;
+        check_existing_voice(&i.p, &cues).map_err(err)?;
+        let (job, rx) = a
+            .voiceover
+            .begin(&req.request_id, &req.project_id, cues.len())?;
+        a.uploads.fetch_add(1, Ordering::SeqCst);
+        (UploadGuard(a.uploads.clone()), job, rx, i.p.fps, cues)
+    };
+    let _upload = upload;
+    let _job = job;
+    let scratch = Scratch::create(&a.root).map_err(err)?;
+    let deadline = Instant::now() + BATCH_TIMEOUT;
+    let mut prepared = Vec::<Prepared>::new();
+    let mut total_bytes = 0usize;
+    for (k, cue) in cues.iter().enumerate() {
+        if *rx.borrow() {
+            return Err(err("Voiceover cancelled"));
+        }
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .min(SYNTH_TIMEOUT);
+        if remaining.is_zero() {
+            return Err(err("Batch narration exceeded its 180-second time limit"));
+        }
+        let label = if cue.label.is_empty() {
+            format!("Scene {}", k + 1)
+        } else {
+            format!("Scene {} ({})", k + 1, cue.label)
+        };
+        let bytes = synthesis(cfg.clone(), &scratch.0, &cue.text, rx.clone(), remaining)
+            .await
+            .map_err(|e| err(format!("{label}: {e}")))?;
+        let pcm = parse_wav(&bytes).map_err(|e| err(format!("{label}: {e}")))?;
+        let (wav, frames, provenance) = pad_wav(&pcm, fps).map_err(err)?;
+        if frames > cue.end_frame - cue.start_frame {
+            return Err(err(format!(
+                "{label} needs {:.2}s of speech but has {:.2}s; shorten its script or extend that scene before trying again. No Voice clips were added.",
+                frames as f64 / fps as f64,
+                (cue.end_frame - cue.start_frame) as f64 / fps as f64
+            )));
+        }
+        total_bytes = total_bytes
+            .checked_add(wav.len())
+            .ok_or_else(|| err("Batch WAV size limit reached"))?;
+        if total_bytes > MAX_BATCH_BYTES {
+            return Err(err("Batch narration exceeds the 32 MiB WAV limit"));
+        }
+        if *rx.borrow() {
+            return Err(err("Voiceover cancelled"));
+        }
+        let id = Uuid::new_v4().simple().to_string();
+        let filename = format!("{id}.wav");
+        let staged = StagedFile::create(a.root.join("media").join(&filename), &wav).map_err(err)?;
+        let asset = Asset {
+            name: format!("Local Piper scene {} · {}", k + 1, &id[..6]),
+            id,
+            kind: "audio".into(),
+            url: format!("/media/{filename}"),
+            duration: provenance.padded_samples as f64 / provenance.sample_rate as f64,
+            source: None,
+            voiceover: Some(provenance),
+        };
+        let mut clip = Clip::new(
+            "Voice",
+            cue.start_frame as f64 / fps as f64,
+            frames as f64 / fps as f64,
+            &cue.text,
+        );
+        clip.asset_id = asset.id.clone();
+        clip.style = "voiceover".into();
+        clip.motion = "none".into();
+        prepared.push(Prepared {
+            asset,
+            clip,
+            staged,
+        });
+        if Instant::now() >= deadline {
+            return Err(err("Batch narration exceeded its 180-second time limit"));
+        }
+        mark_progress(&a, &req.request_id, k + 1)?;
+    }
+    let mut i = a.inner.lock().await;
+    if Instant::now() >= deadline {
+        return Err(err("Batch narration exceeded its 180-second time limit"));
+    }
+    exact_context(&i, &headers, &req.project_id, req.revision)?;
+    let mut active = a
+        .voiceover
+        .active
+        .lock()
+        .map_err(|_| err("Voiceover job unavailable"))?;
+    if *rx.borrow() || !active.as_ref().is_some_and(|j| j.id == req.request_id) {
+        return Err(err("Voiceover cancelled"));
+    }
+    if busy(&i) || a.proxies.is_busy() || a.visual_inspector.is_busy() {
+        return Err(conflict("Project became busy; no narration was added"));
+    }
+    // Compare the captured input and actual persisted metadata again just
+    // before committing, in addition to exact project/revision ownership.
+    if collect_cues(&i.p).map_err(err)? != cues {
+        return Err(conflict("Scene scripts changed; reopen narration"));
+    }
+    check_existing_voice(&i.p, &cues).map_err(err)?;
+    let mut next = i.p.clone();
+    next.assets.extend(prepared.iter().map(|x| x.asset.clone()));
+    next.clips.extend(prepared.iter().map(|x| x.clip.clone()));
+    next.validate().map_err(err)?;
+    next.revision = next
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| err("Revision limit reached"))?;
+    let mut history = i.history.clone();
+    history.push(i.p.clone());
+    crate::projects::bound(&mut history);
+    // Exactly one durable save/history mutation. Staged files are dropped on
+    // every earlier return, including later-scene length or cancellation.
+    save_current(&a.root, &i, &next, &history, &[]).map_err(err)?;
+    i.history = history;
+    i.redo.clear();
+    i.p = next;
+    for x in &mut prepared {
+        x.staged.keep = true
+    }
+    *active = None;
+    for item in &prepared {
+        event(
+            &mut i,
+            "Sound",
+            "committed",
+            "Added local synthetic narration for exact Scene script",
+            Some(&item.clip),
+        );
+    }
+    Ok(Json(
+        json!({"assets":prepared.iter().map(|x|&x.asset).collect::<Vec<_>>(),"clips":prepared.iter().map(|x|&x.clip).collect::<Vec<_>>(),"revision":i.p.revision}),
+    ))
+}
+pub async fn progress(
+    State(a): State<App>,
+    headers: HeaderMap,
+    Json(req): Json<Cancel>,
+) -> Api<Value> {
+    if !valid_id(&req.request_id) {
+        return Err(err("Invalid voiceover job ID"));
+    }
+    let i = a.inner.lock().await;
+    require_context(&i, &headers)?;
+    if i.active_id != req.project_id {
+        return Err(conflict("Project changed"));
+    }
+    let lock = a
+        .voiceover
+        .active
+        .lock()
+        .map_err(|_| err("Voiceover job unavailable"))?;
+    Ok(Json(
+        match lock
+            .as_ref()
+            .filter(|j| j.id == req.request_id && j.project_id == req.project_id)
+        {
+            Some(j) => json!({"active":true,"completed":j.completed,"total":j.total}),
+            None => json!({"active":false}),
+        },
+    ))
+}
+
 pub async fn cancel(
     State(a): State<App>,
     headers: HeaderMap,
@@ -656,6 +964,86 @@ mod tests {
             samples,
         };
         pad_wav(&pcm, 30).unwrap().0
+    }
+    fn scripted(start: f64, duration: f64, text: &str) -> Clip {
+        let mut c = Clip::new("Scenes", start, duration, "A title");
+        c.narration = Some(text.into());
+        c
+    }
+    #[test]
+    fn scoped_script_metadata_and_split() {
+        let mut p = Project::default();
+        let old = Clip::new("Scenes", 0., 2., "Legacy");
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("narration")
+                .is_none()
+        );
+        let c = scripted(0., 2., "A supplied exact script.");
+        p.clips.push(c.clone());
+        assert!(p.validate().is_ok());
+        let restored: Project = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+        assert_eq!(restored, p);
+        let split = p
+            .apply(crate::model::Command::Split {
+                id: c.id.clone(),
+                at: 1.,
+            })
+            .unwrap();
+        assert_eq!(split.clips[0].narration, c.narration);
+        assert!(split.clips[1].narration.is_none());
+        for (start, end) in [(0.5, 2.), (0., 1.5), (0.5, 1.5)] {
+            let trimmed = p
+                .apply(crate::model::Command::Trim {
+                    id: c.id.clone(),
+                    start,
+                    end,
+                })
+                .unwrap();
+            assert_eq!(trimmed.clips[0].narration, c.narration);
+            assert_eq!(trimmed.clips[0].start, start);
+            assert_eq!(trimmed.clips[0].duration, end - start);
+        }
+        let mut bad = p.clone();
+        bad.clips[0].track = "Media".into();
+        assert!(bad.validate().is_err());
+        let mut bad = p;
+        bad.clips[0].narration = Some("bad\nscript".into());
+        assert!(bad.validate().is_err());
+    }
+    #[test]
+    fn collect_exact_bounded_order_and_no_voice_overlap() {
+        let mut p = Project::default();
+        p.clips.push(scripted(4., 2., "Second supplied statement."));
+        p.clips.push(scripted(0., 2., "First supplied statement."));
+        let cues = collect_cues(&p).unwrap();
+        assert_eq!((cues[0].start_frame, cues[0].end_frame), (0, 60));
+        assert_eq!(cues[0].text, "First supplied statement.");
+        assert_eq!(cues[1].start_frame, 120);
+        let mut v = Clip::new("Voice", 2.1, 0.5, "Non-overlap");
+        p.clips.push(v.clone());
+        assert!(check_existing_voice(&p, &cues).is_ok());
+        v.start = 4.1;
+        p.clips.push(v);
+        assert!(check_existing_voice(&p, &cues).is_err());
+        p.clips.push(scripted(1., 1., "Overlapping cue."));
+        assert!(collect_cues(&p).is_err());
+        let mut p = Project::default();
+        assert!(collect_cues(&p).is_err());
+        for i in 0..13 {
+            p.clips.push(scripted(i as f64, 1., "A short cue."));
+        }
+        assert!(collect_cues(&p).is_err());
+        let mut p = Project::default();
+        for i in 0..5 {
+            p.clips.push(scripted(i as f64, 1., &"x".repeat(450)));
+        }
+        assert!(collect_cues(&p).is_err());
+        let mut p = Project::default();
+        p.duration = 90.;
+        p.clips.push(scripted(0., 61., "Long scene range."));
+        assert!(collect_cues(&p).is_err());
     }
     #[test]
     fn actual_pcm_and_frame_padding() {

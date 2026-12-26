@@ -15,7 +15,9 @@ export function presentationLayout(scene,legacy){
 }
 // The renderer and actual worker target both use this geometry. For full-screen
 // media the center is always in source content, even with contain fit.
-export function mediaGeometry(spec){
+export function mediaGeometry(spec,clip=null){
+ const inset=clip?.effects?.inset;
+ if(inset)return{x:(inset.x+inset.width/2)*1080,y:(inset.y+inset.height/2)*1920,width:inset.width*1080,height:inset.height*1920,scale:1,tilt:0,frame:false,anchorX:0,anchorY:0};
  if(spec.fullBleed)return{x:540,y:960,width:1080,height:1920,scale:1,tilt:0,frame:false,anchorX:0,anchorY:0};
  return{x:540,y:spec.mediaY,width:746,height:600,scale:spec.mediaScale,tilt:-.035,frame:true,anchorX:215,anchorY:-35};
 }

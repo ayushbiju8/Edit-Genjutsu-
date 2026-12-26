@@ -26,6 +26,9 @@ pub struct Clip {
     pub duration: f64,
     #[serde(default)]
     pub text: String,
+    /// Optional exact factual narration script for a Scene. Old clips omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narration: Option<String>,
     #[serde(default)]
     pub asset_id: String,
     #[serde(default)]
@@ -106,6 +109,8 @@ impl Clip {
         l.fade_in = l.fade_in.min(l.duration);
         l.fade_out = 0.;
         r.id = Uuid::new_v4().simple().to_string();
+        // A split must never duplicate the exact spoken script. Left retains it.
+        r.narration = None;
         r.start += offset;
         r.duration -= offset;
         r.fade_in = 0.;
@@ -125,6 +130,7 @@ impl Clip {
             start,
             duration,
             text: text.into(),
+            narration: None,
             asset_id: String::new(),
             style: "paper".into(),
             color: "#c2ef54".into(),
@@ -159,6 +165,10 @@ pub struct Project {
     pub width: u32,
     pub height: u32,
     pub brief: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sports_dataset: Option<crate::sports::SportsDataset>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sports_media: std::collections::BTreeMap<String, String>,
     pub assets: Vec<Asset>,
     pub clips: Vec<Clip>,
 }
@@ -172,6 +182,8 @@ impl Default for Project {
             width: 1080,
             height: 1920,
             brief: "".into(),
+            sports_dataset: None,
+            sports_media: Default::default(),
             assets: vec![],
             clips: vec![],
         }
@@ -203,6 +215,14 @@ pub enum Command {
         duration: f64,
         brief: String,
     },
+    ResetSports {
+        title: String,
+        duration: f64,
+        brief: String,
+        dataset: crate::sports::SportsDataset,
+        #[serde(default)]
+        media: std::collections::BTreeMap<String, String>,
+    },
     AddAsset {
         asset: Asset,
     },
@@ -214,6 +234,12 @@ impl Project {
         }
         if ![24, 25, 30].contains(&self.fps) || self.width != 1080 || self.height != 1920 {
             return Err("Unsupported project format".into());
+        }
+        if let Some(dataset) = &self.sports_dataset {
+            dataset.validate()?;
+            crate::sports::validate_media(dataset, &self.sports_media, &self.assets)?;
+        } else if !self.sports_media.is_empty() {
+            return Err("Sports media mapping requires its supplied dataset".into());
         }
         for asset in &self.assets {
             if let Some(v) = &asset.voiceover {
@@ -278,6 +304,12 @@ impl Project {
             {
                 return Err("Invalid clip properties or time range".into());
             }
+            if let Some(script) = &c.narration {
+                if c.track != "Scenes" {
+                    return Err("Narration scripts belong only to Scene clips".into());
+                }
+                crate::voiceover::valid_text(script)?;
+            }
             c.transition.validate(c.track == "Scenes")?;
             c.presentation.validate(c.track == "Scenes")?;
             if c.graphic.is_some() && c.typography.is_some() {
@@ -312,6 +344,9 @@ impl Project {
                 t.validate()?;
             }
             c.effects.validate()?;
+            if c.effects.inset.is_some() && (c.track != "Media" || c.asset_id.is_empty()) {
+                return Err("Full-source inset requires an actual imported Media asset".into());
+            }
             if c.track != "Media" && c.effects != MediaEffects::default() {
                 return Err("Media effects require a Media clip".into());
             }
@@ -405,6 +440,10 @@ impl Project {
                 }
                 c.id = id;
                 c.transition = original.transition;
+                // Trim derives a subclip via split_at, but is not a separate
+                // scene. Preserve the exact script; measured narration may
+                // later reject the shortened frame range rather than cut it.
+                c.narration = original.narration;
                 p.clips[idx] = c;
             }
             Command::Reset {
@@ -415,7 +454,23 @@ impl Project {
                 p.title = title;
                 p.duration = duration;
                 p.brief = brief;
+                p.sports_dataset = None;
+                p.sports_media.clear();
                 p.clips.clear()
+            }
+            Command::ResetSports {
+                title,
+                duration,
+                brief,
+                dataset,
+                media,
+            } => {
+                p.title = title;
+                p.duration = duration;
+                p.brief = brief;
+                p.sports_dataset = Some(dataset);
+                p.sports_media = media;
+                p.clips.clear();
             }
             Command::AddAsset { asset } => {
                 if p.assets.iter().any(|x| x.id == asset.id) {

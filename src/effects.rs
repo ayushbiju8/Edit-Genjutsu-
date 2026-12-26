@@ -1,6 +1,33 @@
 //! Bounded media composition options. Defaults preserve older project files.
 use serde::{Deserialize, Serialize};
 
+/// Explicit inset aperture in normalized canvas coordinates. The complete
+/// source is contained in this rectangle; no cropping or pixel modification.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MediaInset {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+impl MediaInset {
+    pub fn validate(&self) -> Result<(), String> {
+        if ![self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|v| v.is_finite())
+            || self.x < 0.
+            || self.y < 0.
+            || !(0.08..=1.).contains(&self.width)
+            || !(0.08..=1.).contains(&self.height)
+            || self.x + self.width > 1. + 1e-9
+            || self.y + self.height > 1. + 1e-9
+        {
+            return Err("Invalid normalized full-source media inset".into());
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct MediaEffects {
@@ -15,6 +42,8 @@ pub struct MediaEffects {
     pub saturation: f64,
     /// Blur in 1080-wide logical composition pixels.
     pub blur: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inset: Option<MediaInset>,
 }
 impl Default for MediaEffects {
     fn default() -> Self {
@@ -26,6 +55,7 @@ impl Default for MediaEffects {
             contrast: 1.,
             saturation: 1.,
             blur: 0.,
+            inset: None,
         }
     }
 }
@@ -43,6 +73,18 @@ impl MediaEffects {
                 "Invalid media effects (layer -8..8, cover/contain, colour 0..2, blur 0..20)"
                     .into(),
             );
+        }
+        if let Some(inset) = &self.inset {
+            inset.validate()?;
+            if self.fit != "contain"
+                || self.frame
+                || self.brightness != 1.
+                || self.contrast != 1.
+                || self.saturation != 1.
+                || self.blur != 0.
+            {
+                return Err("Full-source inset must preserve aspect ratio and unmodified appearance (contain, neutral filters, no crop/frame)".into());
+            }
         }
         Ok(())
     }
