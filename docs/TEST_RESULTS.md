@@ -172,3 +172,17 @@ The core remains Rust/Canvas with no bundled model, browser or new mandatory dep
 | Static package | Initial 8,043,024-byte x86_64 musl static ELF, no dynamic NEEDED dependencies, 3,618,727-byte compressed archive. Actual clean extraction/launcher without Cargo, 0.069s, 12 generated editable local clips. System browser, FFmpeg and optional configured executable/voice model remain separate. |
 
 Actual speech is user-supplied text, not voice cloning or automatic fact verification. Creative Repair requires an explicit human choice and does not imply an unused image is semantically appropriate. These original fixtures provide bounded functional evidence rather than full autonomous editorial or commercial quality parity.
+
+## v0.14 — autonomous source editor (local, no model calls)
+
+Exact integrated runtime 933d95b; 97 Rust tests and 47 JavaScript tests passed on the final code/test tree. The separate QA agent exercised the actual UI's Import and Generate controls with the default local planner and original synthetic video. No manually authored clip commands were used for the autonomous fixture.
+
+| Test | Actual verified result |
+| --- | --- |
+| Sounded landscape input | 16-second synthetic moving H.264/AAC source; 30-second request yielded 12 seconds, two chronological distinct original-source clips, matched Voice clips and two brief-derived birthday titles; zero inferred captions, filler scenes or outside browser requests. Native H.264/AAC 1280×720, 360 decoded frames, full decode clean; original-window PCM correlations 0.9998956, 0.9999507, both peak lag 0 samples at 8 kHz. |
+| Silent portrait input | Actual rotated 9:16 synthetic input automatically selected portrait; two distinct source intervals, generic Highlights title and no Voice or invented captions. Native H.264 720×1280, 360 frames / 12 seconds, verified no audio stream and full decode clean. |
+| Real audio offset fixture | Delayed input speech-independent calibration onset 0.65s and end 1.85s, exactly 144000 samples at 48kHz in a 3s stereo WAV; untouched source bytes, no orphan staging, invalid input and cancellation rejected. |
+| Format and old modes | Landscape marker geometry + cinema title, exact 48-frame real browser 1280×720 and headless 1920×1080; existing portrait UI/clean/cinema/undo/redo/refine and 60-frame decode passed. 150 decoded headless vs interactive frame hashes match, early/mid/late cancellation and competing-export protection passed on integrated candidate. |
+| Local workflow | Ambiguous multi-source request rejected before mutation; explicit selection accepted, repeat generation creates exactly one matching source-sound clip per video interval, single Undo restores prior project. Project lifecycle and busy-switch gates passed. |
+
+Static x86-64 Linux musl runtime: 9,276,336 bytes, SHA-256 `7b04f7489c70e4650289e8ebac3ec259957c38c5199a6f43eb46c3479507a809`; ELF static PIE, stripped, no dynamic NEEDED entries. The exact executable launched in a clean data directory without Cargo. Build includes no new mandatory model, browser bundle, or runtime service. These tests verify repeatable bounded local editing and source sound, not semantic recognition of a birthday or comparative artistic quality. The user chooses the local source and brief; no personal videos are distributed in these tests.

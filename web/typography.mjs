@@ -39,7 +39,7 @@ export function wrapText(text,maxWidth,measure){
 export function textBox(track,spec){
  if(track==='Scenes')return {width:spec.width,height:Math.min(330, spec.lines*spec.size*1.1),top:-spec.size*.88};
  if(track==='Graphics')return {width:860,height:172,top:-95};
- return {width:900,height:Math.max(92,1680-spec.captionY+70),top:-70};
+ return spec.canvasH?{width:1500,height:142,top:-66}:{width:900,height:Math.max(92,1680-spec.captionY+70),top:-70};
 }
 const layoutCache=new Map();
 let measurementContext=null;

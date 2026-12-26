@@ -235,12 +235,29 @@ pub enum Command {
     },
 }
 impl Project {
+    pub fn is_landscape(&self) -> bool { (self.width, self.height) == (1920, 1080) }
+
+    pub fn export_dimensions(&self, quality: &str) -> Option<(u32, u32)> {
+        let (w, h) = match quality {
+            "720p" => (720, 1280),
+            "1080p" => (1080, 1920),
+            _ => return None,
+        };
+        Some(if self.is_landscape() { (h, w) } else { (w, h) })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !self.duration.is_finite() || self.duration < 1. || self.duration > 120. {
             return Err("Duration must be between 1 and 120 seconds".into());
         }
-        if ![24, 25, 30].contains(&self.fps) || self.width != 1080 || self.height != 1920 {
+        if ![24, 25, 30].contains(&self.fps) || (!self.is_landscape() && (self.width, self.height) != (1080, 1920)) {
             return Err("Unsupported project format".into());
+        }
+        if self.is_landscape() && (self.sports_dataset.is_some() || self.clips.iter().any(|c|
+            (c.track == "Scenes" && c.presentation == ScenePresentation::Legacy)
+            || c.diagram.is_some() || c.graphic.is_some()
+        )) {
+            return Err("Landscape supports Clean/Cinema footage and text, not legacy layouts or sports graphics".into());
         }
         if let Some(dataset) = &self.sports_dataset {
             dataset.validate_mode(self.sports_build_mode)?;
@@ -464,6 +481,7 @@ impl Project {
                 p.title = title;
                 p.duration = duration;
                 p.brief = brief;
+                (p.width,p.height) = (1080,1920);
                 p.sports_dataset = None;
                 p.sports_build_mode=Default::default();
                 p.sports_media.clear();
@@ -480,6 +498,7 @@ impl Project {
                 p.title = title;
                 p.duration = duration;
                 p.brief = brief;
+                (p.width,p.height) = (1080,1920);
                 p.sports_dataset = Some(dataset);
                 p.sports_build_mode=mode;
                 p.sports_media = media;
@@ -774,6 +793,25 @@ fn rule_plan_with_defaults(brief: &str, footage_first: bool) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_landscape_format_preserves_default_and_restricts_legacy() {
+        let portrait = Project::default();
+        assert_eq!(portrait.export_dimensions("720p"), Some((720, 1280)));
+        assert_eq!(portrait.export_dimensions("1080p"), Some((1080, 1920)));
+        let mut p = Project { width: 1920, height: 1080, ..portrait };
+        p.validate().unwrap();
+        assert_eq!(p.export_dimensions("720p"), Some((1280, 720)));
+        assert_eq!(p.export_dimensions("1080p"), Some((1920, 1080)));
+        assert_eq!(p.export_dimensions("2160p"), None);
+        let mut clip = Clip::new("Scenes", 0., 2., "A scene");
+        p.clips.push(clip.clone());
+        assert!(p.validate().is_err());
+        clip.presentation = ScenePresentation::Clean;
+        p.clips[0] = clip;
+        p.validate().unwrap();
+        let reset = p.apply(Command::Reset { title: "Classic".into() ,duration: 5.,brief:"".into() }).unwrap();
+        assert_eq!((reset.width,reset.height), (1080,1920));
+    }
     #[test]
     fn local_cinema_omits_only_redundant_rule_overlays() {
         let brief = "First original fixture. Second beat. End.";

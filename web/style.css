@@ -184,3 +184,7 @@
 #sportsCaptureChoices{max-height:116px;overflow:auto}
 #sportsCaptureChoices label{margin:3px 0}
 #sportsCaptureStatus{white-space:normal;overflow-wrap:anywhere}
+
+#footagePickerRow[hidden]{display:none}#footagePicker{min-width:0;max-width:100%}
+
+.preview-frame.preview-landscape{aspect-ratio:16/9;max-width:calc((100vh - 160px)*16/9)}

@@ -21,3 +21,9 @@
 5. Portable GNU and static musl Linux packaging; native shell, real-device smoke testing, model quota tests and release documentation remain.
 
 The MVP is intentionally smaller than the complete product. No claim of commercial-editor parity, real provider verification or benchmark on the user's hardware.
+
+## v0.14 — imported-footage autonomous workflow
+
+The default local planner now routes a clear source-edit brief with one imported video, or an explicit Highlights/source selection, through the native footage-analysis path. A bounded local FFmpeg decoder measures image change, visual quality proxies and optional audio energy. Dynamic programming selects distinct chronological footage windows on the actual frame grid, covers the chosen duration and never loops or substitutes graphic filler. Runtime is a ceiling; short clips can produce a shorter edit. No semantic object or event recognition is asserted. The original audio stream is decoded to bounded, timestamp-aligned local PCM and matched to every Media clip's source range. The edit is validated and committed atomically, emits actual edit-target events, and one Undo restores the previous project. No source bytes are transmitted to a model or a remote service. Brief-derived title and subtle colour settings are editable, not inferred speech.
+
+The Highlights path selects the closest supported source orientation, 1920×1080 or 1080×1920. Nonmatching aspect ratios are contained rather than stretched or face-cropped. Preview, live cursor anchors, strict render composition and native export dimensions use the selected orientation. The landscape mode is bounded to Clean/Cinema footage and basic text, rather than silently stretching legacy and Sports-specific portrait designs. Standard and Sports reset return to portrait. The already existing Automatically export after editing option runs the same verified native browser export after generation, with no manual Clip commands.

@@ -6,6 +6,8 @@ mod effects;
 mod efhub_research;
 mod efhub_capture;
 mod graphics;
+mod footage;
+mod footage_audio;
 mod keyframes;
 mod mcp;
 mod model;
@@ -608,6 +610,8 @@ struct Generate {
     #[serde(default)]
     local_design: typography::LocalDesign,
     #[serde(default)]
+    footage_asset_id: Option<String>,
+    #[serde(default)]
     sports_dataset: Option<sports::SportsDataset>,
     #[serde(default)]
     sports_build_mode:sports_build::BuildMode,
@@ -617,7 +621,7 @@ struct Generate {
     sports_media_confirmed: bool,
 }
 async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Generate>) -> Api<Value> {
-    if (g.brief.trim().is_empty() && g.local_design != typography::LocalDesign::Sports)
+    if (g.brief.trim().is_empty() && !matches!(g.local_design, typography::LocalDesign::Sports | typography::LocalDesign::Highlights) && g.footage_asset_id.is_none())
         || g.brief.len() > 8000
         || !g.duration.is_finite()
         || g.duration < 5.
@@ -639,6 +643,7 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
     if g.provider != "local" && g.local_design != typography::LocalDesign::Classic {
         return Err(err("Local design preset requires the local planner"));
     }
+    let footage = highlight_source(&i.p.assets, &g).map_err(err)?;
     if g.local_design == typography::LocalDesign::Sports {
         if g.visual_asset_ids.is_some() {
             return Err(err(
@@ -686,12 +691,15 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
         &mut i,
         "Director",
         "planning",
-        "Reading brief and requesting creative plan",
+        if footage.is_some() { "Preparing a local edit of the imported footage" } else { "Reading brief and requesting creative plan" },
         None,
     );
     drop(i);
     tokio::spawn(async move {
-        let r = run_workers(&a, g).await;
+        let r = match footage {
+            Some(asset) => run_highlight_workers(&a, g, asset).await,
+            None => run_workers(&a, g).await,
+        };
         let mut i = a.inner.lock().await;
         if let Err(e) = r {
             event(&mut i, "Director", "failed", &e, None);
@@ -1089,6 +1097,335 @@ async fn run_sports_workers(a: &App, g: Generate) -> Result<(), String> {
     job_event(a,"QA","done",&format!("Sports theme complete: reviewed {} stats and conditional role choices, not a verified ranking",g.sports_build_mode.label())).await;
     Ok(())
 }
+/// Narrow local intent gate. A project with several potential source videos is
+/// never silently resolved by file order.
+fn requests_footage_edit(brief: &str) -> bool {
+    let words = brief
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>();
+    let any = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    let pair = |a: &str, z: &str| words.windows(2).any(|w| w[0] == a && w[1] == z);
+    let source = any(&["video", "videos", "footage", "clip", "clips", "recording", "upload"]);
+    let edit = any(&["edit", "trim", "recut", "cut", "condense", "shorten", "montage", "reel", "highlight", "highlights"]);
+    let supplied = any(&["this", "existing", "uploaded", "imported", "my", "our", "attached", "footage"]);
+    (source && edit && supplied)
+        || (source && edit && words.len() <= 5)
+        || pair("birthday", "video")
+        || pair("highlight", "reel")
+        || pair("highlights", "reel")
+}
+
+fn imported_video(asset: &Asset) -> bool {
+    asset.kind == "video" && asset.source.is_none() && asset.efhub_capture.is_none()
+}
+
+fn highlight_source(assets: &[Asset], g: &Generate) -> Result<Option<Asset>, String> {
+    use typography::LocalDesign;
+    let explicit = g.local_design == LocalDesign::Highlights || g.footage_asset_id.is_some();
+    if g.provider != "local"
+        || !matches!(g.local_design, LocalDesign::Classic | LocalDesign::Highlights)
+        || g.visual_asset_ids.is_some()
+    {
+        return if explicit {
+            Err("Imported footage editing uses the local Highlights or Classic planner without a web visual scope".into())
+        } else {
+            Ok(None)
+        };
+    }
+    if !explicit && !requests_footage_edit(&g.brief) {
+        return Ok(None);
+    }
+    if let Some(id) = &g.footage_asset_id {
+        return assets.iter().find(|asset| &asset.id == id && imported_video(asset))
+            .cloned().map(Some)
+            .ok_or_else(|| "Choose a video you imported into this project".into());
+    }
+    let mut videos = assets.iter().filter(|asset| imported_video(asset));
+    match (videos.next(), videos.next()) {
+        (Some(asset), None) => Ok(Some(asset.clone())),
+        (None, _) if explicit => Err("Import the video you want the local planner to edit first".into()),
+        (None, _) => Ok(None),
+        _ => Err("Several imported videos are available. Select the exact video to edit".into()),
+    }
+}
+
+fn highlight_title(brief: &str) -> &'static str {
+    if brief.split(|c: char| !c.is_alphanumeric())
+        .any(|w| w.eq_ignore_ascii_case("birthday"))
+    {
+        "Happy Birthday"
+    } else {
+        "Highlights"
+    }
+}
+
+fn highlight_overlay(start: f64, duration: f64, text: &str, fps: f64, closing: bool, landscape: bool) -> Clip {
+    let mut clip = Clip::new("Graphics", start, duration, text);
+    // The native plain Graphics renderer tilts its origin by -0.05 rad.
+    clip.rotation = 0.05_f64.to_degrees();
+    clip.motion = "none".into();
+    clip.y = if landscape { 65. } else { 145. };
+    clip.typography = Some(typography::Typography {
+        font: "serif".into(),
+        size: if closing { 48 } else { 56 },
+        weight: 700,
+        color: "#fff4e4".into(),
+        shadow: true,
+        plate: false,
+        max_lines: 1,
+        enter: "fade".into(),
+        enter_frames: (fps * 0.19).round() as u32,
+        exit: "fade".into(),
+        exit_frames: (fps * 0.2).round() as u32,
+        stagger: 0,
+        ..typography::Typography::default()
+    });
+    clip
+}
+
+fn compose_highlight(
+    snapshot: &Project,
+    g: &Generate,
+    asset: &Asset,
+    plan: &footage::FootagePlan,
+    source_audio: Option<&Asset>,
+) -> Result<Project, String> {
+    let fps = snapshot.fps as f64;
+    let duration = plan.duration_frames as f64 / fps;
+    let requested_frames = (g.duration * fps).round() as u32;
+    if plan.shots.is_empty()
+        || plan.duration_frames < snapshot.fps
+        || plan.duration_frames > requested_frames
+        || plan.duration_frames > plan.source_frames
+    {
+        return Err("The local footage analysis produced no valid edit of at least one second".into());
+    }
+    let title = highlight_title(&g.brief);
+    let mut next = snapshot.apply(Command::Reset {
+        title: title.into(), duration, brief: g.brief.clone(),
+    })?;
+    if let Some(audio) = source_audio {
+        next = next.apply(Command::AddAsset { asset: audio.clone() })?;
+    }
+    let mut start_frames: u32 = 0;
+    let mut previous_source_end: u32 = 0;
+    let mut starts = Vec::with_capacity(plan.shots.len());
+    for shot in &plan.shots {
+        if shot.frames == 0 || !shot.score.is_finite() || shot.source_in_frames < previous_source_end {
+            return Err("Footage analysis returned empty or out-of-order source cuts".into());
+        }
+        previous_source_end = shot.source_in_frames.checked_add(shot.frames)
+            .filter(|end| *end <= plan.source_frames)
+            .ok_or("Footage cut exceeds the probed source duration")?;
+        let start = start_frames as f64 / fps;
+        let len = shot.frames as f64 / fps;
+        let source = shot.source_in_frames as f64 / fps;
+        start_frames = start_frames.checked_add(shot.frames).ok_or("Invalid footage duration")?;
+        if start_frames > plan.duration_frames {
+            return Err("Footage cuts exceed the planned timeline".into());
+        }
+        starts.push(start);
+        let mut scene = Clip::new("Scenes", start, len, "");
+        scene.presentation = presentation::ScenePresentation::Clean;
+        scene.style = "ink".into();
+        scene.motion = "none".into();
+        scene.color = "#e9b78e".into();
+        let mut media = Clip::new("Media", start, len, "Imported footage");
+        media.asset_id = asset.id.clone();
+        media.source_in = source;
+        media.motion = "none".into();
+        media.style = "media".into();
+        media.effects.fit = "contain".into();
+        media.effects.frame = false;
+        media.effects.contrast = 1.025;
+        media.effects.saturation = 1.035;
+        next.clips.extend([scene, media]);
+        if let Some(audio) = source_audio {
+            let mut voice = Clip::new("Voice", start, len, "Original video sound");
+            voice.asset_id = audio.id.clone();
+            voice.source_in = source;
+            voice.volume = 0.86;
+            // Sub-frame fades avoid introducing audible clicks at edit points.
+            voice.fade_in = 0.018_f64.min(len * 0.2);
+            voice.fade_out = 0.025_f64.min(len * 0.2);
+            next.clips.push(voice);
+        }
+    }
+    if start_frames != plan.duration_frames {
+        return Err("Footage cuts do not cover the planned timeline exactly".into());
+    }
+    let opener_frames = (fps * 1.65).round() as u32;
+    let opener = opener_frames.min(plan.duration_frames / 2).max(1);
+    next.clips.push(highlight_overlay(0., opener as f64 / fps, title, fps, false, plan.landscape));
+    if title == "Happy Birthday" && plan.duration_frames >= (fps * 4.) as u32 {
+        let closer = (fps * 0.95).round() as u32;
+        next.clips.push(highlight_overlay(
+            (plan.duration_frames - closer) as f64 / fps, closer as f64 / fps, title, fps, true, plan.landscape,
+        ));
+    }
+    // Include supplied timeline audio when explicitly assigned, not temporary
+    // derivatives from older generated timelines or invented accompaniment.
+    if let Some(roles) = g.audio_roles.as_ref() {
+        let assigned = audio::assignments(&snapshot.assets, Some(roles))?
+            .into_iter().filter(|(asset, _)| !asset.url.ends_with("-original.wav")).collect::<Vec<_>>();
+        let mut additional = audio::plan_audio(&assigned, duration, fps, &starts);
+        if source_audio.is_some() {
+            for clip in &mut additional {
+                if clip.track == "Music" { clip.volume = clip.volume.min(0.22); }
+            }
+        }
+        next.clips.extend(additional);
+    }
+    if plan.landscape { (next.width, next.height) = (1920, 1080); }
+    // One transaction, one revision/undo; no partially generated cut in history.
+    next.revision = snapshot.revision.checked_add(1).ok_or("Project revision exhausted")?;
+    next.validate()?;
+    Ok(next)
+}
+
+async fn run_highlight_workers(a: &App, g: Generate, asset: Asset) -> Result<(), String> {
+    let snapshot = a.inner.lock().await.p.clone();
+    let fps = snapshot.fps;
+    let maximum = (g.duration * fps as f64).round() as u32;
+    let source_frames = (asset.duration * fps as f64).floor() as u32;
+    let brief = g.brief.to_lowercase();
+    let wants_full_source = ["uncut", "full length", "full-length", "no cuts", "entire video"]
+        .iter().any(|phrase| brief.contains(phrase));
+    // Duration is a ceiling for footage edits. Even if the general creation
+    // preset exceeds this source, a request to edit it should select material.
+    let requested = if source_frames >= fps * 7 && !wants_full_source {
+        maximum.min(source_frames.saturating_mul(3).saturating_div(4).max(fps * 5))
+    } else {
+        maximum
+    };
+    job_event(a, "Assets", "editing", "Inspecting local video metadata and bounded frame samples").await;
+    let mut plan = footage::analyze(&a.root, &asset, fps, requested, &a.cancel).await?;
+    if wants_full_source {
+        plan.shots = vec![footage::Shot {source_in_frames: 0, frames: plan.duration_frames, score: 0.}];
+    }
+    if plan.has_audio && asset.duration > 120. {
+        return Err("Original audio extraction supports source videos up to 120 seconds. Select a shorter video; the previous edit is unchanged".into());
+    }
+    let composition = if plan.landscape { "landscape" } else { "portrait" };
+    job_event(a, "Director", "editing", &format!("Source aspect {:.3}:1; using {composition} composition", plan.display_aspect)).await;
+    job_event(a, "Assets", "done", &format!("Inspected {} frame samples; media stayed local", plan.sample_count)).await;
+    job_event(a, "Cut", "editing", &format!("Building {} chronological source cuts", plan.shots.len())).await;
+    // Validate editable video and typography before extracting or committing audio.
+    compose_highlight(&snapshot, &g, &asset, &plan, None)?;
+    let original = if plan.has_audio {
+        job_event(a, "Sound", "editing", "Extracting the original video sound locally").await;
+        Some(footage_audio::extract(&a.root, &asset, &a.cancel).await?
+            .ok_or("The original audio stream could not be recovered")?)
+    } else {
+        None
+    };
+    let result = async {
+        let next = compose_highlight(&snapshot, &g, &asset, &plan, original.as_ref())?;
+        job_event(a, "QA", "validating", "Checking source bounds, frame coverage and audio timing").await;
+        let mut i = a.inner.lock().await;
+        if a.cancel.load(Ordering::SeqCst) {
+            return Err("Editing cancelled; the previous timeline is unchanged".into());
+        }
+        if i.p.revision != snapshot.revision {
+            return Err("Timeline changed during analysis; generate the footage edit again".into());
+        }
+        let mut history = i.history.clone();
+        history.push(i.p.clone());
+        projects::bound(&mut history);
+        save_current(&a.root, &i, &next, &history, &[])?;
+        i.history = history;
+        i.redo.clear();
+        i.p = next;
+        let committed = i.p.clips.clone();
+        for clip in &committed {
+            let (worker, msg) = match clip.track.as_str() {
+                "Scenes" => ("Director", "Placed a footage-only scene"),
+                "Media" => ("Cut", "Placed chronological, frame-aligned original footage"),
+                "Graphics" => ("Motion", "Placed an editable brief-based title"),
+                _ => ("Sound", "Placed editable audio"),
+            };
+            event(&mut i, worker, "committed", msg, Some(clip));
+        }
+        event(&mut i, "Colour", "done", "Kept the full source in view with a subtle grade", None);
+        event(&mut i, "Motion", "done", "Native title timing added", None);
+        event(&mut i, "Cut", "done", "Chronological cuts cover the timeline with no filler", None);
+        event(&mut i, "Captions", "done", "No inferred speech captions or unsupported event descriptions", None);
+        let note = if original.is_some() { "Original audio follows the source cuts" } else { "Source has no original audio stream" };
+        event(&mut i, "Sound", "done", note, None);
+        event(&mut i, "Director", "done", "Local footage edit saved as one undoable action", None);
+        event(&mut i, "QA", "done", &format!("Validated {} frames of original footage", plan.duration_frames), None);
+        Ok(())
+    }.await;
+    if result.is_err() {
+        if let Some(asset) = original.as_ref() {
+            footage_audio::cleanup(&a.root, asset);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod footage_workflow_tests {
+    use super::*;
+
+    fn request(brief: &str) -> Generate {
+        serde_json::from_value(json!({"brief":brief, "provider":"local", "duration":15})).unwrap()
+    }
+    fn asset(id: &str, kind: &str) -> Asset {
+        Asset { id:id.into(), name:format!("{kind} fixture"), kind:kind.into(),
+            url:format!("/media/{id}.mp4"), duration:12., source:None, voiceover:None, efhub_capture:None }
+    }
+    #[test]
+    fn existing_video_is_selected_only_when_intent_or_scope_is_explicit() {
+        let a = asset("a", "video");
+        let b = asset("b", "video");
+        let mut g = request("Edit this video. Birthday video.");
+        assert_eq!(highlight_source(&[a.clone()], &g).unwrap(), Some(a.clone()));
+        assert!(highlight_source(&[a.clone(), b.clone()], &g).is_err());
+        g.footage_asset_id = Some(b.id.clone());
+        assert_eq!(highlight_source(&[a.clone(), b], &g).unwrap().unwrap().id, "b");
+        assert!(highlight_source(&[a.clone()], &request("Create a short welcome video.")).unwrap().is_none());
+        g = request("Edit this video");
+        g.local_design = typography::LocalDesign::Cinema;
+        assert!(highlight_source(&[a], &g).unwrap().is_none());
+    }
+    #[test]
+    fn cuts_remain_frame_aligned_and_each_audio_window_matches_its_video() {
+        let src = asset("v", "video");
+        let audio = asset("a", "audio");
+        let mut p = Project::default();
+        p.assets.push(src.clone());
+        let g = request("Edit this video. Birthday video.");
+        let mut plan = footage::FootagePlan {
+            shots:vec![
+                footage::Shot {source_in_frames:30,frames:72,score:0.84},
+                footage::Shot {source_in_frames:150,frames:78,score:0.82},
+            ],
+            source_frames:360, sample_count:25, has_audio:true, duration_frames:150, landscape:true, display_aspect:16. / 9.,
+        };
+        let next = compose_highlight(&p, &g, &src, &plan, Some(&audio)).unwrap();
+        assert_eq!(next.revision, p.revision + 1);
+        assert_eq!(next.duration, 150. / next.fps as f64);
+        assert_eq!((next.width, next.height), (1920, 1080));
+        next.validate().unwrap();
+        let cuts = next.clips.iter().filter(|c| c.track == "Media").collect::<Vec<_>>();
+        let voice = next.clips.iter().filter(|c| c.track == "Voice").collect::<Vec<_>>();
+        assert_eq!(cuts.len(), 2);
+        for (video, sound) in cuts.iter().zip(voice) {
+            assert_eq!((video.start, video.duration, video.source_in), (sound.start, sound.duration, sound.source_in));
+            assert_eq!(video.asset_id, src.id);
+            assert_eq!(video.effects.fit, "contain");
+            assert_eq!(sound.asset_id, audio.id);
+        }
+        assert!(next.clips.iter().any(|c| c.track == "Graphics" && c.text == "Happy Birthday"));
+        assert!(next.clips.iter().all(|c| c.track != "Captions"));
+        plan.shots[1].source_in_frames = 95;
+        assert!(compose_highlight(&p, &g, &src, &plan, Some(&audio)).is_err());
+    }
+}
+
 async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
     if g.local_design == typography::LocalDesign::Sports {
         return run_sports_workers(a, g).await;
@@ -1807,11 +2144,7 @@ async fn start_export(State(a): State<App>, Json(x): Json<StartExport>) -> Api<V
     }
     i.p.validate().map_err(err)?;
     let id = Uuid::new_v4().simple().to_string();
-    let (width, height) = match x.quality.as_str() {
-        "720p" => (720, 1280),
-        "1080p" => (1080, 1920),
-        _ => return Err(err("Unknown quality")),
-    };
+    let (width, height) = i.p.export_dimensions(&x.quality).ok_or_else(|| err("Unknown quality"))?;
     let expected = (i.p.duration * i.p.fps as f64).round() as u32;
     let p = i.p.clone();
     let dir = a.root.join("frames").join(&id);

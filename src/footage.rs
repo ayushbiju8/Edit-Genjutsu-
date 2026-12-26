@@ -1,0 +1,389 @@
+//! Bounded local footage-only analysis and chronological highlight selection.
+//! Descriptive pixel/audio energy heuristics, not semantic understanding,
+//! face/object detection, speech recognition or an aesthetic score. The
+//! original imported bytes are never changed or sent to a service.
+use crate::model::Asset;
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+use tokio::{io::AsyncReadExt, process::Command, time::{sleep, timeout}};
+
+const SIDE: usize = 64;
+const PIXELS: usize = SIDE * SIDE;
+const MAX_SAMPLES: usize = 240;
+const MAX_SOURCE_SECONDS: f64 = 300.;
+const MAX_SOURCE_BYTES: u64 = 200 * 1024 * 1024;
+const AUDIO_RATE: usize = 2000;
+const FORMATS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm";
+const CANCELLED: &str = "Footage analysis cancelled";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shot {
+    pub source_in_frames: u32,
+    pub frames: u32,
+    /// Relative measured selection salience [0,1], not a quality rating.
+    pub score: f64,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct FootagePlan {
+    pub shots: Vec<Shot>,
+    pub source_frames: u32,
+    pub sample_count: usize,
+    /// True when the original has an audio stream, whether RMS was usable
+    /// or not; no promise that it contains speech or suitable music.
+    pub has_audio: bool,
+    pub duration_frames: u32,
+    /// Actual display aspect including sample aspect ratio and right-angle rotation.
+    pub display_aspect: f64,
+    pub landscape: bool,
+}
+fn stopped(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) { Err(CANCELLED.into()) } else { Ok(()) }
+}
+async fn await_cancel(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::Relaxed) { sleep(Duration::from_millis(100)).await; }
+}
+fn source_path(root: &Path, asset: &Asset) -> Result<PathBuf, String> {
+    if asset.kind != "video" || !crate::proxy::valid_id(&asset.id)
+        || asset.source.is_some() || asset.voiceover.is_some() || asset.efhub_capture.is_some()
+        || !asset.duration.is_finite() || asset.duration <= 0.
+    { return Err("Choose one original imported local video".into()); }
+    let name = asset.url.strip_prefix("/media/").ok_or("Invalid original media route")?;
+    let ext = name.strip_prefix(&format!("{}.", asset.id)).ok_or("Invalid original media ID")?;
+    if !["mp4","webm","mov","mkv"].contains(&ext) { return Err("Unsupported original video format".into()); }
+    let media = root.join("media");
+    if !std::fs::symlink_metadata(&media).is_ok_and(|m| m.file_type().is_dir()) {
+        return Err("Original media directory unavailable".into());
+    }
+    let path=media.join(name);
+    let meta=std::fs::symlink_metadata(&path).map_err(|_|"Original imported media unavailable")?;
+    if !meta.file_type().is_file() || meta.len()==0 || meta.len()>MAX_SOURCE_BYTES {
+        return Err("Original footage must be a regular nonempty local video up to 200 MiB".into());
+    }
+    // The app workspace is private; additionally refuse an escaped media
+    // path or symlink target instead of passing arbitrary input to FFmpeg.
+    let canonical=path.canonicalize().map_err(|_|"Original media path unavailable")?;
+    if canonical.parent()!=Some(media.canonicalize().map_err(|_|"Original media directory unavailable")?.as_path()) {
+        return Err("Original media path leaves its workspace".into());
+    }
+    Ok(path)
+}
+async fn bounded(cmd: &mut Command, cap:usize, deadline:Duration, cancel:&AtomicBool, label:&str)->Result<Vec<u8>,String>{
+    stopped(cancel)?;
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    let job=async {
+        let mut child=cmd.spawn().map_err(|_|format!("Could not start {label}; install FFmpeg/ffprobe"))?;
+        let stdout=child.stdout.take().ok_or("Missing bounded analysis output")?;
+        let mut data=Vec::new();
+        stdout.take((cap+1) as u64).read_to_end(&mut data).await.map_err(|_|format!("Could not read {label}"))?;
+        if data.len()>cap {return Err(format!("{label} exceeded the bounded analysis size"));}
+        let status=child.wait().await.map_err(|_|format!("Could not finish {label}"))?;
+        if !status.success(){return Err(format!("{label} could not decode the original video"));}
+        Ok(data)
+    };
+    tokio::select! {
+        biased;
+        _=await_cancel(cancel)=>Err(CANCELLED.into()),
+        result=timeout(deadline,job)=>result.map_err(|_|format!("{label} exceeded the bounded analysis time"))?,
+    }
+}
+async fn metadata(path:&Path,cancel:&AtomicBool)->Result<Value,String>{
+    let mut cmd=Command::new("ffprobe");
+    cmd.args(["-v","error","-protocol_whitelist","file,pipe","-format_whitelist",FORMATS,
+      "-probesize","5000000","-analyzeduration","5000000","-show_entries",
+      "format=duration,start_time:stream=codec_type,duration,start_time,width,height,sample_aspect_ratio,display_aspect_ratio:stream_disposition=attached_pic:stream_side_data=rotation","-of","json"]).arg(path);
+    let data=bounded(&mut cmd,32*1024,Duration::from_secs(5),cancel,"Footage metadata probe").await?;
+    serde_json::from_slice(&data).map_err(|_|"Invalid local video metadata".into())
+}
+fn ratio(v:&Value)->Option<f64>{
+    let (a,b)=v.as_str()?.split_once(':')?;
+    let a=a.parse::<f64>().ok()?;let b=b.parse::<f64>().ok()?;
+    let ratio=a/b;
+    (ratio.is_finite()&&ratio>0.).then_some(ratio)
+}
+fn display_aspect(info:&Value)->Result<f64,String>{
+    let stream=info["streams"].as_array().and_then(|a|a.iter().find(|v|
+        v["codec_type"]=="video"&&v["disposition"]["attached_pic"].as_u64().unwrap_or(0)==0
+        &&v["width"].as_u64().unwrap_or(0)>0&&v["height"].as_u64().unwrap_or(0)>0))
+        .ok_or("No original visual stream")?;
+    let w=stream["width"].as_u64().filter(|x|*x<=8192).ok_or("Original video exceeds bounded image dimensions")?;
+    let h=stream["height"].as_u64().filter(|x|*x<=8192).ok_or("Original video exceeds bounded image dimensions")?;
+    if w*h>32_000_000{return Err("Original video exceeds 32-megapixel analysis limit".into());}
+    let angle=stream["side_data_list"].as_array().and_then(|a|a.iter().find_map(|s|s["rotation"].as_i64())).unwrap_or(0);
+    if angle.rem_euclid(90)!=0{return Err("Unsupported non-right-angle source display rotation".into());}
+    let mut aspect=ratio(&stream["display_aspect_ratio"]).unwrap_or(w as f64/h as f64*ratio(&stream["sample_aspect_ratio"]).unwrap_or(1.));
+    if angle.rem_euclid(180)==90{aspect=1./aspect;}
+    if !(0.01..=100.).contains(&aspect){return Err("Invalid original video display aspect".into());}
+    Ok(aspect)
+}
+fn ffmpeg(path:&Path)->Command{
+    let mut cmd=Command::new("ffmpeg");
+    cmd.args(["-v","error","-nostdin","-threads","2","-protocol_whitelist","file,pipe","-format_whitelist",FORMATS,"-i"]).arg(path);
+    cmd
+}
+async fn video_samples(path:&Path,duration:f64,cancel:&AtomicBool)->Result<Vec<u8>,String>{
+    // Decode the actual first non-attached video stream once. Sampling is
+    // deliberately low resolution and limited even for a long input.
+    let rate=(MAX_SAMPLES as f64/duration).min(2.).max(1./duration);
+    let mut cmd=ffmpeg(path);
+    cmd.args(["-map","0:V:0","-an","-sn","-dn","-filter_threads","1","-t",&format!("{duration:.6}"),
+       "-vf",&format!("fps=fps={rate:.8}:start_time=0,scale={SIDE}:{SIDE}:flags=area,format=gray"),
+       "-frames:v",&MAX_SAMPLES.to_string(),"-pix_fmt","gray","-threads:v","1","-f","rawvideo","pipe:1"]);
+    let data=bounded(&mut cmd,MAX_SAMPLES*PIXELS,Duration::from_secs(60),cancel,"Footage pixel sampling").await?;
+    let n=data.len()/PIXELS;
+    // FFmpeg resampling can differ by a sample at the end. Reject materially
+    // incomplete decode rather than assigning late time windows guessed pixels.
+    if data.len()%PIXELS!=0 || n==0 || n+2< (duration*rate).floor() as usize{
+        return Err("Original video did not produce a complete bounded sample sequence".into());
+    }
+    Ok(data)
+}
+async fn audio_samples(path:&Path,duration:f64,cancel:&AtomicBool)->Result<Vec<u8>,String>{
+    let mut cmd=ffmpeg(path);
+    cmd.args(["-map","0:a:0","-vn","-sn","-dn","-t",&format!("{duration:.6}"),"-ac","1",
+       "-af","aresample=2000:async=1:first_pts=0","-ar",&AUDIO_RATE.to_string(),"-f","s16le","pipe:1"]);
+    let cap=((duration*AUDIO_RATE as f64).ceil() as usize+1024)*2;
+    bounded(&mut cmd,cap,Duration::from_secs(24),cancel,"Footage audio-energy sampling").await
+}
+fn frame_quality(frame:&[u8])->f64{
+    let n=frame.len() as f64;
+    let mean=frame.iter().map(|&x|x as f64/255.).sum::<f64>()/n;
+    let std=(frame.iter().map(|&x|(x as f64/255.-mean).powi(2)).sum::<f64>()/n).sqrt();
+    let mut edges=0u64;let mut count=0u64;
+    for y in 0..SIDE {for x in 0..SIDE{
+        let k=y*SIDE+x;
+        if x+1<SIDE{edges+=frame[k].abs_diff(frame[k+1]) as u64;count+=1;}
+        if y+1<SIDE{edges+=frame[k].abs_diff(frame[k+SIDE]) as u64;count+=1;}
+    }}
+    let grad=edges as f64/(count as f64*255.);
+    // Low signal/excessively bright, detail-poor images are less useful
+    // for this generic selection. Darkness/texture can also be intentional.
+    let light=((mean-0.035)/0.14).clamp(0.,1.)*((0.98-mean)/0.14).clamp(0.,1.);
+    let detail=0.65*((grad-0.003)/0.045).clamp(0.,1.)+0.35*((std-0.01)/0.12).clamp(0.,1.);
+    light*(0.25+0.75*detail)
+}
+fn change(a:&[u8],b:&[u8])->f64{
+    a.iter().zip(b).map(|(&x,&y)|x.abs_diff(y) as f64).sum::<f64>()/(PIXELS as f64*255.)
+}
+fn energy(audio:&[u8],n:usize,duration:f64)->Vec<f64>{
+    // Coarse RMS against timeline-normalized samples; missing/short audio is
+    // neutral instead of stretching audio to match the video or inventing data.
+    let pcm_count=audio.len()/2;
+    if pcm_count==0 || audio.len()%2!=0{return vec![0.5;n];}
+    let expected=(duration*AUDIO_RATE as f64).ceil() as usize;
+    let mut rms=Vec::with_capacity(n);
+    for i in 0..n {
+        let lo=(i*expected/n).min(pcm_count);let hi=((i+1)*expected/n).min(pcm_count);
+        if lo>=hi{rms.push(None);continue;}
+        let sq=audio[lo*2..hi*2].chunks_exact(2).map(|b|{
+            let x=i16::from_le_bytes([b[0],b[1]]) as f64/32768.;x*x
+        }).sum::<f64>();
+        rms.push(Some((sq/(hi-lo) as f64).sqrt()));
+    }
+    let mut sorted=rms.iter().flatten().copied().collect::<Vec<_>>();
+    sorted.sort_by(f64::total_cmp);
+    let reference=sorted.get((sorted.len().saturating_sub(1)*9)/10).copied().unwrap_or(0.);
+    rms.into_iter().map(|x|if reference<0.003 {0.5} else{x.map_or(0.5,|v|0.25+0.75*(v/reference).clamp(0.,1.).sqrt())}).collect()
+}
+fn scores(pixels:&[u8],audio:&[u8],duration:f64)->Vec<f64>{
+    let frames=pixels.chunks_exact(PIXELS).collect::<Vec<_>>();
+    let n=frames.len();let rms=energy(audio,n,duration);
+    let diffs=frames.windows(2).map(|w|change(w[0],w[1])).collect::<Vec<_>>();
+    frames.iter().enumerate().map(|(i,f)|{
+        let quality=frame_quality(f);
+        let prev=if i>0{diffs[i-1]}else{diffs.first().copied().unwrap_or(0.)};
+        let next=diffs.get(i).copied().unwrap_or(prev);
+        let movement=(prev+next)*0.5;
+        // Moderate movement is informative; abrupt global changes may be a
+        // cut or rapid camera shake, so do not mistake them for subject action.
+        // This is not optical-flow or shake detection.
+        let motion=if movement<0.10 {0.25+0.75*(movement/0.10)}else{(1.-(movement-0.10)/0.42).clamp(0.,1.)};
+        let abrupt=prev.max(next)>0.45;
+        let score=(0.65*quality+0.23*motion+0.12*rms[i])*(if abrupt{0.78}else{1.});
+        // Never promote black/washed-out featureless footage for audio alone.
+        (score*(0.42+0.58*quality)).clamp(0.,1.)
+    }).collect()
+}
+fn window_score(values:&[f64],source:u32,start:u32,len:u32)->f64{
+    let n=values.len() as f64;
+    let lo=start as f64*n/source as f64;
+    let hi=(start+len) as f64*n/source as f64;
+    let mut sum=0.;let mut weight=0.;let mut poor=0.;
+    for i in lo.floor() as usize..(hi.ceil() as usize).min(values.len()){
+        let overlap=(hi.min(i as f64+1.)-lo.max(i as f64)).max(0.);
+        sum+=overlap*values[i];weight+=overlap;
+        if values[i]<0.22 {poor+=overlap;}
+    }
+    if weight==0.{0.}else{(sum/weight-0.12*poor/weight).clamp(0.,1.)}
+}
+fn select_windows(values:&[f64],source:u32,target:u32,fps:u32)->Vec<Shot>{
+    debug_assert!(target>0&&target<=source&&!values.is_empty());
+    if target==source{return vec![Shot{source_in_frames:0,frames:target,score:window_score(values,source,0,target)}];}
+    let gap=source-target;
+    // Target ~3-5s coherent clips rather than many disconnected microcuts.
+    // Soft temporal bins favor diverse moments in chronological order, even
+    // when one noisy moment dominates. If there is little material to remove,
+    // prefer a single continuous trim rather than artificial tiny gaps.
+    let mut n=(target.div_ceil(4*fps)).clamp(1,12);
+    n=n.min((target/(2*fps)).max(1));
+    if gap<fps{n=1;}
+    let lengths=(0..n).map(|i|target/n+u32::from(i<target%n)).collect::<Vec<_>>();
+    // A monotone dynamic program selects real disjoint starts globally.
+    // Soft temporal-bin preference covers diverse moments but may relocate
+    // a window if its nominal region is black or devoid of usable signal.
+    // At most 12 × 9,001 states on the allowed five-minute source.
+    let size=source as usize+1;
+    let mut previous=vec![f64::NEG_INFINITY;size];
+    let mut back=Vec::with_capacity(n as usize);
+    let mut used=0u32;let mut bin=0u32;
+    for (i,&len) in lengths.iter().enumerate(){
+        let slack=gap/n+u32::from((i as u32)<gap%n);
+        let width=len+slack;
+        let center=bin as f64+width as f64*0.5;
+        let mut next=vec![f64::NEG_INFINITY;size];
+        let mut parent=vec![u32::MAX;size];
+        let mut best_previous=f64::NEG_INFINITY;let mut best_start=0u32;
+        let lo=used;let hi=source-(target-used);
+        for start in lo..=hi{
+            let prior=if i==0{0.}else{
+                let candidate=start-lengths[i-1];
+                // Running maximum of prior disjoint starts; no overlapping
+                // source intervals can enter the recurrence.
+                let v=previous[candidate as usize];
+                if v>best_previous{best_previous=v;best_start=candidate;}
+                best_previous
+            };
+            if !prior.is_finite(){continue;}
+            let v=window_score(values,source,start,len);
+            let displacement=(start as f64+len as f64*0.5-center)/width as f64;
+            let diversity_penalty=(0.08*displacement.powi(2)).min(0.13);
+            let preference=if i==0&&start==0||i+1==lengths.len()&&start+len==source{0.045}else{0.};
+            next[start as usize]=prior+v-diversity_penalty+preference;
+            if i>0{parent[start as usize]=best_start;}
+        }
+        previous=next;back.push(parent);used+=len;bin+=width;
+    }
+    let mut last=0u32;let mut rank=f64::NEG_INFINITY;
+    for (i,&v) in previous.iter().enumerate(){if v>rank{rank=v;last=i as u32;}}
+    let mut starts=vec![0;n as usize];
+    for i in (0..lengths.len()).rev(){starts[i]=last;if i>0{last=back[i][last as usize];}}
+    let mut result:Vec<Shot>=Vec::with_capacity(n as usize);
+    for (&best,&len) in starts.iter().zip(&lengths){
+        let score=window_score(values,source,best,len);
+        if let Some(last)=result.last_mut().filter(|r|r.source_in_frames+r.frames==best){
+            // Adjacent windows are one shot, because no actual edit exists.
+            last.score=(last.score*last.frames as f64+score*len as f64)/(last.frames+len) as f64;
+            last.frames+=len;
+        }else{result.push(Shot{source_in_frames:best,frames:len,score});}
+    }
+    result
+}
+pub async fn analyze(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,cancel:&AtomicBool)->Result<FootagePlan,String>{
+    stopped(cancel)?;
+    if ![24,25,30].contains(&fps)||requested_frames==0||requested_frames>120*fps{
+        return Err("Choose a valid footage duration and project frame rate".into());
+    }
+    let path=source_path(root,asset)?;
+    let initial=std::fs::metadata(&path).map_err(|_|"Original media unavailable")?;
+    let info=metadata(&path,cancel).await?;
+    let display_aspect=display_aspect(&info)?;
+    let duration=crate::proxy::video_duration(&info)?.min(asset.duration);
+    if !duration.is_finite()||duration<=0.||duration>MAX_SOURCE_SECONDS{
+        return Err("Footage analysis supports an original video up to 5 minutes".into());
+    }
+    let source_frames=(duration*fps as f64+1e-6).floor() as u32;
+    if source_frames==0{return Err("Original video is shorter than one project frame".into());}
+    let target=requested_frames.min(source_frames);
+    let has_audio=info["streams"].as_array().is_some_and(|s|s.iter().any(|v|v["codec_type"]=="audio"));
+    let pixels=video_samples(&path,duration,cancel).await?;
+    let audio=if has_audio{
+        match audio_samples(&path,duration,cancel).await{
+            Ok(data)=>data,Err(e) if e==CANCELLED=>return Err(e),Err(_)=>Vec::new(),
+        }
+    }else{Vec::new()};
+    stopped(cancel)?;
+    let final_meta=std::fs::symlink_metadata(&path).map_err(|_|"Original media unavailable after analysis")?;
+    if !final_meta.file_type().is_file()||initial.len()!=final_meta.len()||initial.modified().ok()!=final_meta.modified().ok(){return Err("Original video changed during analysis; review again".into());}
+    let values=scores(&pixels,&audio,duration);
+    let shots=select_windows(&values,source_frames,target,fps);
+    Ok(FootagePlan{shots,source_frames,sample_count:values.len(),has_audio,duration_frames:target,display_aspect,landscape:display_aspect>1.})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_lengths_bounds_and_temporal_coverage(){
+        for fps in [24,25,30]{
+            for source in [fps,9*fps,31*fps+2,300*fps]{
+                for target in [1,source/2,source-1,source]{
+                    if target==0{continue;}
+                    let values=(0..121).map(|i|((i*13)%100) as f64/100.).collect::<Vec<_>>();
+                    let shots=select_windows(&values,source,target,fps);
+                    assert_eq!(shots.iter().map(|s|s.frames).sum::<u32>(),target);
+                    assert!(shots.iter().all(|s|s.frames>0&&s.source_in_frames+s.frames<=source&&(0.0..=1.0).contains(&s.score)));
+                    assert!(shots.windows(2).all(|w|w[0].source_in_frames+w[0].frames<w[1].source_in_frames));
+                    assert_eq!(shots,select_windows(&values,source,target,fps));
+                }
+            }
+        }
+        let source=30*30;let target=12*30;
+        let shots=select_windows(&[0.7;60],source,target,30);
+        assert_eq!(shots.first().unwrap().source_in_frames,0);
+        assert_eq!(shots.last().unwrap().source_in_frames+shots.last().unwrap().frames,source);
+    }
+    #[test]
+    fn avoids_dark_spans_and_uses_measured_movement(){
+        let black=vec![0;PIXELS];
+        let detail=(0..PIXELS).map(|i|if (i/SIDE+i%SIDE)%2==0{65}else{190}).collect::<Vec<_>>();
+        let shifted=(0..PIXELS).map(|i|if (i/SIDE+i%SIDE)%3==0{75}else{185}).collect::<Vec<_>>();
+        let mut data=Vec::new();
+        for i in 0..24{data.extend_from_slice(if i<6||i>=18{&black}else if i%2==0{&detail}else{&shifted});}
+        let values=scores(&data,&[],12.);
+        assert!(values[10]>values[1]+0.3);
+        let shots=select_windows(&values,360,120,30);
+        assert_eq!(shots.len(),1);assert!(shots[0].source_in_frames>=90&&shots[0].source_in_frames+shots[0].frames<=270);
+        assert_eq!(energy(&[],24,12.),vec![0.5;24]);
+        // Two nominal bins are allowed to move out of an entirely black
+        // early half when there is enough later usable material.
+        let values=(0..60).map(|i|if i<30{0.02}else{0.85}).collect::<Vec<_>>();
+        let relocated=select_windows(&values,900,240,30);
+        assert!(relocated.first().unwrap().source_in_frames>=450);
+        assert_eq!(relocated.iter().map(|s|s.frames).sum::<u32>(),240);
+    }
+    #[test]
+    fn orientation_from_real_metadata(){
+        let mut info=serde_json::json!({"streams":[{"codec_type":"video","width":1920,"height":1080,"sample_aspect_ratio":"1:1","display_aspect_ratio":"16:9"}]});
+        assert!((display_aspect(&info).unwrap()-16./9.).abs()<1e-6);
+        info["streams"][0]["side_data_list"]=serde_json::json!([{"rotation":-90}]);
+        assert!((display_aspect(&info).unwrap()-9./16.).abs()<1e-6);
+    }
+    #[test]
+    fn cancellation_checked_before_any_path_access(){
+        let stop=AtomicBool::new(true);assert_eq!(stopped(&stop).unwrap_err(),CANCELLED);
+    }
+    #[tokio::test]
+    async fn actual_original_video_samples_exact_duration_and_cancellation(){
+        if std::process::Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_err(){return;}
+        let root=std::env::temp_dir().join(format!("eg-footage-test-{}",uuid::Uuid::new_v4().simple()));
+        struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(root.clone());std::fs::create_dir_all(root.join("media")).unwrap();
+        let id="1234567890abcdef1234567890abcdef".to_string();let path=root.join("media").join(format!("{id}.mp4"));
+        let status=std::process::Command::new("ffmpeg").args(["-v","error","-y","-f","lavfi","-i","testsrc2=size=96x64:rate=30:duration=5","-f","lavfi","-i","sine=frequency=320:sample_rate=8000:duration=5","-c:v","mpeg4","-q:v","4","-c:a","aac","-threads","1","-shortest"]).arg(&path).status().unwrap();
+        assert!(status.success());
+        let asset=Asset{id:id.clone(),name:"Synthetic original footage".into(),kind:"video".into(),url:format!("/media/{id}.mp4"),duration:5.,source:None,voiceover:None,efhub_capture:None};
+        let stop=AtomicBool::new(false);
+        let plan=analyze(&root,&asset,30,90,&stop).await.unwrap();
+        assert!(plan.has_audio&&plan.landscape);assert!((plan.display_aspect-1.5).abs()<1e-6);assert_eq!(plan.source_frames,150);assert_eq!(plan.duration_frames,90);assert_eq!(plan.shots.iter().map(|s|s.frames).sum::<u32>(),90);assert!((8..=12).contains(&plan.sample_count));
+        let full=analyze(&root,&asset,30,180,&stop).await.unwrap();
+        assert_eq!(full.duration_frames,150);assert_eq!(full.shots.len(),1);assert_eq!(full.shots[0].source_in_frames,0);
+        stop.store(true,Ordering::Relaxed);assert_eq!(analyze(&root,&asset,30,90,&stop).await.unwrap_err(),CANCELLED);
+        let mut invalid=asset.clone();invalid.url=format!("/media/{id}.mp4/../../x");
+        assert!(source_path(&root,&invalid).is_err());
+        #[cfg(unix)] {let bad=root.join("media").join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.mp4");std::os::unix::fs::symlink(&path,&bad).unwrap();let mut symlink=asset;symlink.id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();symlink.url=format!("/media/{}.mp4",symlink.id);assert!(source_path(&root,&symlink).is_err());}
+    }
+}

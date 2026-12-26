@@ -4,7 +4,14 @@ import {motion,clamp} from './motion.mjs';
 import {drawTypography,DEFAULT_TYPOGRAPHY} from './typography.mjs';
 
 export const presentationMode=scene=>['cinema','clean'].includes(scene?.presentation)?scene.presentation:'legacy';
-export function presentationLayout(scene,legacy){
+export function presentationLayout(scene,legacy,project){
+ if(project?.width===1920&&project?.height===1080){
+  const mode=presentationMode(scene),top=scene?.layout==='hero',left=scene?.layout==='poster';
+  return {...legacy,fullBleed:true,showTitle:mode==='cinema',shade:top?'top':'bottom',canvasW:1920,canvasH:1080,
+   titleX:left?120:960,titleY:top?220:738,align:left?'left':'center',size:90,lines:2,width:Math.min(left?1500:1640,1920-240),
+   mediaY:540,mediaScale:1,graphicY:704,captionY:916
+  };
+ }
  const mode=presentationMode(scene);
  if(mode==='legacy')return legacy;
  const top=scene?.layout==='hero',left=scene?.layout==='poster';
@@ -16,16 +23,16 @@ export function presentationLayout(scene,legacy){
 // The renderer and actual worker target both use this geometry. For full-screen
 // media the center is always in source content, even with contain fit.
 export function mediaGeometry(spec,clip=null){
- const inset=clip?.effects?.inset;
- if(inset)return{x:(inset.x+inset.width/2)*1080,y:(inset.y+inset.height/2)*1920,width:inset.width*1080,height:inset.height*1920,scale:1,tilt:0,frame:false,anchorX:0,anchorY:0};
- if(spec.fullBleed)return{x:540,y:960,width:1080,height:1920,scale:1,tilt:0,frame:false,anchorX:0,anchorY:0};
+ const inset=clip?.effects?.inset,W=spec.canvasW||1080,H=spec.canvasH||1920;
+ if(inset)return{x:(inset.x+inset.width/2)*W,y:(inset.y+inset.height/2)*H,width:inset.width*W,height:inset.height*H,scale:1,tilt:0,frame:false,anchorX:0,anchorY:0};
+ if(spec.fullBleed)return{x:W/2,y:H/2,width:W,height:H,scale:1,tilt:0,frame:false,anchorX:0,anchorY:0};
  return{x:540,y:spec.mediaY,width:746,height:600,scale:spec.mediaScale,tilt:-.035,frame:true,anchorX:215,anchorY:-35};
 }
 export function cinemaMatte(scene){
  return scene?.style==='paper'?'#171419':'#090b10';
 }
-export function drawCinemaBackdrop(ctx,scene){
- ctx.fillStyle=cinemaMatte(scene);ctx.fillRect(0,0,1080,1920);
+export function drawCinemaBackdrop(ctx,scene,spec={}){
+ ctx.fillStyle=cinemaMatte(scene);ctx.fillRect(0,0,spec.canvasW||1080,spec.canvasH||1920);
 }
 function rgba(accent,alpha){
  const s=/^#[0-9a-f]{6}$/i.test(accent||'')?accent:'#bdec55';
@@ -39,12 +46,12 @@ export function drawCinemaShape(ctx,c,t,fps,accent,scene,spec){
  try{
   ctx.translate(g.x+m.x,g.y+m.y);ctx.scale(m.s*g.scale,m.s*g.scale);
   ctx.rotate(g.tilt+m.rotation);ctx.globalAlpha=m.alpha;
-  const grad=ctx.createLinearGradient(-540,-960,540,960);
+  const grad=ctx.createLinearGradient(-g.width/2,-g.height/2,g.width/2,g.height/2);
   grad.addColorStop(0,cinemaMatte(scene));grad.addColorStop(.58,'#171729');grad.addColorStop(1,'#080a0e');
-  ctx.fillStyle=grad;ctx.fillRect(-540,-960,1080,1920);
+  ctx.fillStyle=grad;ctx.fillRect(-g.width/2,-g.height/2,g.width,g.height);
   const glow=ctx.createRadialGradient(-130,-190,0,-130,-190,740);
   glow.addColorStop(0,rgba(accent,.23));glow.addColorStop(1,rgba(accent,0));
-  ctx.fillStyle=glow;ctx.fillRect(-540,-960,1080,1920);
+  ctx.fillStyle=glow;ctx.fillRect(-g.width/2,-g.height/2,g.width,g.height);
   ctx.lineWidth=3;ctx.strokeStyle=rgba(accent,.35);ctx.fillStyle=rgba(accent,.20);
   ctx.lineCap='round';ctx.lineJoin='round';ctx.rotate(.03*Math.sin(phase));
   if(c.style==='steps'){
@@ -74,16 +81,17 @@ export function drawCinemaHeadline(ctx,scene,t,fps,spec,strict){
  ctx.save();
  try{
   ctx.globalAlpha=clamp(h.alpha,0,1);
-  const shade=ctx.createLinearGradient(0,top?0:860,0,top?850:1920);
+  const w=spec.canvasW||1080,h0=spec.canvasH||1920,upper=spec.canvasH?470:850,lower=spec.canvasH?470:860;
+  const shade=ctx.createLinearGradient(0,top?0:lower,0,top?upper:h0);
   if(top){
    shade.addColorStop(0,'rgba(0,0,0,.76)');shade.addColorStop(.55,'rgba(0,0,0,.53)');shade.addColorStop(1,'rgba(0,0,0,0)');
-   ctx.fillStyle=shade;ctx.fillRect(0,0,1080,850);
+   ctx.fillStyle=shade;ctx.fillRect(0,0,w,upper);
   }else{
    shade.addColorStop(0,'rgba(0,0,0,0)');shade.addColorStop(.36,'rgba(0,0,0,.42)');shade.addColorStop(.68,'rgba(0,0,0,.72)');shade.addColorStop(1,'rgba(0,0,0,.82)');
-   ctx.fillStyle=shade;ctx.fillRect(0,860,1080,1060);
+   ctx.fillStyle=shade;ctx.fillRect(0,lower,w,h0-lower);
   }
   ctx.translate(spec.titleX+h.x,spec.titleY+h.y);ctx.rotate(h.rotation);ctx.scale(h.s,h.s);ctx.translate(-spec.titleX,-spec.titleY);
-  const title=scene.typography?scene:{...scene,typography:{...DEFAULT_TYPOGRAPHY,font:'sans',size:100,weight:800,align:spec.align,color:'#fff7ec',plate:false,shadow:true,max_lines:3,enter:'none',enter_frames:0,exit:'none',exit_frames:0,stagger:0}};
+  const title=scene.typography?scene:{...scene,typography:{...DEFAULT_TYPOGRAPHY,font:'sans',size:spec.size,weight:800,align:spec.align,color:'#fff7ec',plate:false,shadow:true,max_lines:3,enter:'none',enter_frames:0,exit:'none',exit_frames:0,stagger:0}};
   drawTypography(ctx,title,t,fps,spec,spec.titleX,spec.titleY,strict);
  }finally{ctx.restore()}
 }

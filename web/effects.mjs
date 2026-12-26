@@ -17,12 +17,12 @@ export function fitRect(w,h,fit,width=746,height=600){
  return [-w*k/2,-h*k/2,w*k,h*k];
 }
 // Canvas filter lengths live in destination pixels, not logical composition pixels.
-export function filterString(e,canvasWidth=1080){
+export function filterString(e,canvasWidth=1080,logicalWidth=1080){
  const filters=[];
  if(e.brightness!==1)filters.push(`brightness(${e.brightness})`);
  if(e.contrast!==1)filters.push(`contrast(${e.contrast})`);
  if(e.saturation!==1)filters.push(`saturate(${e.saturation})`);
- if(e.blur>0)filters.push(`blur(${e.blur*canvasWidth/1080}px)`);
+ if(e.blur>0)filters.push(`blur(${e.blur*canvasWidth/logicalWidth}px)`);
  return filters.join(' ')||'none';
 }
 export function drawSource(ctx,loaded,clip,t,fps,spec,accent,canvasWidth){
@@ -42,7 +42,7 @@ export function drawSource(ctx,loaded,clip,t,fps,spec,accent,canvasWidth){
   const w=loaded.videoWidth||loaded.naturalWidth,h=loaded.videoHeight||loaded.naturalHeight;
   if(!w||!h)return;
   ctx.beginPath();ctx.rect(-g.width/2,-g.height/2,g.width,g.height);ctx.clip();
-  const filter=filterString(e,canvasWidth);
+  const filter=filterString(e,canvasWidth,spec.canvasW||1080);
   if(filter!=='none'){
    if(!('filter' in ctx))throw Error('This browser does not support Canvas media filters');
    ctx.filter=filter;
