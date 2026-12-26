@@ -4,13 +4,19 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 for tool in ffmpeg ffprobe; do
   command -v "$tool" >/dev/null || { echo "Missing $tool. Install FFmpeg using your distro package manager." >&2; exit 1; }
 done
-if [[ ! -x target/release/edit-genjutsu ]]; then
+if [[ -x ./edit-genjutsu ]]; then
+  binary=./edit-genjutsu
+else
+  binary="${CARGO_TARGET_DIR:-target}/release/edit-genjutsu"
+fi
+if [[ ! -x "$binary" ]]; then
   command -v cargo >/dev/null || { echo "Install Rust stable from https://rustup.rs first." >&2; exit 1; }
   cargo build --locked --release
+  binary="${CARGO_TARGET_DIR:-target}/release/edit-genjutsu"
 fi
 export EG_DATA="${EG_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/edit-genjutsu}"
 url="http://127.0.0.1:${EG_PORT:-7878}"
-target/release/edit-genjutsu &
+"$binary" &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' INT TERM EXIT
 for _ in {1..30}; do

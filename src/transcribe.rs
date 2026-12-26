@@ -1,10 +1,18 @@
 //! Optional fully local whisper.cpp segment timestamps. No media leaves the machine.
 use crate::model::{Asset, Clip};
 use serde_json::Value;
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use tokio::{process::Command, time::timeout};
 
-pub fn parse_segments(v: &Value, duration: f64) -> Result<Vec<Clip>, String> {
+pub fn parse_segments(v: &Value, duration: f64, fps: f64) -> Result<Vec<Clip>, String> {
+    if !fps.is_finite() || fps <= 0. || !duration.is_finite() || duration <= 0. {
+        return Err("Invalid caption frame grid".into());
+    }
+    let total = (duration * fps + 1e-6).floor() as u64;
     let segments = v["transcription"]
         .as_array()
         .ok_or("Missing whisper transcription segments")?;
@@ -19,11 +27,16 @@ pub fn parse_segments(v: &Value, duration: f64) -> Result<Vec<Clip>, String> {
             .ok_or("Missing segment end")?
             / 1000.;
         let text = segment["text"].as_str().unwrap_or("").trim();
-        let start = from.max(0.).min(duration);
-        let end = to.min(duration);
-        if text.is_empty() || end - start < 1. / 30. || !start.is_finite() || !end.is_finite() {
+        if text.is_empty() || !from.is_finite() || !to.is_finite() || to <= from {
             continue;
         }
+        let first = (from.max(0.) * fps).round() as u64;
+        let last = ((to.max(0.) * fps).round() as u64).min(total);
+        if last <= first {
+            continue;
+        }
+        let start = first as f64 / fps;
+        let end = last as f64 / fps;
         let mut clip = Clip::new(
             "Captions",
             start,
@@ -39,7 +52,18 @@ pub fn parse_segments(v: &Value, duration: f64) -> Result<Vec<Clip>, String> {
     Ok(out)
 }
 
-pub async fn transcribe(root: &Path, asset: &Asset, duration: f64) -> Result<Vec<Clip>, String> {
+async fn wait_cancel(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+pub async fn transcribe(
+    root: &Path,
+    asset: &Asset,
+    duration: f64,
+    fps: f64,
+    cancel: &AtomicBool,
+) -> Result<Vec<Clip>, String> {
     let model = std::env::var("EG_WHISPER_MODEL").map_err(|_| "No whisper model configured")?;
     let binary = std::env::var("EG_WHISPER_BIN").unwrap_or("whisper-cli".into());
     if !Path::new(&model).is_file() {
@@ -56,7 +80,7 @@ pub async fn transcribe(root: &Path, asset: &Asset, duration: f64) -> Result<Vec
     tokio::fs::create_dir_all(&tmp)
         .await
         .map_err(|e| e.to_string())?;
-    let result = async {
+    let operation = async {
         let wav = tmp.join("audio.wav");
         let out = tmp.join("speech");
         let r = timeout(
@@ -106,9 +130,13 @@ pub async fn transcribe(root: &Path, asset: &Asset, duration: f64) -> Result<Vec
         parse_segments(
             &serde_json::from_slice(&data).map_err(|e| e.to_string())?,
             duration,
+            fps,
         )
-    }
-    .await;
+    };
+    let result = tokio::select! {
+       result = operation => result,
+       _ = wait_cancel(cancel) => Err("Speech recognition cancelled".into()),
+    };
     let _ = tokio::fs::remove_dir_all(tmp).await;
     result
 }
@@ -119,9 +147,16 @@ mod tests {
     #[test]
     fn segments_clamp_to_project() {
         let v = serde_json::json!({"transcription":[{"offsets":{"from":1000,"to":2500},"text":"hello"},{"offsets":{"from":2500,"to":6000},"text":"world"}]});
-        let c = parse_segments(&v, 3.).unwrap();
+        let c = parse_segments(&v, 3., 30.).unwrap();
         assert_eq!(c.len(), 2);
         assert_eq!(c[0].start, 1.);
         assert_eq!(c[1].duration, 0.5)
+    }
+    #[test]
+    fn caption_timestamps_snap_to_project_frames() {
+        let v = serde_json::json!({"transcription":[{"offsets":{"from":119,"to":1450},"text":"original"}]});
+        let c = parse_segments(&v, 3., 24.).unwrap();
+        assert!((c[0].start * 24. - 3.).abs() < 1e-8);
+        assert!(((c[0].start + c[0].duration) * 24. - 35.).abs() < 1e-8);
     }
 }

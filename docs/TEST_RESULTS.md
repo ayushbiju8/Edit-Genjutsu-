@@ -68,3 +68,25 @@ All tests below used local synthetic media and mock provider responses, not a pa
 The model contract is constrained creative direction, not unrestricted autonomous editing. Asset decisions use aliases and optional metadata, not image understanding; local matching uses filename tokens. Actual Antigravity and FreeLLMAPI accounts, arbitrary source codecs, local Whisper transcription, and physical laptop performance remain unverified. Preview and output share one renderer; manual changes use a serialized save/revision refresh to prevent rapid key edits overwriting each other.
 
 Final short motion regression: 150 frames, 11.8 s, preview/export movement 149.9/148.3 px, no JS errors, including cancellation and restart.
+
+## Parallel integration milestone (v0.5)
+
+Four independent development workstreams were merged into a single Rust/Canvas release and tested on one cloud Linux host; no additional runtime framework was introduced.
+
+| Test | Result |
+|---|---|
+| Rust and JavaScript | 19 Rust release unit tests and 12 JS unit tests passed, including durable project migration, audio ranges/roles, caption frame grid, validated media effects, motion curves, and target-aware cursor geometry. |
+| Project storage | Real API migration from legacy JSON, independent media/timeline access, stale revision rejection, switch blocking during jobs, persisted active project and undo/redo after process restart all passed. Real browser picker, new-project dialog, second-tab refresh and restart also passed. |
+| Imported audio | Actual local WAV decoding returned 144 waveform peak buckets preserving silence and loudness in source ranges. Explicit Voice/Music/SFX and mute/ignore choices, gain validation and browser waveform paths passed. Invalid roles/ranges rejected. Only imported sound used. |
+| Genuine local ASR | CPU-only whisper.cpp v1.9.6, quantized tiny.en-q5_1 model (~31 MiB), transcribed original 2.965 s machine-spoken English fixture “the quick brown fox jumps over the lazy dog.” correctly in integrated editor. Verified speech-aligned caption event and frame-bounded timestamps; no failed workers. Full multi-stage speech/audio test took 12.782 s including two editing runs and waveform checks. This validates one original utterance, not general accuracy or word-level alignment. |
+| Layer effects | Actual browser selected/reordered overlapping media, applied contain geometry, saturation/brightness, and authored exact fade keys. 60-frame 720p export matched decoded preview samples at frames 0, 7, 15, 59; mock Assets worker applied requested grade; no JS errors. |
+| Animated presence | Corrected final release processed 48 actual worker commit targets; browser verified at least two simultaneously painted named cursors, real in-flight CSS transitions, timeline target bounds, off-scene preview suppression, follow hold, no historical replay and no JS errors. |
+| Motion and creative regression | Final release 150-frame 1080p motion export verified movement 150.7/148.4 px preview/export; trim/undo, frame step, export cancel/restart and editable keys passed. Final release 150-frame 720p creative export decoded correct planned assets and layouts; measured AAC gain ratio 0.420. No JS errors. |
+| Additional backend regression | Auth, revisions, nine roles, FFmpeg frame verification, both mock providers, local stdio MCP, short WebM timing and final-verification cancellation passed. No live account credentials used. |
+| Portable packaging | Baseline v0.4 source was 259,865 bytes (77,497 compressed); optimized x86-64 executable 5,886,536 bytes. Integrated v0.5 optimized binary 6,179,048 bytes; initial portable compressed archive 2,658,170 bytes. Archive unpacked and started without Cargo on PATH, served the UI and generated 12 clips locally. Requires compatible glibc (this build GLIBC_2.39), existing browser and system FFmpeg/ffprobe. Imported media and optional speech model are separate. |
+
+The integrated release remains a lightweight local engineering MVP. Actual user hardware, live paid/free hosted model quotas, real-world multi-codec video seeking and advanced effects/creative QA need further testing. No copyrighted media, personal reference footage, model weights, third-party application accounts, or user secrets were pushed.
+
+Final integrated 30-second browser regression: 21 clips, 52 genuine worker events, 1080×1920, 900 H.264 frames + AAC, complete decode and expected imported-media pixels, zero JS errors. Elapsed 88.35 s under concurrent development/test workload; not a laptop speed benchmark. A separate local Linux process-only memory spot check measured 4,956 KiB idle backend RSS and 5,420 KiB after creating a 12-clip edit; browser, FFmpeg, Whisper, OS cache and other processes are excluded.
+
+A genuine Chromium compositor capture additionally recorded 41 unique displayed frames in 5.30 s (~7.7 sampled frames/s), not an application playback-rate measurement. No interpolated capture frames. The visible animated cursor test verifies actual transition motion independently.

@@ -1,3 +1,4 @@
+use crate::effects::MediaEffects;
 use crate::keyframes::{self, Keyframe, Property};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -26,6 +27,8 @@ pub struct Clip {
     pub color: String,
     #[serde(default)]
     pub motion: String,
+    #[serde(default)]
+    pub effects: MediaEffects,
     #[serde(default = "default_layout")]
     pub layout: String,
     #[serde(default)]
@@ -98,6 +101,7 @@ impl Clip {
             style: "paper".into(),
             color: "#c2ef54".into(),
             motion: "rise".into(),
+            effects: MediaEffects::default(),
             layout: default_layout(),
             source_in: 0.,
             volume: 1.,
@@ -212,6 +216,10 @@ impl Project {
                 || !["editorial", "hero", "poster"].contains(&c.layout.as_str())
             {
                 return Err("Invalid clip properties or time range".into());
+            }
+            c.effects.validate()?;
+            if c.track != "Media" && c.effects != MediaEffects::default() {
+                return Err("Media effects require a Media clip".into());
             }
             if !c.visible_track() && !c.keyframes.is_empty() {
                 return Err("Keyframes require a visual clip".into());
@@ -346,6 +354,7 @@ pub struct Creative {
     pub visual: String,
     pub motion: String,
     pub sticker: String,
+    pub effects: MediaEffects,
 }
 impl Default for Creative {
     fn default() -> Self {
@@ -357,6 +366,7 @@ impl Default for Creative {
             visual: "auto".into(),
             motion: "drift".into(),
             sticker: String::new(),
+            effects: MediaEffects::default(),
         }
     }
 }
@@ -378,6 +388,7 @@ pub fn valid_color(value: &str) -> bool {
 }
 impl Creative {
     pub fn validate(&self, visuals: usize) -> Result<(), String> {
+        self.effects.validate()?;
         let visual_ok = self.visual == "auto"
             || SHAPES.contains(&self.visual.as_str())
             || self
@@ -519,6 +530,36 @@ pub fn rule_plan(brief: &str) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn media_effects_are_validated_and_survive_split() {
+        let mut clip = Clip::new("Media", 0., 2., "");
+        clip.effects.saturation = 0.35;
+        clip.effects.layer = 3;
+        let project = Project::default()
+            .apply(Command::Add { clip: clip.clone() })
+            .unwrap();
+        let split = project
+            .apply(Command::Split {
+                id: clip.id.clone(),
+                at: 1.,
+            })
+            .unwrap();
+        assert_eq!(split.clips.len(), 2);
+        assert!(split.clips.iter().all(|c| c.effects == clip.effects));
+        clip.effects.blur = 21.;
+        assert!(
+            project
+                .apply(Command::Update { clip: clip.clone() })
+                .is_err()
+        );
+        clip.effects.blur = 0.;
+        clip.track = "Voice".into();
+        assert!(project.apply(Command::Update { clip }).is_err());
+        let mut legacy = serde_json::to_value(&project.clips[0]).unwrap();
+        legacy.as_object_mut().unwrap().remove("effects");
+        let restored: Clip = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.effects, MediaEffects::default());
+    }
     #[test]
     fn creative_pacing_covers_exact_frames() {
         let mut p = rule_plan("First. Second. Third.");

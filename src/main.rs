@@ -1,6 +1,9 @@
+mod audio;
+mod effects;
 mod keyframes;
 mod mcp;
 mod model;
+mod projects;
 mod provider;
 mod transcribe;
 use axum::{
@@ -21,7 +24,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -50,9 +53,12 @@ struct App {
     root: Arc<PathBuf>,
     token: Arc<String>,
     cancel: Arc<AtomicBool>,
+    uploads: Arc<AtomicUsize>,
 }
 struct Inner {
     p: Project,
+    active_id: String,
+    label: String,
     events: Vec<Event>,
     seq: u64,
     history: Vec<Project>,
@@ -93,21 +99,44 @@ struct Snapshot {
     running: bool,
     revision: u64,
     reset: bool,
+    project_id: String,
+    project_label: String,
 }
 #[derive(Deserialize, Default)]
 struct SnapshotQuery {
     revision: Option<u64>,
     since: Option<u64>,
+    project_id: Option<String>,
 }
 
-fn persist(root: &FsPath, p: &Project) -> Result<(), String> {
-    let tmp = root.join("project.json.tmp");
-    std::fs::write(
-        &tmp,
-        serde_json::to_vec_pretty(p).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    std::fs::rename(tmp, root.join("project.json")).map_err(|e| e.to_string())
+fn busy(i: &Inner) -> bool {
+    i.running
+        || i.exports
+            .values()
+            .any(|x| ["frames", "encoding", "cancelling"].contains(&x.status.as_str()))
+}
+fn require_context(i: &Inner, headers: &HeaderMap) -> Result<(), ErrApi> {
+    if let Some(id) = headers.get("x-eg-project") {
+        if id.to_str().ok() != Some(i.active_id.as_str()) {
+            return Err(conflict("Project changed; refresh before editing"));
+        }
+    }
+    Ok(())
+}
+struct UploadGuard(Arc<AtomicUsize>);
+impl Drop for UploadGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+fn save_current(
+    root: &FsPath,
+    i: &Inner,
+    project: &Project,
+    history: &[Project],
+    redo: &[Project],
+) -> Result<(), String> {
+    projects::save(root, &i.active_id, &i.label, project, history, redo)
 }
 fn event(i: &mut Inner, w: &str, phase: &str, msg: &str, target: Option<&Clip>) {
     i.seq += 1;
@@ -148,11 +177,11 @@ fn commit(
                 .or_else(|| i.p.clips.iter().find(|c| &c.id == id))
         })
         .cloned();
-    persist(root, &next)?;
-    i.history.push(i.p.clone());
-    if i.history.len() > 160 {
-        i.history.remove(0);
-    }
+    let mut history = i.history.clone();
+    history.push(i.p.clone());
+    projects::bound(&mut history);
+    save_current(root, i, &next, &history, &[])?;
+    i.history = history;
     i.redo.clear();
     i.p = next;
     event(i, worker, "committed", msg, target.as_ref());
@@ -166,7 +195,7 @@ async fn info(State(a): State<App>) -> Json<Value> {
 async fn snapshot(State(a): State<App>, Query(q): Query<SnapshotQuery>) -> Json<Snapshot> {
     let i = a.inner.lock().await;
     let since = q.since.unwrap_or(0);
-    let reset = since > i.seq;
+    let reset = since > i.seq || q.project_id.as_ref().is_some_and(|id| id != &i.active_id);
     Json(Snapshot {
         project: if !reset && q.revision == Some(i.p.revision) {
             None
@@ -182,6 +211,8 @@ async fn snapshot(State(a): State<App>, Query(q): Query<SnapshotQuery>) -> Json<
         running: i.running,
         revision: i.p.revision,
         reset,
+        project_id: i.active_id.clone(),
+        project_label: i.label.clone(),
     })
 }
 async fn gate(
@@ -204,6 +235,17 @@ async fn gate(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let request_path = req
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map(|u| u.0.path())
+        .unwrap_or_else(|| req.uri().path());
+    if request_path.starts_with("/media/") {
+        let i = a.inner.lock().await;
+        if !i.p.assets.iter().any(|asset| asset.url == request_path) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    }
     next.run(req).await
 }
 #[derive(Deserialize)]
@@ -211,16 +253,19 @@ struct Edit {
     revision: u64,
     command: Command,
 }
-async fn edit(State(a): State<App>, Json(e): Json<Edit>) -> Api<Value> {
+async fn edit(State(a): State<App>, headers: HeaderMap, Json(e): Json<Edit>) -> Api<Value> {
     let mut i = a.inner.lock().await;
+    require_context(&i, &headers)?;
     if matches!(&e.command, Command::AddAsset { .. }) {
         return Err(err("Use media import to create assets"));
     }
     if e.revision != i.p.revision {
         return Err(conflict("Project revision changed; refresh and retry"));
     }
-    if i.running {
-        return Err(conflict("Pause or cancel workers before manual editing"));
+    if busy(&i) {
+        return Err(conflict(
+            "Pause or cancel the active job before manual editing",
+        ));
     }
     commit(&mut i, &a.root, e.command, "Human", "Manual edit").map_err(err)?;
     Ok(Json(json!({"revision":i.p.revision})))
@@ -246,7 +291,7 @@ async fn agent_edit(State(a): State<App>, Json(e): Json<AgentEdit>) -> Api<Value
         return Err(err("Only clip edits are exposed to MCP"));
     }
     let mut i = a.inner.lock().await;
-    if i.running || i.p.revision != e.revision {
+    if busy(&i) || i.p.revision != e.revision {
         return Err(conflict("Busy or stale revision; read project again"));
     }
     commit(
@@ -268,7 +313,7 @@ async fn agent_export(State(a): State<App>, Json(e): Json<RequestExport>) -> Api
         return Err(err("MCP is not enabled"));
     }
     let mut i = a.inner.lock().await;
-    if i.running || i.p.revision != e.revision {
+    if busy(&i) || i.p.revision != e.revision {
         return Err(conflict("Busy or stale revision; read project again"));
     }
     event(
@@ -282,33 +327,131 @@ async fn agent_export(State(a): State<App>, Json(e): Json<RequestExport>) -> Api
         json!({"requested":true,"note":"Editor browser must be open and idle; inspect events for outcome"}),
     ))
 }
-async fn undo(State(a): State<App>, Path(dir): Path<String>) -> Api<Value> {
+async fn undo(State(a): State<App>, Path(dir): Path<String>, headers: HeaderMap) -> Api<Value> {
     let mut i = a.inner.lock().await;
-    if i.running {
-        return Err(conflict("Workers are active"));
+    require_context(&i, &headers)?;
+    if busy(&i) || a.uploads.load(Ordering::SeqCst) != 0 {
+        return Err(conflict("Wait for active jobs or imports"));
     }
+    let mut history = i.history.clone();
+    let mut redo = i.redo.clone();
     let prior = if dir == "undo" {
-        i.history.pop()
+        history.pop()
     } else if dir == "redo" {
-        i.redo.pop()
+        redo.pop()
     } else {
         return Err(err("Unknown history operation"));
     };
     if let Some(mut p) = prior {
         let old = i.p.clone();
-        p.revision = old.revision + 1;
-        persist(&a.root, &p).map_err(err)?;
+        p.revision = old
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| err("Revision limit reached"))?;
         if dir == "undo" {
-            i.redo.push(old)
+            redo.push(old)
         } else {
-            i.history.push(old)
+            history.push(old)
         }
+        projects::bound(&mut history);
+        projects::bound(&mut redo);
+        save_current(&a.root, &i, &p, &history, &redo).map_err(err)?;
+        i.history = history;
+        i.redo = redo;
         i.p = p;
         event(&mut i, "Human", "committed", &dir, None);
     }
     Ok(Json(json!({"revision":i.p.revision})))
 }
-async fn upload(State(a): State<App>, mut multipart: Multipart) -> Api<Value> {
+#[derive(Deserialize)]
+struct CreateProject {
+    label: String,
+}
+#[derive(Deserialize)]
+struct OpenProject {
+    id: String,
+}
+async fn project_list(State(a): State<App>) -> Api<Value> {
+    let i = a.inner.lock().await;
+    let list = projects::list(&a.root).map_err(err)?;
+    Ok(Json(json!({"active":i.active_id,"projects":list})))
+}
+fn install_project(i: &mut Inner, id: String, saved: projects::Saved) {
+    i.active_id = id;
+    i.label = saved.label;
+    i.p = saved.project;
+    i.history = saved.history;
+    i.redo = saved.redo;
+    i.events.clear();
+    i.exports.clear();
+    event(i, "Human", "opened", "Project opened", None);
+}
+fn idle_workspace(a: &App, i: &Inner, headers: &HeaderMap) -> Result<(), ErrApi> {
+    require_context(i, headers)?;
+    if busy(i) || a.uploads.load(Ordering::SeqCst) != 0 {
+        return Err(conflict(
+            "Finish or cancel active jobs and imports before switching projects",
+        ));
+    }
+    Ok(())
+}
+async fn create_project(
+    State(a): State<App>,
+    headers: HeaderMap,
+    Json(x): Json<CreateProject>,
+) -> Api<Value> {
+    let mut i = a.inner.lock().await;
+    idle_workspace(&a, &i, &headers)?;
+    let revision =
+        i.p.revision
+            .checked_add(1)
+            .ok_or_else(|| err("Revision limit reached"))?;
+    let (id, saved) = projects::create(&a.root, &x.label, revision).map_err(err)?;
+    projects::set_active(&a.root, &id).map_err(err)?;
+    install_project(&mut i, id, saved);
+    Ok(Json(json!({"id":i.active_id,"revision":i.p.revision})))
+}
+async fn open_project(
+    State(a): State<App>,
+    headers: HeaderMap,
+    Json(x): Json<OpenProject>,
+) -> Api<Value> {
+    let mut i = a.inner.lock().await;
+    idle_workspace(&a, &i, &headers)?;
+    if x.id != i.active_id {
+        let mut saved = projects::load(&a.root, &x.id).map_err(err)?;
+        // Global monotonicity across opens rejects edits from a stale tab,
+        // even when the two projects previously shared a local revision.
+        saved.project.revision = saved
+            .project
+            .revision
+            .max(i.p.revision)
+            .checked_add(1)
+            .ok_or_else(|| err("Revision limit reached"))?;
+        projects::save(
+            &a.root,
+            &x.id,
+            &saved.label,
+            &saved.project,
+            &saved.history,
+            &saved.redo,
+        )
+        .map_err(err)?;
+        projects::set_active(&a.root, &x.id).map_err(err)?;
+        install_project(&mut i, x.id, saved);
+    }
+    Ok(Json(json!({"id":i.active_id,"revision":i.p.revision})))
+}
+async fn upload(State(a): State<App>, headers: HeaderMap, mut multipart: Multipart) -> Api<Value> {
+    let _upload = {
+        let i = a.inner.lock().await;
+        require_context(&i, &headers)?;
+        if busy(&i) {
+            return Err(conflict("Import before starting jobs"));
+        }
+        a.uploads.fetch_add(1, Ordering::SeqCst);
+        UploadGuard(a.uploads.clone())
+    };
     let field = multipart
         .next_field()
         .await
@@ -364,7 +507,7 @@ async fn upload(State(a): State<App>, mut multipart: Multipart) -> Api<Value> {
         duration,
     };
     let mut i = a.inner.lock().await;
-    if i.running {
+    if busy(&i) {
         let _ = tokio::fs::remove_file(&path).await;
         return Err(conflict("Import before starting workers"));
     }
@@ -387,8 +530,10 @@ struct Generate {
     duration: f64,
     #[serde(default)]
     share_asset_labels: bool,
+    #[serde(default)]
+    audio_roles: Option<audio::Assignments>,
 }
-async fn generate(State(a): State<App>, Json(g): Json<Generate>) -> Api<Value> {
+async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Generate>) -> Api<Value> {
     if g.brief.trim().is_empty()
         || g.brief.len() > 8000
         || !g.duration.is_finite()
@@ -398,9 +543,11 @@ async fn generate(State(a): State<App>, Json(g): Json<Generate>) -> Api<Value> {
         return Err(err("Enter a brief and duration between 5 and 60 seconds"));
     }
     let mut i = a.inner.lock().await;
-    if i.running {
-        return Err(conflict("An edit is already running"));
+    require_context(&i, &headers)?;
+    if busy(&i) || a.uploads.load(Ordering::SeqCst) != 0 {
+        return Err(conflict("Finish the active job or media import first"));
     }
+    audio::assignments(&i.p.assets, g.audio_roles.as_ref()).map_err(err)?;
     i.running = true;
     a.cancel.store(false, Ordering::SeqCst);
     event(
@@ -421,9 +568,11 @@ async fn generate(State(a): State<App>, Json(g): Json<Generate>) -> Api<Value> {
     });
     Ok(Json(json!({"started":true})))
 }
-async fn cancel(State(a): State<App>) -> Json<Value> {
+async fn cancel(State(a): State<App>, headers: HeaderMap) -> Api<Value> {
+    let i = a.inner.lock().await;
+    require_context(&i, &headers)?;
     a.cancel.store(true, Ordering::SeqCst);
-    Json(json!({"cancel_requested":true}))
+    Ok(Json(json!({"cancel_requested":true})))
 }
 async fn job_event(a: &App, w: &str, phase: &str, msg: &str) {
     let mut i = a.inner.lock().await;
@@ -451,7 +600,11 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         .take(30)
         .cloned()
         .collect();
-    let audio = assets.iter().find(|x| x.kind == "audio");
+    let assigned_audio = audio::assignments(&assets, g.audio_roles.as_ref())?;
+    let narration = assigned_audio
+        .iter()
+        .find(|(_, r)| *r == audio::AudioRole::Narration)
+        .map(|(a, _)| *a);
     let (plan, used) = provider::plan(
         &g.brief,
         &g.provider,
@@ -541,6 +694,8 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
         }
         c.color = s.creative.accent.clone();
         c.motion = s.creative.motion.clone();
+        // Persist validated creative media effects in actual clips.
+        c.effects = s.creative.effects.clone();
         let remaining = dur - c.duration;
         let next_start = start + c.duration;
         job_commit(
@@ -555,6 +710,7 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
             fill.style = SHAPES[k % 5].into();
             fill.color = s.creative.accent.clone();
             fill.motion = s.creative.motion.clone();
+            fill.effects.layer = s.creative.effects.layer;
             job_commit(
                 a,
                 "Assets",
@@ -590,7 +746,7 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
     job_event(a, "Cut", "done", "Scene timing aligned").await;
     let (cap_result, motion_result) = tokio::join!(
         async {
-            if let Some(audio_asset) = audio {
+            if let Some(audio_asset) = narration {
                 if std::env::var("EG_WHISPER_MODEL").is_ok() {
                     job_event(
                         a,
@@ -599,24 +755,32 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
                         "Transcribing audio locally with Whisper",
                     )
                     .await;
-                    let clips = transcribe::transcribe(&a.root, audio_asset, duration).await?;
-                    for clip in clips {
-                        job_commit(
-                            a,
-                            "Captions",
-                            Command::Add { clip },
-                            "Added speech-aligned caption segment",
-                        )
-                        .await?;
+                    match transcribe::transcribe(&a.root, audio_asset, duration, fps, &a.cancel)
+                        .await
+                    {
+                        Ok(clips) => {
+                            for clip in clips {
+                                job_commit(
+                                    a,
+                                    "Captions",
+                                    Command::Add { clip },
+                                    "Added speech-aligned caption segment",
+                                )
+                                .await?;
+                            }
+                            job_event(
+                                a,
+                                "Captions",
+                                "done",
+                                "Whisper segments added; review transcription accuracy",
+                            )
+                            .await;
+                            return Ok::<(), String>(());
+                        }
+                        Err(reason) => {
+                            job_event(a, "Captions", "editing", &format!("Speech recognition unavailable: {reason}. Falling back to planned captions")).await;
+                        }
                     }
-                    job_event(
-                        a,
-                        "Captions",
-                        "done",
-                        "Whisper segments added; review transcription accuracy",
-                    )
-                    .await;
-                    return Ok::<(), String>(());
                 }
             }
             job_event(
@@ -738,32 +902,22 @@ async fn run_workers(a: &App, g: Generate) -> Result<(), String> {
     }
     job_event(a, "Colour", "done", "Palette reviewed").await;
     job_event(a, "Sound", "editing", "Inspecting local audio assets").await;
-    if let Some(adj) = audio {
-        let length = if adj.duration > 0. {
-            duration.min(adj.duration)
-        } else {
-            duration
-        };
-        if length >= 1. / fps {
-            let mut c = Clip::new("Voice", 0., length, "Imported audio");
-            c.asset_id = adj.id.clone();
-            c.volume = 0.9;
-            job_commit(
-                a,
-                "Sound",
-                Command::Add { clip: c },
-                "Imported audio aligned to start",
-            )
-            .await?
-        }
-    } else {
+    let scene_starts = (0..plan.scenes.len())
+        .map(|k| span(k).0)
+        .collect::<Vec<_>>();
+    let audio_clips = audio::plan_audio(&assigned_audio, duration, fps, &scene_starts);
+    if audio_clips.is_empty() {
         job_event(
             a,
             "Sound",
             "waiting",
-            "No audio asset; output will be silent",
+            "No selected audio; output will be silent",
         )
-        .await
+        .await;
+    }
+    for c in audio_clips {
+        let message = format!("Placed imported audio on {} at {:.2}s", c.track, c.start);
+        job_commit(a, "Sound", Command::Add { clip: c }, &message).await?;
     }
     job_event(a, "Sound", "done", "Audio pass complete").await;
     job_event(
@@ -923,7 +1077,7 @@ fn spawn_encoder(
 
 async fn start_export(State(a): State<App>, Json(x): Json<StartExport>) -> Api<Value> {
     let mut i = a.inner.lock().await;
-    if i.running || i.p.revision != x.revision {
+    if i.running || a.uploads.load(Ordering::SeqCst) != 0 || i.p.revision != x.revision {
         return Err(conflict("Wait for workers and refresh the project"));
     }
     if i.exports
@@ -1191,6 +1345,31 @@ async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
         json!({"url":format!("/exports/{id}.mp4"),"frames":exp.expected,"width":exp.width,"height":exp.height}),
     ))
 }
+async fn audio_waveform(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    Query(q): Query<audio::WaveQuery>,
+) -> Api<Value> {
+    let asset = {
+        let i = a.inner.lock().await;
+        i.p.assets
+            .iter()
+            .find(|asset| asset.id == id && asset.kind == "audio")
+            .cloned()
+    }
+    .ok_or_else(|| err("Unknown audio asset"))?;
+    let peaks = audio::waveform(&a.root, &asset, q).await.map_err(err)?;
+    Ok(Json(json!({"peaks":peaks})))
+}
+async fn audio_module() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("../web/audio.mjs"),
+    )
+}
 async fn index() -> Html<&'static str> {
     Html(include_str!("../web/index.html"))
 }
@@ -1218,6 +1397,24 @@ async fn motion_module() -> impl IntoResponse {
         include_str!("../web/motion.mjs"),
     )
 }
+async fn effects_module() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("../web/effects.mjs"),
+    )
+}
+async fn presence_module() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("../web/presence.mjs"),
+    )
+}
 #[tokio::main]
 async fn main() {
     if std::env::args().any(|s| s == "--mcp") {
@@ -1228,37 +1425,35 @@ async fn main() {
     for d in ["media", "frames", "exports"] {
         std::fs::create_dir_all(root.join(d)).expect("Data directory")
     }
-    let p = if root.join("project.json").exists() {
-        let p: Project = serde_json::from_slice(
-            &std::fs::read(root.join("project.json")).expect("read project"),
-        )
-        .expect("Invalid saved project");
-        p.validate().expect("Invalid saved project");
-        p
-    } else {
-        let p = Project::default();
-        persist(&root, &p).expect("Initial project");
-        p
-    };
+    let (active_id, saved) = projects::open(&root).expect("Could not open saved workspace");
     let a = App {
         inner: Arc::new(Mutex::new(Inner {
-            p,
+            p: saved.project,
+            active_id,
+            label: saved.label,
             events: vec![],
             seq: 0,
-            history: vec![],
-            redo: vec![],
+            history: saved.history,
+            redo: saved.redo,
             running: false,
             exports: HashMap::new(),
         })),
         root: Arc::new(root.clone()),
         token: Arc::new(Uuid::new_v4().to_string()),
         cancel: Arc::new(AtomicBool::new(false)),
+        uploads: Arc::new(AtomicUsize::new(0)),
     };
     let app = Router::new()
         .route("/", get(index))
         .route("/style.css", get(css))
         .route("/app.js", get(js))
         .route("/motion.mjs", get(motion_module))
+        .route("/effects.mjs", get(effects_module))
+        .route("/presence.mjs", get(presence_module))
+        .route("/audio.mjs", get(audio_module))
+        .route("/api/audio/{id}/waveform", get(audio_waveform))
+        .route("/api/projects", get(project_list).post(create_project))
+        .route("/api/projects/open", post(open_project))
         .route("/api/session", get(info))
         .route("/api/state", get(snapshot))
         .route("/api/edit", post(edit))

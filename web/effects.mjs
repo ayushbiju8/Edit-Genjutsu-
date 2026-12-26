@@ -1,0 +1,128 @@
+// Local compositor tools shared by preview and exported frame rendering.
+import {motion,LINEAR,clamp} from './motion.mjs';
+export const DEFAULT_EFFECTS=Object.freeze({
+  layer:0,fit:'cover',frame:true,brightness:1,contrast:1,saturation:1,blur:0
+});
+export const effectsOf=c=>({...DEFAULT_EFFECTS,...c?.effects});
+export function mediaLayers(clips,t){
+ return clips.map((clip,index)=>({clip,index}))
+  .filter(({clip:c})=>c.track==='Media'&&t>=c.start&&t<c.start+c.duration)
+  .sort((a,b)=>effectsOf(a.clip).layer-effectsOf(b.clip).layer||a.index-b.index)
+  .map(({clip})=>clip);
+}
+export function fitRect(w,h,fit,width=746,height=600){
+ if(!Number.isFinite(w)||!Number.isFinite(h)||w<=0||h<=0)throw Error('Invalid media dimensions');
+ const k=(fit==='contain'?Math.min:Math.max)(width/w,height/h);
+ return [-w*k/2,-h*k/2,w*k,h*k];
+}
+// Canvas filter lengths live in destination pixels, not logical composition pixels.
+export function filterString(e,canvasWidth=1080){
+ const filters=[];
+ if(e.brightness!==1)filters.push(`brightness(${e.brightness})`);
+ if(e.contrast!==1)filters.push(`contrast(${e.contrast})`);
+ if(e.saturation!==1)filters.push(`saturate(${e.saturation})`);
+ if(e.blur>0)filters.push(`blur(${e.blur*canvasWidth/1080}px)`);
+ return filters.join(' ')||'none';
+}
+export function drawSource(ctx,loaded,clip,t,fps,spec,accent,canvasWidth){
+ const m=motion(clip,t,fps),e=effectsOf(clip);
+ ctx.save();
+ try{
+  ctx.translate(540+m.x,spec.mediaY+m.y);
+  ctx.scale(m.s*spec.mediaScale,m.s*spec.mediaScale);
+  ctx.globalAlpha=m.alpha;
+  ctx.rotate(-.035+m.rotation);
+  if(e.frame){
+   // Only the frame, not an opaque backing under the image. This preserves
+   // alpha blending when a partially transparent media layer overlaps another.
+   ctx.fillStyle=clip.color||accent;
+   ctx.beginPath();ctx.rect(-402,-332,804,664);ctx.rect(-373,-300,746,600);ctx.fill('evenodd');
+  }
+  const w=loaded.videoWidth||loaded.naturalWidth,h=loaded.videoHeight||loaded.naturalHeight;
+  if(!w||!h)return;
+  ctx.beginPath();ctx.rect(-373,-300,746,600);ctx.clip();
+  const filter=filterString(e,canvasWidth);
+  if(filter!=='none'){
+   if(!('filter' in ctx))throw Error('This browser does not support Canvas media filters');
+   ctx.filter=filter;
+  }
+  ctx.drawImage(loaded,...fitRect(w,h,e.fit));
+ }finally{ctx.restore()}
+}
+export function fadeKeys(clip,kind,frames,fps){
+ // Use real editable opacity keyframes. Preserve all other animated properties.
+ // Fade-out lands on the last *visible* frame, not the exclusive clip endpoint.
+ const last=Math.ceil(clip.duration*fps-1e-6)-1;
+ if(last<1||!['in','out','both'].includes(kind)||!Number.isInteger(frames)||frames<1||frames>90)
+  throw Error('Choose a valid fade and a clip of at least two frames');
+ const n=Math.min(frames,kind==='both'?Math.floor(last/2):last);
+ if(kind==='both'&&n<1)throw Error('In/out requires at least three frames');
+ const value=clamp(clip.opacity??1,0,1), points=new Map();
+ if(kind==='in'||kind==='both'){points.set(0,0);points.set(n,value)}
+ if(kind==='out'||kind==='both'){if(kind==='out')points.set(0,value);points.set(last-n,value);points.set(last,0)}
+ return [...(clip.keyframes||[]).filter(k=>k.property!=='opacity'),
+  ...[...points].sort((a,b)=>a[0]-b[0]).map(([frame,value])=>({property:'opacity',frame,value,curve:[...LINEAR]}))];
+}
+// Inspector mounts once. Some older persisted clips lack an effects object.
+const controlSpecs=[
+ ['effectLayer','Layer order','number',-8,8,1],
+ ['effectBrightness','Brightness','number',0,2,.05],
+ ['effectContrast','Contrast','number',0,2,.05],
+ ['effectSaturation','Saturation','number',0,2,.05],
+ ['effectBlur','Blur (px)','number',0,20,1]
+];
+const $=id=>document.getElementById(id);
+function labeled(parent,name,el){
+ const label=document.createElement('label');label.append(document.createTextNode(name+' '),el);parent.append(label);return el;
+}
+export function installMediaEffectsInspector(onFade,onSelect){
+ const panel=document.createElement('details');panel.id='mediaEffects';panel.hidden=true;
+ const title=document.createElement('summary');title.textContent='Media effects & layer';panel.append(title);
+ const layerClip=document.createElement('select');layerClip.id='effectLayerClip';layerClip.onchange=()=>onSelect(layerClip.value);labeled(panel,'Layer clip',layerClip);
+ for(const [id,name,type,min,max,step]of controlSpecs){
+  const el=document.createElement('input');Object.assign(el,{id,type,min,max,step});labeled(panel,name,el);
+ }
+ const fit=document.createElement('select');fit.id='effectFit';for(const [v,name]of [['cover','Cover / crop'],['contain','Contain / full source']]){const o=new Option(name,v);fit.append(o)}labeled(panel,'Source fit',fit);
+ const frame=document.createElement('input');frame.type='checkbox';frame.id='effectFrame';labeled(panel,'Accent border',frame);
+ const help=document.createElement('small');help.textContent='Higher layer values draw above lower ones. Colour and fit affect imported media.';help.className='effect-help';panel.append(help);
+ const fade=document.createElement('details');fade.id='fadeEffects';fade.hidden=true;const ftitle=document.createElement('summary');ftitle.textContent='Opacity fade preset';fade.append(ftitle);
+ const mode=document.createElement('select');mode.id='effectFade';for(const [v,name]of [['in','Fade in'],['out','Fade out'],['both','Fade in + out']])mode.append(new Option(name,v));labeled(fade,'Preset',mode);
+ const frames=document.createElement('input');Object.assign(frames,{id:'effectFadeFrames',type:'number',min:1,max:90,step:1,value:12});labeled(fade,'Fade frames',frames);
+ const apply=document.createElement('button');apply.type='button';apply.id='effectFadeApply';apply.textContent='Replace opacity keys';apply.onclick=()=>onFade(mode.value,Number(frames.value));fade.append(apply);
+ const tip=document.createElement('small');tip.className='effect-help';tip.textContent='Replaces opacity keys only. Edit their frame timing in Motion curves.';fade.append(tip);
+ const anchor=$('clipColor').parentElement;anchor.before(panel,fade);
+}
+export function syncMediaEffectsInspector(c,locked,project){
+ const panel=$('mediaEffects'),fade=$('fadeEffects'),media=c?.track==='Media',visual=['Scenes','Media','Graphics','Captions'].includes(c?.track);
+ panel.hidden=!media;fade.hidden=!visual;
+ const picker=$('effectLayerClip');picker.replaceChildren();picker.disabled=locked||!media;
+ if(media&&project){
+  for(const clip of project.clips.filter(x=>x.track==='Media').sort((a,b)=>a.start-b.start||effectsOf(a).layer-effectsOf(b).layer)){
+   const asset=project.assets.find(a=>a.id===clip.asset_id);
+   const label=asset?.name||clip.text||clip.style||'Graphic';
+   picker.append(new Option(`${label} · L${effectsOf(clip).layer} · ${clip.start.toFixed(2)}s`,clip.id));
+  }
+  picker.value=c.id;
+ }
+ const e=effectsOf(c);
+ const fields=[['effectLayer','layer'],['effectBrightness','brightness'],['effectContrast','contrast'],['effectSaturation','saturation'],['effectBlur','blur'],['effectFit','fit']];
+ for(const [id,key]of fields){$(id).value=e[key];$(id).disabled=locked||!media||(key!=='layer'&&!c?.asset_id)}
+ $('effectFrame').checked=e.frame;$('effectFrame').disabled=locked||!media||!c?.asset_id;
+ for(const id of ['effectFade','effectFadeFrames','effectFadeApply'])$(id).disabled=locked||!visual;
+}
+export function readMediaEffects(c){
+ const e=effectsOf(c);
+ const number=(id,min,max)=>{
+  const el=$(id),v=Number(el.value);
+  if(el.value===''||!Number.isFinite(v)||v<min||v>max)throw Error('Invalid effect value: '+id);
+  return v;
+ };
+ e.layer=number('effectLayer',-8,8);
+ if(!Number.isInteger(e.layer))throw Error('Layer order must be an integer');
+ if(c.asset_id){
+  e.fit=$('effectFit').value;e.frame=$('effectFrame').checked;
+  e.brightness=number('effectBrightness',0,2);e.contrast=number('effectContrast',0,2);
+  e.saturation=number('effectSaturation',0,2);e.blur=number('effectBlur',0,20);
+ }
+ return e;
+}
