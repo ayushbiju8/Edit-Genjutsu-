@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {referenceSelection,referenceCandidates,styleProfileRows} from '../web/reference-edit.mjs';
+import {referenceSelection,referenceCandidates,styleProfileRows,referenceRhythmSummary} from '../web/reference-edit.mjs';
 const p={assets:[{id:'a',kind:'video'},{id:'b',kind:'video'},{id:'x',kind:'video',source:{kind:'remote'}},{id:'y',kind:'video',efhub_capture:{}},{id:'z',kind:'audio'}]};
 test('distinct imported local video IDs, explicit authorization and audio defaults',()=>{
  assert.deepEqual(referenceCandidates(p).map(a=>a.id),['a','b']);
@@ -21,4 +21,16 @@ test('optional measured transition character is aggregate and labeled as evidenc
  const prior=Object.fromEntries(styleProfileRows({}));assert.equal(prior['Transition character'],'Not measured confidently');
  const rows=Object.fromEntries(styleProfileRows({transitions:{abrupt_candidates:2,fade_dip_candidates:1,dissolve_candidates:3,confidence:.70}}));
  assert.equal(rows['Transition character'],'2 abrupt · 1 fade/dip · 3 dissolve · evidence 0.70');
+});
+
+test('rhythm row reports only measured aggregate evidence, not beat detection or adoption',()=>{
+ const rhythm={cut_count:5,matched_cuts:4,chance_fraction:.3,confidence:.5};
+ const row=Object.fromEntries(styleProfileRows({rhythm}))['Cut/onset coupling'];
+ assert.equal(row,'4/5 estimated cuts near audio onsets · chance coverage 30% · evidence 0.50');
+ assert.doesNotMatch(row,/beat|applied|aligned|timestamps/i);
+ assert.equal(Object.fromEntries(styleProfileRows({}))['Cut/onset coupling'],'No confident cut/onset coupling measured');
+ for(const invalid of [null,{...rhythm,cut_count:3},{...rhythm,matched_cuts:6},{...rhythm,matched_cuts:2},{...rhythm,chance_fraction:.7},{...rhythm,confidence:.9},{...rhythm,confidence:.36},{...rhythm,confidence:NaN},{...rhythm,chance_fraction:-.1}]){
+  assert.equal(referenceRhythmSummary(invalid),'No confident cut/onset coupling measured');
+ }
+ assert.match(referenceRhythmSummary({cut_count:5,matched_cuts:5,chance_fraction:.04,confidence:.85}),/5\/5.*evidence 0.85/);
 });

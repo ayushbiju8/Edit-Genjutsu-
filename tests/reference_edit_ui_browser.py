@@ -12,7 +12,7 @@ with sync_playwright() as pw:
     browser=pw.chromium.launch(**opts);page=browser.new_page()
     page.route('http://reference-edit.test/**',lambda r:r.fulfill(path=str(web/'reference-edit.mjs'),content_type='text/javascript') if r.request.url.endswith('.mjs') else r.fulfill(body=fixture,content_type='text/html'))
     page.goto('http://reference-edit.test/')
-    page.evaluate("""async()=>{window.R=await import('./reference-edit.mjs');window.projectKey='p';window.project={revision:2,assets:[{id:'a',kind:'video',name:'Ref'},{id:'b',kind:'video',name:'Raw'},{id:'c',kind:'video',source:{name:'remote'},name:'Remote'}]};window.calls=[];window.sync=()=>{document.getElementById('run').disabled=false;R.syncReferenceEdit()};R.initReferenceEdit({getContext:()=>({project,projectId:projectKey,blocked:false}),changed:sync,notice:()=>{},api:async(url,body)=>{calls.push({url,body});return {profile:{display_aspect:'9:16',duration_seconds:12,cadence:{median_shot_seconds:3,shots_per_minute:20},look:{global_motion:.1}}}}});sync()}""")
+    page.evaluate("""async()=>{window.R=await import('./reference-edit.mjs');window.projectKey='p';window.project={revision:2,assets:[{id:'a',kind:'video',name:'Ref'},{id:'b',kind:'video',name:'Raw'},{id:'c',kind:'video',source:{name:'remote'},name:'Remote'}]};window.calls=[];window.sync=()=>{document.getElementById('run').disabled=false;R.syncReferenceEdit()};R.initReferenceEdit({getContext:()=>({project,projectId:projectKey,blocked:false}),changed:sync,notice:()=>{},api:async(url,body)=>{calls.push({url,body});return {profile:{display_aspect:'9:16',duration_seconds:12,cadence:{median_shot_seconds:3,shots_per_minute:20},look:{global_motion:.1},rhythm:{cut_count:5,matched_cuts:4,chance_fraction:.3,confidence:.5}}}}});sync()}""")
     assert page.locator('#referenceEditPanel').is_hidden()
     page.select_option('#localDesign','reference_edit');page.evaluate('sync()')
     assert page.locator('#referenceEditPanel').is_visible()
@@ -28,6 +28,14 @@ with sync_playwright() as pw:
     page.wait_for_function("calls.length===1&&!document.getElementById('referenceProfile').hidden")
     assert page.evaluate('calls[0]')=={'url':'/api/reference/analyze','body':{'reference_asset_id':'a','footage_asset_id':'b','reference_authorized':True,'project_id':'p','revision':2}}
     assert '9:16' in page.locator('#referenceProfile').inner_text()
+    assert '4/5 estimated cuts near audio onsets' in page.locator('#referenceProfile').inner_text()
+    assert 'chance coverage 30%' in page.locator('#referenceProfile').inner_text()
+    assert 'During generation, cuts may be adjusted' in page.locator('#referenceEditPanel').inner_text()
+    assert 'Reference soundtrack and timestamps are never copied.' in page.locator('#referenceEditPanel').inner_text()
+    # Analysis does not promise adoption, including when raw audio is disabled.
+    page.uncheck('#referencePreserveAudio')
+    assert 'estimated cuts' in page.locator('#referenceProfile').inner_text()
+    assert page.evaluate('R.referencePayload(project).preserve_original_audio') is False
     page.evaluate('project.revision++;sync()');assert page.locator('#referenceProfile').is_hidden()
     page.evaluate("projectKey='other';sync()"); assert not page.locator('#referenceSoftBackdrop').is_checked()
     page.select_option('#provider','external');page.evaluate('sync()')

@@ -238,3 +238,19 @@ cards, zero-based charts, and optional local narration; the provenance
 sidecar validates rendered numeric content against the snapshot, not the
 truth of Wikidata. No automatic retries, guessed values or claims of
 independent verification.
+
+## v0.26 — bounded reference rhythm alignment
+
+The local reference analyzer derives an optional aggregate count-based,
+chance-adjusted association between supported abrupt cuts and regular
+audio-energy transients. The event lists are ephemeral and never persisted
+or passed as target cut times. The raw-footage planner detects independent
+transients in its own bounded local PCM only when the original raw audio
+is retained and the edit uses hard cuts. A capped preference at separated
+incoming source starts competes against the canonical cadence planner;
+acceptance requires improved onset proximity, same shot count and exact
+frame coverage, and bounded salience cost. Source intervals remain
+chronological and original audio follows them without stretching. Weak
+evidence, poor source quality, uncut or muted footage retain the original
+deterministic plan. The worker report describes the observed fallback
+or adoption, not a copied beat grid or exact transition sequence.

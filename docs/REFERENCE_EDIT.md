@@ -40,6 +40,25 @@ and source timing unchanged. Native effects are editable. Modest
 push/pull keys may be added when raw motion is low relative to the
 reference, without enlarging past the full-frame aperture.
 
+### Optional rhythm matching
+
+If the reference contains repeatedly supported abrupt cut events associated
+with regular audio-energy onsets, the analyzer can retain an aggregate
+coupling estimate (matched cut count and chance-adjusted evidence).
+It does not retain the onset sequence, phase, beat grid, audio samples,
+melody, or individual cut times. This is a hypothesis about broad editing
+rhythm, not beat or genre recognition.
+
+For a hard-cut edit with original raw audio retained, strong evidence can
+give a bounded preference to incoming cuts near the **raw recording's
+own** energy transients. The planner compares that candidate against its
+canonical visual-cadence plan. It accepts it only if there are more
+supported incoming-cut matches, the shot count and exact duration are
+unchanged, and visual quality remains within bounds. It does not change
+source playback speed or add audio. Muted, silent, irregular, ambiguous
+or insufficient footage retains the canonical plan. The actual worker
+report distinguishes adopted alignment from fallback.
+
 **Keep original raw audio** defaults on. Audio is derived only from the
 raw footage and follows its source intervals with complementary fades
 where needed. Turning it off makes a silent edit. Reference audio is never

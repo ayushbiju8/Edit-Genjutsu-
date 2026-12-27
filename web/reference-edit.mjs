@@ -29,6 +29,16 @@ function updateOptions(select,clips,exclude=''){
 }
 const printable=v=>typeof v==='string'&&v.trim()?v.trim():typeof v==='number'&&Number.isFinite(v)?String(v):'Not measured';
 const number=(v,n=2,suffix='')=>Number.isFinite(v)?v.toFixed(n)+suffix:'–';
+// The native profile carries an optional aggregate association, never a
+// beat grid or the reference's cut/onset timestamps. Check the aggregate
+// bounds again so malformed or legacy profiles cannot imply confidence.
+export function referenceRhythmSummary(rhythm){
+ const r=rhythm;
+ if(!r||!Number.isSafeInteger(r.cut_count)||r.cut_count<4||!Number.isSafeInteger(r.matched_cuts)||r.matched_cuts<0||r.matched_cuts>r.cut_count||!Number.isFinite(r.chance_fraction)||r.chance_fraction<0||r.chance_fraction>1||!Number.isFinite(r.confidence)||r.confidence<0.35||r.confidence>0.85)return 'No confident cut/onset coupling measured';
+ const fraction=r.matched_cuts/r.cut_count,excess=fraction-r.chance_fraction;
+ if(fraction<0.75||excess<0.35||Math.abs(r.confidence-Math.min(excess,0.85))>=1e-6)return 'No confident cut/onset coupling measured';
+ return r.matched_cuts+'/'+r.cut_count+' estimated cuts near audio onsets · chance coverage '+(100*r.chance_fraction).toFixed(0)+'% · evidence '+r.confidence.toFixed(2);
+}
 export function styleProfileRows(profile={}){
  const pace=profile.cadence||{},look=profile.look||{},transitions=profile.transitions;
  return [
@@ -37,6 +47,7 @@ export function styleProfileRows(profile={}){
   ['Pacing',number(pace.median_shot_seconds,2,' s median')+' · '+number(pace.shots_per_minute,1,' shots/min')],
   ['Cut estimates',number(pace.cut_candidates,0)+' candidates · '+printable(pace.confidence)],
   ['Transition character',transitions?number(transitions.abrupt_candidates,0)+' abrupt · '+number(transitions.fade_dip_candidates,0)+' fade/dip · '+number(transitions.dissolve_candidates,0)+' dissolve · evidence '+number(transitions.confidence):'Not measured confidently'],
+  ['Cut/onset coupling',referenceRhythmSummary(profile.rhythm)],
   ['Color','Brightness '+number(look.brightness)+' · Contrast '+number(look.contrast)+' · Saturation '+number(look.saturation)],
   ['Motion','Global motion '+number(look.global_motion)+' · '+number(look.motion_samples,0)+' samples'],
   ['Sampling',number(profile.sampling_fps,1,' fps')+' · '+number(profile.sample_count,0)+' frames']
