@@ -63,6 +63,16 @@ export function referenceMotionSummary(profile={}){
  return 'Measured '+m.usable_pairs+'/'+m.total_pairs+' reliable pairs at 8 fps · proxy median '+m.median.toFixed(2)+', p75 '+m.p75.toFixed(2)+
    (mobile?' · mobile reference evidence; raw-shot check during Generate':' · no qualifying mobile evidence');
 }
+// Aggregate low-saturation evidence only. The actual grade must pass a
+// separate raw-shot safety check; this is not a promise to apply a filter.
+export function referenceMutedLookSummary(profile={}){
+ const m=profile.muted_look,n=profile.sample_count,fallback='No strong muted-color evidence';
+ if(!m||!Number.isSafeInteger(n)||n<12||n>720||m.total_frames!==n||
+    !Number.isSafeInteger(m.usable_frames)||m.usable_frames<12||m.usable_frames>n||m.usable_frames/n<.50||
+    ![m.brightness,m.contrast,m.saturation,m.saturation_p75].every(x=>Number.isFinite(x)&&x>=0&&x<=1)||
+    m.saturation_p75<m.saturation||m.saturation>.10||m.saturation_p75>.16)return fallback;
+ return 'Muted reference · '+m.usable_frames+'/'+n+' usable frames · saturation median '+m.saturation.toFixed(2)+', p75 '+m.saturation_p75.toFixed(2)+' · raw-shot safety check during Generate';
+}
 export function styleProfileRows(profile={}){
  const pace=profile.cadence||{},look=profile.look||{},transitions=profile.transitions;
  return [
@@ -74,6 +84,7 @@ export function styleProfileRows(profile={}){
   ['Transition mix',referenceTransitionMixSummary(profile)],
   ['Cut/onset coupling',referenceRhythmSummary(profile.rhythm)],
   ['Color','Brightness '+number(look.brightness)+' · Contrast '+number(look.contrast)+' · Saturation '+number(look.saturation)],
+  ['Muted color',referenceMutedLookSummary(profile)],
   ['Motion','Legacy global-motion proxy '+number(look.global_motion)+' · '+number(look.motion_samples,0)+' samples (descriptive only)'],
   ['Same-lag motion',referenceMotionSummary(profile)],
   ['Sampling',number(profile.sampling_fps,1,' fps')+' · '+number(profile.sample_count,0)+' frames']

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {referenceSelection,referenceCandidates,styleProfileRows,referenceRhythmSummary,referenceTransitionMixSummary,referenceMotionSummary} from '../web/reference-edit.mjs';
+import {referenceSelection,referenceCandidates,styleProfileRows,referenceRhythmSummary,referenceTransitionMixSummary,referenceMotionSummary,referenceMutedLookSummary} from '../web/reference-edit.mjs';
 const p={assets:[{id:'a',kind:'video'},{id:'b',kind:'video'},{id:'x',kind:'video',source:{kind:'remote'}},{id:'y',kind:'video',efhub_capture:{}},{id:'z',kind:'audio'}]};
 test('distinct imported local video IDs, explicit authorization and audio defaults',()=>{
  assert.deepEqual(referenceCandidates(p).map(a=>a.id),['a','b']);
@@ -55,4 +55,10 @@ test('same-lag motion reports supported reference evidence only; legacy and defi
  assert.match(referenceMotionSummary({...profile,motion:{...profile.motion,median:0,p75:0}}),/no qualifying mobile evidence/);
  assert.match(referenceMotionSummary({...profile,motion:{...profile.motion,median:.14,p75:.22,usable_pairs:6,total_pairs:10}}),/mobile reference evidence/);
  for(const invalid of [{}, {...profile,motion:null}, {...profile,sampling_fps:1}, {...profile,sample_count:7}, {...profile,motion:{...profile.motion,usable_pairs:3}}, {...profile,motion:{...profile.motion,usable_pairs:8}}, {...profile,motion:{...profile.motion,total_pairs:41}}, {...profile,motion:{...profile.motion,p75:.1}}, {...profile,motion:{...profile.motion,median:NaN}}, {...profile,motion:{...profile.motion,p75:1.1}}])assert.equal(referenceMotionSummary(invalid),'No reliable same-lag motion evidence');
+});
+
+test('muted color evidence is aggregate, validated, and does not promise adoption',()=>{
+ const profile={sample_count:40,muted_look:{brightness:.57,contrast:.18,saturation:.03,saturation_p75:.087,usable_frames:28,total_frames:40}};
+ assert.equal(Object.fromEntries(styleProfileRows(profile))['Muted color'],'Muted reference · 28/40 usable frames · saturation median 0.03, p75 0.09 · raw-shot safety check during Generate');
+ for(const invalid of [{},{...profile,sample_count:41},{...profile,muted_look:{...profile.muted_look,usable_frames:19}},{...profile,muted_look:{...profile.muted_look,saturation_p75:.2}},{...profile,muted_look:{...profile.muted_look,saturation:.11}},{...profile,muted_look:{...profile.muted_look,saturation:NaN}}])assert.equal(referenceMutedLookSummary(invalid),'No strong muted-color evidence');
 });

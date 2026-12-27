@@ -87,6 +87,33 @@ unmeasured or unsupported shots remain unanimated. Explicit “no motion”,
 “no zoom” or “static framing” also disables this adaptation. See the
 [same-lag pilot details](REFERENCE_SAME_LAG_MOTION.md).
 
+### Optional muted color matching
+
+A low-saturation reference supported by at least 12 usable samples and half
+the sampled frames (excluding fades, transitions and extreme brightness)
+can trigger a selected-shot calibration: median saturation ≤0.10 and p75
+≤0.16. The same bounded local raw-core samples used for motion analysis
+are shared where possible. Analyze reports evidence, not an applied grade.
+
+Generate selects constant, editable brightness (0.85–1.20), contrast
+(0.85–1.15) and saturation (0.45–1.0) factors per selected clip, including
+its moving dissolve handles. Candidates are compared with the original
+raw core for sampled channel clipping, extreme luma and retained contrast.
+Warm-midtones evidence raises the saturation floor to 0.60; this is not
+skin or face recognition. Adjacent grade changes are bounded to 0.10
+brightness, 0.10 contrast and 0.15 saturation. The bounded deterministic
+search must improve its sampled weighted objective and median estimated
+saturation relative to the baseline grade, or it abstains and retains the
+existing grade. The estimate uses a simplified CSS-like color model; it is
+not a perceptual guarantee. No LUT, hue mapping, exact reference palette,
+frame, source interval or original raw audio is copied or changed.
+
+“No grade”, “original colors” or equivalent explicit opt-outs retain raw
+colors; “subtle grade” and “preserve skin” disable the stronger calibration;
+“no desaturation” also retains the original saturation factor. The native Colour worker reports actual adoption or
+fallback, and all selected grade factors remain editable. Results vary with
+raw footage and source exposure.
+
 ### Quality-gated cadence fidelity
 
 When a high-confidence reference cadence prefers more shots than the

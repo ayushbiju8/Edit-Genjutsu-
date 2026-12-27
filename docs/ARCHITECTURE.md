@@ -329,3 +329,17 @@ coverage is accepted. No reference frame/timestamp is retained or copied.
 If evidence or footage is insufficient, the canonical result remains.
 Raw-audio rhythm alignment retains the existing actual merged-duration
 contract; this non-rhythm alternative does not loosen that proof.
+
+## v0.32 — bounded selected-shot muted color calibration
+
+The local reference analyzer adds an optional validated muted-look aggregate
+from usable non-transition frames. No pixels or reference hue sequences are
+persisted. When the aggregate is strongly and consistently muted, the
+existing limited raw-core sampler supplies shared local RGB windows for
+motion and color. A bounded deterministic candidate search compares
+selected-core color statistics, clipping and retained contrast; adjacent
+factor differences are limited by a dynamic-programming path. Work runs
+off the async worker, checks cancellation, and either applies editable
+per-clip factors or retains the conservative previous grade. Native
+clip timing, original audio, transitions, containment and source references
+remain unchanged. See REFERENCE_EDIT.md for scope and opt-outs.

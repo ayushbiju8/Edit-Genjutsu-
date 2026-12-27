@@ -91,7 +91,11 @@ def wait_job(page,before):
     return s["project"],events
 def verify_profile(profile,fast):
     required={"duration_seconds","display_aspect","landscape","sampling_fps","sample_count","cadence","look","raw_look","raw_look_sample_count","raw_look_sampled_seconds","audio"}
-    assert required<=set(profile)<=required|{"transitions","rhythm","motion"},profile
+    assert required<=set(profile)<=required|{"transitions","rhythm","motion","muted_look"},profile
+    if "muted_look" in profile:
+        m=profile["muted_look"];assert set(m)=={"brightness","contrast","saturation","saturation_p75","usable_frames","total_frames"}
+        assert 12<=m["usable_frames"]<=m["total_frames"]==profile["sample_count"] and m["usable_frames"]/m["total_frames"]>=.50
+        assert 0<=m["saturation"]<=m["saturation_p75"]<=1 and 0<=m["brightness"]<=1 and 0<=m["contrast"]<=1
     if "motion" in profile:
         motion=profile["motion"];assert set(motion)=={"median","p75","usable_pairs","total_pairs"}
         assert 0<=motion["median"]<=motion["p75"]<=1 and 4<=motion["usable_pairs"]<=motion["total_pairs"]

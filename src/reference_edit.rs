@@ -34,6 +34,145 @@ pub fn grade(p:&ReferenceStyle)->Grade{
             saturation:ratio(p.look.saturation,raw.saturation,0.75,1.30)}
     }else{Grade{brightness:1.,contrast:1.,saturation:1.}}
 }
+/// Selected-core calibration chooses bounded grades for consistency
+/// across cuts/handles, measured against each raw shot for safety.
+/// The CSS-like sRGB approximation ranks conservative candidates only;
+/// decoded renderer QA, not the approximation, establishes visual parity.
+#[derive(Clone,Copy,Debug)]
+struct ColorStats{brightness:f64,contrast:f64,saturation:f64,clip:f64,luma_extreme:f64,warm:f64}
+fn clipped(x:f64)->bool{x<=0.005||x>=0.995}
+fn color_frame(frame:&[u8],g:Grade)->ColorStats{
+    let mut lsum=0.;let mut l2=0.;let mut sat=0.;let mut clip=0.;let mut extreme=0.;let mut warm=0.;let mut n=0.;
+    for y in (2..48).step_by(4){for x in (2..48).step_by(4){
+        let i=(y*48+x)*3;
+        let raw=[frame[i]as f64/255.,frame[i+1]as f64/255.,frame[i+2]as f64/255.];
+        let mut was=[false;3];let mut v=raw;
+        for k in 0..3{was[k]=clipped(v[k]);v[k]=(v[k]*g.brightness).clamp(0.,1.);was[k]|=clipped(v[k]);v[k]=((v[k]-0.5)*g.contrast+0.5).clamp(0.,1.);was[k]|=clipped(v[k]);}
+        let a=0.213*v[0]+0.715*v[1]+0.072*v[2];
+        for k in 0..3{v[k]=(a+(v[k]-a)*g.saturation).clamp(0.,1.);was[k]|=clipped(v[k]);}
+        clip+=was.iter().filter(|v|**v).count()as f64/3.;
+        let rmax=raw[0].max(raw[1]).max(raw[2]);let rmin=raw[0].min(raw[1]).min(raw[2]);
+        let rs=if rmax>1e-9{(rmax-rmin)/rmax}else{0.};
+        let rl=0.213*raw[0]+0.715*raw[1]+0.072*raw[2];
+        // A warm-midtones guard only, not face/skin recognition.
+        if raw[0]>raw[1]&&raw[1]>raw[2]&&raw[0]-raw[2]>=0.035
+            &&raw[1]>=raw[0]*0.65&&raw[1]<=raw[0]*0.95
+            &&(0.10..=0.65).contains(&rs)&&(0.2..=0.8).contains(&rl){warm+=1.;}
+        let l=0.213*v[0]+0.715*v[1]+0.072*v[2];lsum+=l;l2+=l*l;
+        if l<0.02||l>0.98{extreme+=1.;}
+        let max=v[0].max(v[1]).max(v[2]);let min=v[0].min(v[1]).min(v[2]);
+        sat+=if max>1e-9{(max-min)/max}else{0.};n+=1.;
+    }}
+    let brightness=lsum/n;
+    ColorStats{brightness,contrast:(l2/n-brightness*brightness).max(0.).sqrt(),saturation:sat/n,clip:clip/n,luma_extreme:extreme/n,warm:warm/n}
+}
+fn median_color(v:&[ColorStats])->ColorStats{
+    let med=|f:fn(&ColorStats)->f64|{
+        let mut xs=v.iter().map(f).collect::<Vec<_>>();xs.sort_by(|a,b|a.total_cmp(b));xs[xs.len()/2]
+    };
+    ColorStats{brightness:med(|s|s.brightness),contrast:med(|s|s.contrast),saturation:med(|s|s.saturation),
+        clip:med(|s|s.clip),luma_extreme:med(|s|s.luma_extreme),warm:med(|s|s.warm)}
+}
+fn shot_color(samples:&[Option<Vec<u8>>],g:Grade)->Option<Vec<ColorStats>>{
+    if samples.is_empty()||samples.len()>24{return None;}
+    let mut out=Vec::with_capacity(samples.len());
+    for shot in samples{
+        let data=shot.as_ref()?;if data.len()!=8*48*48*3{return None;}
+        let frames=data.chunks_exact(48*48*3).map(|f|color_frame(f,g)).collect::<Vec<_>>();
+        // Use median for visual statistics but worst sampled clipping /
+        // extreme luma and warm presence as safety guards.
+        let mut stat=median_color(&frames);
+        stat.clip=frames.iter().map(|f|f.clip).fold(0.,f64::max);
+        stat.luma_extreme=frames.iter().map(|f|f.luma_extreme).fold(0.,f64::max);
+        stat.warm=frames.iter().map(|f|f.warm).fold(0.,f64::max);
+        out.push(stat);
+    }
+    Some(out)
+}
+#[derive(Clone,Debug)]
+pub struct MutedGradeResult{
+    pub grades:Vec<Grade>,pub old_loss:f64,pub new_loss:f64,
+    pub raw_saturation:f64,pub old_saturation:f64,pub projected_saturation:f64,
+    pub maximum_added_clipping:f64,pub warm_guard:bool,
+}
+#[derive(Clone,Copy)]
+struct GradeOption{grade:Grade,stats:ColorStats,loss:f64,added_clip:f64}
+fn grade_distance(a:Grade,b:Grade)->Option<f64>{
+    let db=(a.brightness-b.brightness).abs();let dc=(a.contrast-b.contrast).abs();let ds=(a.saturation-b.saturation).abs();
+    (db<=0.10+1e-8&&dc<=0.10+1e-8&&ds<=0.15+1e-8).then_some(db+dc+ds)
+}
+pub fn calibrate_muted_grade(p:&ReferenceStyle,samples:&[Option<Vec<u8>>],cancel:&std::sync::atomic::AtomicBool)->Option<MutedGradeResult>{
+    let cancelled=||cancel.load(std::sync::atomic::Ordering::Relaxed);
+    if cancelled(){return None;}
+    let ev=p.muted_look.as_ref().filter(|x|x.strong())?;
+    let neutral=Grade{brightness:1.,contrast:1.,saturation:1.};
+    let base=grade(p);let original=shot_color(samples,neutral)?;let old_stats=shot_color(samples,base)?;
+    let orig=median_color(&original);let old=median_color(&old_stats);
+    if orig.saturation<ev.saturation+0.10{return None;}
+    let warm=original.iter().any(|x|x.warm>=0.10);
+    let mut options:Vec<Vec<GradeOption>>=Vec::with_capacity(samples.len());let mut old_loss=0.;
+    for i in 0..samples.len(){
+        if cancelled(){return None;}
+        let raw=original[i];let old=old_stats[i];let sample=std::slice::from_ref(&samples[i]);
+        let target_b=raw.brightness+0.35*(ev.brightness-raw.brightness);
+        let target_c=raw.contrast+0.35*(ev.contrast-raw.contrast);
+        let target_s=raw.saturation+0.60*(ev.saturation-raw.saturation);
+        let loss=|v:ColorStats,g:Grade|0.8*(v.brightness-target_b).abs()+0.6*(v.contrast-target_c).abs()+1.2*(v.saturation-target_s).abs()
+            +0.01*((g.brightness-1.).abs()+(g.contrast-1.).abs()+(g.saturation-1.).abs())
+            +2.*(v.clip-raw.clip).max(0.)+(v.luma_extreme-raw.luma_extreme).max(0.);
+        let local_old=loss(old,base);old_loss+=local_old;
+        let bs=[0.85,0.90,0.95,1.,1.05,1.10,1.15,1.20,base.brightness.clamp(0.85,1.20),(target_b/raw.brightness.max(0.05)).clamp(0.85,1.20)];
+        let cs=[0.85,0.90,0.95,1.,1.05,1.10,1.15,base.contrast.clamp(0.85,1.15),(target_c/raw.contrast.max(0.035)).clamp(0.85,1.15)];
+        // A warm-midtones heuristic limits the correction, but is not face recognition.
+        // Strong muted evidence still allows modest desaturation of warm scenes.
+        let lower=if raw.warm>=0.10{0.60}else{0.45};
+        let ss=[0.45_f64,0.50,0.55,0.60,0.65,0.70,0.75,0.80,0.85,0.90,0.95,1.];
+        let mut local=Vec::new();
+        for b in bs{for c in cs{for s in ss{
+            if cancelled(){return None;}
+            if s<lower{continue;}
+            let g=Grade{brightness:b,contrast:c,saturation:s};
+            if local.iter().any(|v:&GradeOption|v.grade==g){continue;}
+            let n=*shot_color(sample,g)?.first()?;
+            if n.clip>raw.clip+0.005||n.luma_extreme>raw.luma_extreme+0.01||n.contrast+0.02<raw.contrast*0.75{continue;}
+            let l=loss(n,g);
+            // Avoid sacrificing an individual shot simply to improve a
+            // global color score.
+            if l>local_old+0.025{continue;}
+            local.push(GradeOption{grade:g,stats:n,loss:l,added_clip:(n.clip-raw.clip).max(0.)});
+        }}}
+        if local.is_empty(){return None;}options.push(local);
+    }
+    // One bounded DP over the small deterministic options per shot. The
+    // adjacent grade delta gate prevents large color/exposure jumps;
+    // grade is held constant for the entire Media clip including handles.
+    let mut costs:Vec<f64>=options[0].iter().map(|v|v.loss).collect();
+    let mut back=Vec::new();
+    for i in 1..options.len(){
+        if cancelled(){return None;}
+        let mut next=vec![f64::INFINITY;options[i].len()];let mut parent=vec![usize::MAX;options[i].len()];
+        for (j,n) in options[i].iter().enumerate(){for(k,o)in options[i-1].iter().enumerate(){
+            if let Some(dist)=grade_distance(o.grade,n.grade){
+                let score=costs[k]+n.loss+0.02*dist;
+                if score<next[j]{next[j]=score;parent[j]=k;}
+            }
+        }}
+        costs=next;back.push(parent);
+    }
+    let (mut idx,best)=costs.iter().enumerate().min_by(|a,b|a.1.total_cmp(b.1))?;
+    if !best.is_finite(){return None;}
+    let mut picked=vec![0;options.len()];
+    for i in (0..options.len()).rev(){
+        if idx>=options[i].len(){return None;}picked[i]=idx;if i>0{idx=back[i-1][idx];}
+    }
+    let chosen=options.iter().zip(picked).map(|(x,i)|x[i]).collect::<Vec<_>>();
+    let new_loss=chosen.iter().map(|x|x.loss).sum::<f64>()/chosen.len()as f64;
+    let old_loss=old_loss/chosen.len()as f64;
+    let measured=median_color(&chosen.iter().map(|x|x.stats).collect::<Vec<_>>());
+    if new_loss+0.015>=old_loss||measured.saturation+0.015>=old.saturation{return None;}
+    Some(MutedGradeResult{grades:chosen.iter().map(|x|x.grade).collect(),old_loss,new_loss,raw_saturation:orig.saturation,
+        old_saturation:old.saturation,projected_saturation:measured.saturation,maximum_added_clipping:chosen.iter().map(|x|x.added_clip).fold(0.,f64::max),warm_guard:warm})
+}
 /// Prefer repeatedly supported aggregate transition character over merely
 /// guessing from the cadence. Gradual evidence requests native moving
 /// dissolves rather than reproducing a particular reference transition.
@@ -83,4 +222,75 @@ pub fn mixed_handles(eligible:&[u32],gradual_fraction:f64)->Vec<u32>{
         let (i,h)=options.remove(index);out[i]=h;
     }
     out
+}
+
+#[cfg(test)]
+mod muted_grade_tests{
+    use super::*;
+    use crate::reference_style::{Cadence,Look,MutedLookEvidence};
+    fn profile()->ReferenceStyle{
+        ReferenceStyle{duration_seconds:15.,display_aspect:16./9.,landscape:true,sampling_fps:8.,sample_count:120,
+            cadence:Cadence{cut_candidates:4,median_shot_seconds:3.,p25_shot_seconds:2.8,p75_shot_seconds:3.2,shots_per_minute:20.,duration_fractions:[0.,0.,1.,0.],confidence:0.80},
+            transitions:None,look:Look{brightness:0.57,contrast:0.17,saturation:0.03,global_motion:0.,motion_samples:0},
+            muted_look:Some(MutedLookEvidence{brightness:0.57,contrast:0.17,saturation:0.03,saturation_p75:0.05,usable_frames:90,total_frames:120}),
+            motion:None,raw_look:Some(Look{brightness:0.42,contrast:0.18,saturation:0.55,global_motion:0.,motion_samples:0}),
+            raw_look_sample_count:36,raw_look_sampled_seconds:Some(36.),audio:None,rhythm:None}
+    }
+    fn samples(colors:[[u8;3];4])->Vec<Option<Vec<u8>>>{
+        let mut frame=Vec::new();for y in 0..48{for x in 0..48{frame.extend_from_slice(&colors[((x/12)+(y/12))%4]);}}
+        let mut shot=Vec::new();for _ in 0..8{shot.extend_from_slice(&frame)}
+        vec![Some(shot.clone()),Some(shot)]
+    }
+    #[test]
+    fn muted_grade_is_bounded_and_improves_vivid_selected_core(){
+        let p=profile();let s=samples([[26,89,151],[58,142,182],[180,214,220],[20,54,98]]);
+        assert!(calibrate_muted_grade(&p,&s,&std::sync::atomic::AtomicBool::new(true)).is_none());
+        let r=calibrate_muted_grade(&p,&s,&std::sync::atomic::AtomicBool::new(false)).expect("muted color should improve");
+        assert!(r.grades.iter().all(|g|(0.45..=1.).contains(&g.saturation)));assert!(r.grades.iter().any(|g|g.saturation<0.75));
+        assert!(r.new_loss+0.015<r.old_loss);assert!(r.projected_saturation<r.old_saturation);
+        assert!(r.maximum_added_clipping<=0.005+1e-9);
+    }
+    #[test]
+    fn muted_grade_warm_guard_and_missing_or_mixed_evidence(){
+        let p=profile();let s=samples([[170,120,85],[197,146,108],[140,98,66],[40,90,155]]);
+        if let Some(r)=calibrate_muted_grade(&p,&s,&std::sync::atomic::AtomicBool::new(false)){assert!(r.warm_guard);assert!(r.grades.iter().all(|g|g.saturation>=0.60));}
+        let warm=shot_color(&s,Grade{brightness:1.,contrast:1.,saturation:1.}).unwrap();
+        assert!(warm.iter().any(|x|x.warm>=0.1));
+        assert!(calibrate_muted_grade(&p,&[None],&std::sync::atomic::AtomicBool::new(false)).is_none());
+        let mut mixed=p.clone();mixed.muted_look.as_mut().unwrap().saturation_p75=0.5;
+        assert!(calibrate_muted_grade(&mixed,&s,&std::sync::atomic::AtomicBool::new(false)).is_none());
+    }
+    #[test]
+    fn muted_grade_avoids_new_clipping_and_retains_detail(){
+        let p=profile();let s=samples([[245,241,235],[240,190,140],[12,20,52],[35,110,190]]);
+        if let Some(r)=calibrate_muted_grade(&p,&s,&std::sync::atomic::AtomicBool::new(false)){
+            assert!(r.maximum_added_clipping<=0.005+1e-9);
+            let raw=shot_color(&s,Grade{brightness:1.,contrast:1.,saturation:1.}).unwrap();
+            let candidate=s.iter().zip(&r.grades).map(|(shot,g)|shot_color(std::slice::from_ref(shot),*g).unwrap()[0]).collect::<Vec<_>>();
+            assert!(candidate.iter().zip(raw).all(|(n,o)|n.clip<=o.clip+0.005&&n.contrast+0.02>=o.contrast*0.75));
+        }
+    }
+    #[tokio::test]
+    #[ignore="requires verified original CC0 raw and reference inputs"]
+    async fn actual_real_muted_grade_fixture(){
+        use std::{path::PathBuf,sync::atomic::AtomicBool};
+        let raw_path=PathBuf::from(std::env::var("EG_REAL_CADENCE_QA_RAW").unwrap());
+        let ref_path=PathBuf::from(std::env::var("EG_REAL_COLOR_QA_REF").unwrap());
+        let root=std::env::temp_dir().join(format!("eg-real-muted-{}",uuid::Uuid::new_v4().simple()));
+        struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(root.clone());std::fs::create_dir_all(root.join("media")).unwrap();
+        let raw:crate::model::Asset=serde_json::from_value(serde_json::json!({"id":"11111111111111111111111111111111","name":"raw.webm","kind":"video","url":"/media/11111111111111111111111111111111.webm","duration":36.88})).unwrap();
+        let reference:crate::model::Asset=serde_json::from_value(serde_json::json!({"id":"22222222222222222222222222222222","name":"reference.mp4","kind":"video","url":"/media/22222222222222222222222222222222.mp4","duration":14.2})).unwrap();
+        std::fs::copy(raw_path,root.join("media/11111111111111111111111111111111.webm")).unwrap();
+        std::fs::copy(ref_path,root.join("media/22222222222222222222222222222222.mp4")).unwrap();
+        let cancel=AtomicBool::new(false);let profile=crate::reference_style::analyze(&root,&reference,&raw,&cancel).await.unwrap();
+        let plan=crate::footage::FootagePlan{shots:[150,255,509,628,778].into_iter().map(|source_in_frames|crate::footage::Shot{source_in_frames,frames:90,score:0.65}).collect(),
+            source_frames:1106,sample_count:0,has_audio:false,duration_frames:450,display_aspect:16./9.,landscape:true};
+        let samples=crate::reference_style::raw_shot_samples(&root,&raw,&plan,30,&cancel).await.unwrap();
+        let result=calibrate_muted_grade(&profile,&samples,&cancel);
+        println!("ACTUAL CC0 muted reference {:?} raw opening {:?} calibrated {:?}",profile.muted_look,profile.raw_look,result);
+        assert!(profile.muted_look.as_ref().is_some_and(|x|x.strong()));
+        let r=result.expect("actual selected raw cores support safe muted grade");
+        assert!(r.projected_saturation<r.old_saturation&&r.maximum_added_clipping<=0.005+1e-9);
+    }
 }
