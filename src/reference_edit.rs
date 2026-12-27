@@ -95,21 +95,32 @@ fn median_color(v:&[ColorStats])->ColorStats{
     ColorStats{brightness:med(|s|s.brightness),contrast:med(|s|s.contrast),saturation:med(|s|s.saturation),
         clip:med(|s|s.clip),luma_extreme:med(|s|s.luma_extreme),warm:med(|s|s.warm)}
 }
+fn color_frames(shot:&Option<Vec<u8>>,g:Grade)->Option<Vec<ColorStats>>{
+    let data=shot.as_ref()?;if data.len()!=8*48*48*3{return None;}
+    Some(data.chunks_exact(48*48*3).map(|f|color_frame(f,g)).collect())
+}
+fn summarize_colors(frames:&[ColorStats])->ColorStats{
+    let mut stat=median_color(frames);
+    stat.clip=frames.iter().map(|f|f.clip).fold(0.,f64::max);
+    stat.luma_extreme=frames.iter().map(|f|f.luma_extreme).fold(0.,f64::max);
+    stat.warm=frames.iter().map(|f|f.warm).fold(0.,f64::max);
+    stat
+}
+#[cfg(test)]
 fn shot_color(samples:&[Option<Vec<u8>>],g:Grade)->Option<Vec<ColorStats>>{
     if samples.is_empty()||samples.len()>24{return None;}
-    let mut out=Vec::with_capacity(samples.len());
-    for shot in samples{
-        let data=shot.as_ref()?;if data.len()!=8*48*48*3{return None;}
-        let frames=data.chunks_exact(48*48*3).map(|f|color_frame(f,g)).collect::<Vec<_>>();
-        // Use median for visual statistics but worst sampled clipping /
-        // extreme luma and warm presence as safety guards.
-        let mut stat=median_color(&frames);
-        stat.clip=frames.iter().map(|f|f.clip).fold(0.,f64::max);
-        stat.luma_extreme=frames.iter().map(|f|f.luma_extreme).fold(0.,f64::max);
-        stat.warm=frames.iter().map(|f|f.warm).fold(0.,f64::max);
-        out.push(stat);
+    samples.iter().map(|shot|color_frames(shot,g).map(|f|summarize_colors(&f))).collect()
+}
+/// Compare the same sampled raw frame before/after. Comparing independent
+/// maxima would allow a preclipped flash to hide new clipping elsewhere.
+fn paired_color_deltas(raw:&[ColorStats],after:&[ColorStats])->Option<(f64,f64,bool)>{
+    if raw.is_empty()||raw.len()!=after.len(){return None;}
+    let mut clip=0_f64;let mut luma=0_f64;let mut contrast_safe=true;
+    for (o,n) in raw.iter().zip(after){
+        clip=clip.max((n.clip-o.clip).max(0.));luma=luma.max((n.luma_extreme-o.luma_extreme).max(0.));
+        contrast_safe &= n.contrast+0.02>=o.contrast*0.75;
     }
-    Some(out)
+    Some((clip,luma,contrast_safe))
 }
 #[derive(Clone,Debug)]
 pub struct MutedGradeResult{
@@ -128,21 +139,26 @@ pub fn calibrate_muted_grade(p:&ReferenceStyle,samples:&[Option<Vec<u8>>],cancel
     if cancelled(){return None;}
     let ev=p.muted_look.as_ref().filter(|x|x.strong())?;
     let neutral=Grade{brightness:1.,contrast:1.,saturation:1.};
-    let base=grade(p);let original=shot_color(samples,neutral)?;let old_stats=shot_color(samples,base)?;
+    if samples.is_empty()||samples.len()>24{return None;}
+    let base=grade(p);
+    let original_frames=samples.iter().map(|shot|color_frames(shot,neutral)).collect::<Option<Vec<_>>>()?;
+    let old_frames=samples.iter().map(|shot|color_frames(shot,base)).collect::<Option<Vec<_>>>()?;
+    let original=original_frames.iter().map(|f|summarize_colors(f)).collect::<Vec<_>>();
+    let old_stats=old_frames.iter().map(|f|summarize_colors(f)).collect::<Vec<_>>();
     let orig=median_color(&original);let old=median_color(&old_stats);
     if orig.saturation<ev.saturation+0.10{return None;}
     let warm=original.iter().any(|x|x.warm>=0.10);
     let mut options:Vec<Vec<GradeOption>>=Vec::with_capacity(samples.len());let mut old_loss=0.;
     for i in 0..samples.len(){
         if cancelled(){return None;}
-        let raw=original[i];let old=old_stats[i];let sample=std::slice::from_ref(&samples[i]);
+        let raw=original[i];let old=old_stats[i];let sample=&samples[i];
         let target_b=raw.brightness+0.35*(ev.brightness-raw.brightness);
         let target_c=raw.contrast+0.35*(ev.contrast-raw.contrast);
         let target_s=raw.saturation+0.60*(ev.saturation-raw.saturation);
-        let loss=|v:ColorStats,g:Grade|0.8*(v.brightness-target_b).abs()+0.6*(v.contrast-target_c).abs()+1.2*(v.saturation-target_s).abs()
-            +0.01*((g.brightness-1.).abs()+(g.contrast-1.).abs()+(g.saturation-1.).abs())
-            +2.*(v.clip-raw.clip).max(0.)+(v.luma_extreme-raw.luma_extreme).max(0.);
-        let local_old=loss(old,base);old_loss+=local_old;
+        let loss=|v:ColorStats,g:Grade,added_clip:f64,added_luma:f64|0.8*(v.brightness-target_b).abs()+0.6*(v.contrast-target_c).abs()+1.2*(v.saturation-target_s).abs()
+            +0.01*((g.brightness-1.).abs()+(g.contrast-1.).abs()+(g.saturation-1.).abs())+2.*added_clip+added_luma;
+        let (old_clip,old_luma,_)=paired_color_deltas(&original_frames[i],&old_frames[i])?;
+        let local_old=loss(old,base,old_clip,old_luma);old_loss+=local_old;
         let bs=[0.85,0.90,0.95,1.,1.05,1.10,1.15,1.20,base.brightness.clamp(0.85,1.20),(target_b/raw.brightness.max(0.05)).clamp(0.85,1.20)];
         let cs=[0.85,0.90,0.95,1.,1.05,1.10,1.15,base.contrast.clamp(0.85,1.15),(target_c/raw.contrast.max(0.035)).clamp(0.85,1.15)];
         // A warm-midtones heuristic limits the correction, but is not face recognition.
@@ -155,13 +171,15 @@ pub fn calibrate_muted_grade(p:&ReferenceStyle,samples:&[Option<Vec<u8>>],cancel
             if s<lower{continue;}
             let g=Grade{brightness:b,contrast:c,saturation:s};
             if local.iter().any(|v:&GradeOption|v.grade==g){continue;}
-            let n=*shot_color(sample,g)?.first()?;
-            if n.clip>raw.clip+0.005||n.luma_extreme>raw.luma_extreme+0.01||n.contrast+0.02<raw.contrast*0.75{continue;}
-            let l=loss(n,g);
+            let frames=color_frames(sample,g)?;
+            let (added_clip,added_luma,contrast_safe)=paired_color_deltas(&original_frames[i],&frames)?;
+            let n=summarize_colors(&frames);
+            if added_clip>0.005||added_luma>0.01||!contrast_safe{continue;}
+            let l=loss(n,g,added_clip,added_luma);
             // Avoid sacrificing an individual shot simply to improve a
             // global color score.
             if l>local_old+0.025{continue;}
-            local.push(GradeOption{grade:g,stats:n,loss:l,added_clip:(n.clip-raw.clip).max(0.)});
+            local.push(GradeOption{grade:g,stats:n,loss:l,added_clip});
         }}}
         if local.is_empty(){return None;}options.push(local);
     }
@@ -300,6 +318,17 @@ mod muted_grade_tests{
         assert!(calibrate_muted_grade(&p,&[None],&std::sync::atomic::AtomicBool::new(false)).is_none());
         let mut mixed=p.clone();mixed.muted_look.as_mut().unwrap().saturation_p75=0.5;
         assert!(calibrate_muted_grade(&mixed,&s,&std::sync::atomic::AtomicBool::new(false)).is_none());
+    }
+    #[test]
+    fn paired_clip_and_contrast_cannot_hide_behind_preclipped_flash(){
+        let raw=ColorStats{brightness:0.55,contrast:0.2,saturation:0.4,clip:0.,luma_extreme:0.,warm:0.1};
+        let flash=ColorStats{brightness:1.,contrast:0.,saturation:0.,clip:1.,luma_extreme:1.,warm:0.};
+        let mut before=vec![raw;8];before[0]=flash;
+        let mut after=before.clone();after[3].clip=0.04;after[4].luma_extreme=0.03;after[5].contrast=0.05;
+        let (clip,luma,safe)=paired_color_deltas(&before,&after).unwrap();
+        assert!((clip-0.04).abs()<1e-8&&(luma-0.03).abs()<1e-8&&!safe);
+        assert_eq!(summarize_colors(&before).clip,summarize_colors(&after).clip,"independent maxima conceal added clipping");
+        let (clip,luma,safe)=paired_color_deltas(&before,&before).unwrap();assert_eq!((clip,luma,safe),(0.,0.,true));
     }
     #[test]
     fn muted_grade_avoids_new_clipping_and_retains_detail(){

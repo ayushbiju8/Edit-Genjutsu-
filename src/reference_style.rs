@@ -884,11 +884,14 @@ fn coupling(cuts:&[(usize,f64)],rate:f64,duration:f64,audio:&AudioStyle,onsets:&
     if fraction<0.75||excess<0.35{return None;}
     Some(RhythmCoupling{cut_count:cuts.len()as u32,matched_cuts:count as u32,chance_fraction:chance,confidence:excess.min(0.85)})
 }
+fn usable_color_sample(stats:&[FrameStats],excluded:&[(usize,f64)],i:usize,margin:usize)->bool{
+    (0.07..=0.94).contains(&stats[i].brightness)&&!excluded.iter().any(|(k,_)|i.abs_diff(*k)<=margin)
+}
 fn muted_look_evidence(stats:&[FrameStats],excluded:&[(usize,f64)],rate:f64)->Option<MutedLookEvidence>{
-    let margin=(rate*0.25).ceil().max(1.)as usize;
-    let usable=stats.iter().enumerate().filter(|(i,f)|
-        (0.07..=0.94).contains(&f.brightness)&&!excluded.iter().any(|(k,_)|i.abs_diff(*k)<=margin)
-    ).map(|(_,f)|f).collect::<Vec<_>>();
+    muted_look_with_margin(stats,excluded,(rate*0.25).ceil().max(1.)as usize)
+}
+fn muted_look_with_margin(stats:&[FrameStats],excluded:&[(usize,f64)],margin:usize)->Option<MutedLookEvidence>{
+    let usable=stats.iter().enumerate().filter(|(i,_)|usable_color_sample(stats,excluded,*i,margin)).map(|(_,f)|f).collect::<Vec<_>>();
     if usable.len()<12||usable.len()*2<stats.len(){return None;}
     let v=MutedLookEvidence{
         brightness:quantile(&usable.iter().map(|f|f.brightness).collect::<Vec<_>>(),0.5),
@@ -898,6 +901,30 @@ fn muted_look_evidence(stats:&[FrameStats],excluded:&[(usize,f64)],rate:f64)->Op
         usable_frames:usable.len()as u32,total_frames:stats.len()as u32,
     };
     v.valid(stats.len()).then_some(v)
+}
+/// Strongly corroborated all-abrupt fast cuts do not contain a gradual
+/// transition envelope. If the normal exclusion leaves too few samples,
+/// retain one sample's margin only for color, never motion or cut timing.
+/// Every measured shot must contribute at least two valid interior color
+/// samples and pass muted median/p75 checks; sub-sample inserts may still
+/// escape detection and this is not a guarantee about all video frames.
+fn fast_muted_look_fallback(stats:&[FrameStats],cuts:&[(usize,f64)],analysis:&TransitionAnalysis,cadence:&Cadence,duration:f64,rate:f64)->Option<MutedLookEvidence>{
+    let t=analysis.character.as_ref()?;
+    if rate<7.95||duration<5.||cadence.confidence<0.75||t.confidence<0.75||cuts.len()<6
+        ||t.abrupt_candidates as usize!=cuts.len()||cadence.cut_candidates as usize!=cuts.len()
+        ||t.fade_dip_candidates!=0||t.dissolve_candidates!=0||!analysis.motion_excluded.is_empty()||analysis.corrected.is_some()
+        ||!(0.65..=1.30).contains(&cadence.median_shot_seconds)||cadence.p75_shot_seconds>1.50
+        ||cadence.duration_fractions[0]+cadence.duration_fractions[1]<0.80{return None}
+    let mean=duration/(cuts.len()+1)as f64;
+    if (mean/cadence.median_shot_seconds-1.).abs()>0.25{return None}
+    let mut lo=0usize;
+    for hi in cuts.iter().map(|(i,_)|*i).chain(std::iter::once(stats.len())){
+        if hi<=lo||hi>stats.len(){return None}
+        let saturation=(lo..hi).filter(|&i|usable_color_sample(stats,cuts,i,1)).map(|i|stats[i].saturation).collect::<Vec<_>>();
+        if saturation.len()<2||quantile(&saturation,0.5)>0.16||quantile(&saturation,0.75)>0.22{return None}
+        lo=hi;
+    }
+    muted_look_with_margin(stats,cuts,1).filter(|m|m.strong())
 }
 fn analyze_pixels(data:&[u8],duration:f64,rate:f64,display_aspect:f64,audio:Option<(AudioStyle,Vec<f64>)>,cancel:&AtomicBool)->Result<ReferenceStyle,String>{
     stopped(cancel)?;
@@ -924,7 +951,7 @@ fn analyze_pixels(data:&[u8],duration:f64,rate:f64,display_aspect:f64,audio:Opti
     for &(lo,hi) in &analysis.motion_excluded{excluded.extend((lo..=hi).map(|i|(i,0.)));}
     if let Some((corrected,_))=&analysis.corrected{excluded.extend(corrected.iter().copied());}
     let motion=reference_motion(&stats,&excluded,rate,cancel)?;
-    let muted_look=muted_look_evidence(&stats,&excluded,rate);
+    let muted_look=muted_look_evidence(&stats,&excluded,rate).or_else(||fast_muted_look_fallback(&stats,&cuts,&analysis,&cadence,duration,rate));
     let look=look(&stats,&cuts,cancel)?;
     Ok(ReferenceStyle{duration_seconds:duration,display_aspect,landscape:display_aspect>1.,sampling_fps:rate,
         sample_count:frames.len(),cadence,transitions:analysis.character,look,muted_look,motion,raw_look:None,raw_look_sample_count:0,raw_look_sampled_seconds:None,audio:audio.map(|(a,_)|a),rhythm})
@@ -968,9 +995,13 @@ pub async fn analyze(root:&Path,reference:&Asset,raw:&Asset,cancel:&AtomicBool)-
 /// Measure only selected raw core intervals, at the reference's exact
 /// sampling lag and resolution. At most 24 × 8 frames, local only. The
 /// temporary per-shot aggregates are never written into the style profile.
-pub async fn raw_shot_samples(root:&Path,raw:&Asset,plan:&crate::footage::FootagePlan,fps:u32,cancel:&AtomicBool)->Result<Vec<Option<Vec<u8>>>,String>{
+pub struct RawShotEvidence{
+    pub color_samples:Vec<Option<Vec<u8>>>,
+    pub stable_motion:Vec<bool>,
+}
+pub async fn raw_shot_evidence(root:&Path,raw:&Asset,plan:&crate::footage::FootagePlan,fps:u32,cancel:&AtomicBool)->Result<RawShotEvidence,String>{
     stopped(cancel)?;
-    let mut result=vec![None;plan.shots.len()];
+    let mut result=RawShotEvidence{color_samples:vec![None;plan.shots.len()],stable_motion:vec![false;plan.shots.len()]};
     if ![24,25,30].contains(&fps)||plan.shots.is_empty()||plan.shots.len()>MAX_MOTION_SHOTS{return Ok(result);}
     let path=original_path(root,raw,MAX_ORIGINAL_SECONDS)?;
     let before=std::fs::metadata(&path).map_err(|_|"Raw footage unavailable")?;
@@ -999,9 +1030,13 @@ pub async fn raw_shot_samples(root:&Path,raw:&Asset,plan:&crate::footage::Footag
         };
         let pixels=data.chunks_exact(RGB).collect::<Vec<_>>();let stats=pixels.iter().map(|f|frame_stats(f)).collect::<Vec<_>>();
         let cuts=cut_candidates(&pixels,&stats,MOTION_RATE);
-        // A cut/flash inside a selected core is not a stable-motion window.
-        if !cuts.is_empty(){continue;}
-        result[i]=Some(data);
+        // A cut/flash inside a selected core is not a stable-motion
+        // window. Color uses actual original frames including any such
+        // transition: the grade solver checks worst clipping/extreme luma
+        // across every sampled frame and keeps a constant grade per clip.
+        // Never treat those samples as reliable camera-motion evidence.
+        result.stable_motion[i]=cuts.is_empty();
+        result.color_samples[i]=Some(data);
     }
     stopped(cancel)?;
     let after=std::fs::symlink_metadata(&path).map_err(|_|"Raw footage changed during motion analysis")?;
@@ -1009,6 +1044,15 @@ pub async fn raw_shot_samples(root:&Path,raw:&Asset,plan:&crate::footage::Footag
     Ok(result)
 }
 
+/// Preserve the previous stable-only sample contract for motion callers.
+pub async fn raw_shot_samples(root:&Path,raw:&Asset,plan:&crate::footage::FootagePlan,fps:u32,cancel:&AtomicBool)->Result<Vec<Option<Vec<u8>>>,String>{
+    let evidence=raw_shot_evidence(root,raw,plan,fps,cancel).await?;
+    Ok(evidence.color_samples.into_iter().zip(evidence.stable_motion).map(|(samples,stable)|if stable{samples}else{None}).collect())
+}
+pub fn motion_from_raw_evidence(evidence:&RawShotEvidence,cancel:&AtomicBool)->Result<Vec<Option<MotionAggregate>>,String>{
+    let stable=evidence.color_samples.iter().zip(&evidence.stable_motion).map(|(samples,&stable)|if stable{samples.clone()}else{None}).collect::<Vec<_>>();
+    motion_from_raw_samples(&stable,cancel)
+}
 pub fn motion_from_raw_samples(samples:&[Option<Vec<u8>>],cancel:&AtomicBool)->Result<Vec<Option<MotionAggregate>>,String>{
     let mut result=Vec::with_capacity(samples.len());
     for data in samples{
@@ -1054,6 +1098,53 @@ async fn sample_raw_look(root:&Path,raw:&Asset,cancel:&AtomicBool)->Result<(Look
 
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn dense_abrupt_muted_measurement_retains_coverage_only_when_all_shots_muted(){
+        let mut stats=(0..72).map(|i|FrameStats{hist:[[0.;16];3],gray:vec![],brightness:0.5,contrast:0.17,saturation:if i/8%2==0{0.03}else{0.10}}).collect::<Vec<_>>();
+        let cuts=(1..9).map(|i|(i*8,0.4)).collect::<Vec<_>>();
+        let c=cadence(&cuts,9.,8.);
+        let mut analysis=TransitionAnalysis{character:Some(TransitionCharacter{abrupt_candidates:8,fade_dip_candidates:0,dissolve_candidates:0,fractions:[1.,0.,0.],confidence:0.80}),corrected:None,motion_excluded:vec![]};
+        assert!(muted_look_evidence(&stats,&cuts,8.).is_none());
+        let good=fast_muted_look_fallback(&stats,&cuts,&analysis,&c,9.,8.).expect("fast all-muted evidence");
+        assert!(good.strong()&&good.usable_frames>=36);
+        for f in &mut stats[16..24]{f.saturation=0.35;}
+        assert!(fast_muted_look_fallback(&stats,&cuts,&analysis,&c,9.,8.).is_none(),"one colorful shot must not be hidden by global median");
+        for f in &mut stats[16..24]{f.saturation=0.04;f.brightness=0.99;}
+        assert!(fast_muted_look_fallback(&stats,&cuts,&analysis,&c,9.,8.).is_none(),"every shot needs usable support");
+        for f in &mut stats[16..24]{f.brightness=0.5;}
+        analysis.character.as_mut().unwrap().confidence=0.74;
+        assert!(fast_muted_look_fallback(&stats,&cuts,&analysis,&c,9.,8.).is_none());
+        analysis.character.as_mut().unwrap().confidence=0.80;analysis.motion_excluded.push((4,6));
+        assert!(fast_muted_look_fallback(&stats,&cuts,&analysis,&c,9.,8.).is_none());
+    }
+    #[tokio::test]
+    #[ignore="requires verified original real VP8 raw and independent dense CC0 reference"]
+    async fn actual_real_fast_muted_reference_fixture(){
+        let root=std::env::temp_dir().join(format!("eg-fast-muted-{}",uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(root.join("media")).unwrap();
+        struct Cleanup(std::path::PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(root.clone());
+        let raw_src=std::path::PathBuf::from(std::env::var("EG_REAL_NATIVE_ORIGINAL_RAW").unwrap());
+        let ref_src=std::path::PathBuf::from(std::env::var("EG_REAL_FAST_REFERENCE").unwrap());
+        let rawid="11111111111111111111111111111111";let refid="22222222222222222222222222222222";
+        let rawpath=format!("{rawid}.webm");let refpath=format!("{refid}.mp4");
+        std::fs::copy(raw_src,root.join("media").join(&rawpath)).unwrap();std::fs::copy(ref_src,root.join("media").join(&refpath)).unwrap();
+        let raw:crate::model::Asset=serde_json::from_value(serde_json::json!({"id":rawid,"name":"raw.webm","kind":"video","url":format!("/media/{rawpath}"),"duration":36.88})).unwrap();
+        let reference:crate::model::Asset=serde_json::from_value(serde_json::json!({"id":refid,"name":"fast.mp4","kind":"video","url":format!("/media/{refpath}"),"duration":9.533333})).unwrap();
+        let cancel=std::sync::atomic::AtomicBool::new(false);let profile=analyze(&root,&reference,&raw,&cancel).await.unwrap();
+        println!("ACTUAL FAST MUTED PROFILE {:?}",profile.muted_look);
+        assert!(profile.muted_look.as_ref().is_some_and(|m|m.strong()));
+        let cores=[(150,31),(196,39),(250,31),(296,39),(389,31),(495,31),(541,31),(628,31),(674,31),(778,31),(824,31),(870,31),(939,31),(985,31)];
+        let plan=crate::footage::FootagePlan{shots:cores.into_iter().map(|(source_in_frames,frames)|crate::footage::Shot{source_in_frames,frames,score:0.7}).collect(),source_frames:1106,sample_count:0,has_audio:false,duration_frames:450,display_aspect:16./9.,landscape:true};
+        let samples=raw_shot_evidence(&root,&raw,&plan,30,&cancel).await.unwrap();
+        println!("ACTUAL FAST RAW SAMPLE COVERAGE {:?}, stability {:?}",samples.color_samples.iter().map(|s|s.as_ref().map(|b|b.len())).collect::<Vec<_>>(),samples.stable_motion);
+        let motion=motion_from_raw_evidence(&samples,&cancel).unwrap();
+        assert!(motion.iter().zip(&samples.stable_motion).all(|(m,&stable)|stable||m.is_none()));
+        let grade=crate::reference_edit::calibrate_muted_grade(&profile,&samples.color_samples,&cancel);
+        println!("ACTUAL FAST GRADE {:?}",grade);
+        let result=grade.expect("actual color samples support safe grade");assert!(result.projected_saturation<result.old_saturation&&result.maximum_added_clipping<=0.005+1e-9);
+    }
+
     use super::*;
 
     fn texture_frames(n:usize,shift:usize)->Vec<u8>{

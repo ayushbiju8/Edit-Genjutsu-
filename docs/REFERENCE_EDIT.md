@@ -130,6 +130,26 @@ shot-count contract. The Cut worker reports preferred, canonical and
 selected counts; a reference analysis alone is not a guarantee of a
 particular shot count.
 
+### Dense abrupt-reference muted color support
+
+When the normal exclusion around transition samples leaves too little
+usable color evidence, a strongly corroborated fast all-abrupt reference
+may evaluate color with only one adjacent sample excluded. This is not
+used for motion, cadence or mixed/gradual references. Every detected
+shot must have at least two valid interior samples and satisfy muted
+median and p75 saturation limits; the global muted-evidence thresholds
+and half-sample coverage gate still apply. Very brief inserts below the
+sampling resolution may be missed.
+
+The raw-clip sampler now distinguishes actual color frames from stable
+motion frames. A source clip containing an internal cut or fade can
+supply all of its actual sampled colors, but that window is not evidence
+of stable motion. The constant per-clip grade is accepted only after
+comparing each measured raw frame to its own candidate-grade result
+for additional clipping, extreme luma and retained contrast. This avoids
+a preclipped flash in one frame concealing clipping in another. It is a
+sampled safety guard, not a guarantee for every unsampled source frame.
+
 ### Corroborated fast-cadence alternative
 
 For strongly evidenced (~0.75 or higher on both heuristic cadence and

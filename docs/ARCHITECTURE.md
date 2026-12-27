@@ -407,3 +407,17 @@ video effects and matte, verifies dimensions, then revokes the Blob URL.
 Preview proxy assets are never consulted. Output audio and timeline
 timing are unchanged. Native and browser RGB conversion may differ; this
 pilot deliberately avoids switching an eligible asset's decoder mid-export.
+
+
+## v0.36 — muted color evidence for dense abrupt cuts
+
+When normal reference color exclusion leaves insufficient coverage,
+strong repeated abrupt-only short-shot evidence can use a narrower
+color-only margin. Per-detected-shot muted median/p75 and minimum
+interior coverage, global muted aggregate, and unchanged gradual/mixed
+abstention guard the fallback. Raw sampled color evidence is independent
+from the stable-motion eligibility mask. Paired same-frame clipping,
+extreme luma and contrast preservation replace independent extrema
+comparison, so already clipped raw frames cannot mask a newly clipped
+different frame. The constant per-clip grade, raw timing, source audio,
+motion and strict original decoder contracts remain unchanged.

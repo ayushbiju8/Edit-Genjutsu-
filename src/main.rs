@@ -1973,11 +1973,11 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     let want_muted=!reference_muted_grade_disabled(&g.brief)&&profile.muted_look.as_ref().is_some_and(|m|m.strong());
     let (raw_motion,grade_override)=if want_motion||want_muted{
         job_event(a,"Motion","editing","Measuring bounded selected raw-shot windows locally").await;
-        let samples=reference_style::raw_shot_samples(&a.root,&raw,&plan,fps,&a.cancel).await?;
-        let motions=if want_motion{reference_style::motion_from_raw_samples(&samples,&a.cancel)?}else{vec![]};
+        let samples=reference_style::raw_shot_evidence(&a.root,&raw,&plan,fps,&a.cancel).await?;
+        let motions=if want_motion{reference_style::motion_from_raw_evidence(&samples,&a.cancel)?}else{vec![]};
         let muted=if want_muted{
             let copy=profile.clone();let cancel=a.cancel.clone();
-            tokio::task::spawn_blocking(move||reference_edit::calibrate_muted_grade(&copy,&samples,&cancel))
+            tokio::task::spawn_blocking(move||reference_edit::calibrate_muted_grade(&copy,&samples.color_samples,&cancel))
                 .await.map_err(|_|"Muted color analysis worker failed")?
         }else{None};
         if a.cancel.load(Ordering::SeqCst){return Err("Edit cancelled; previous project preserved".into());}
