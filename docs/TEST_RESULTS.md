@@ -261,3 +261,22 @@ Original-audio mix correlations were 0.999952 and 0.999933; synthetic
 reference-only tone power ratios were about 2e−9. This verifies a native
 difference driven by measured transition character rather than cadence
 alone. It does not demonstrate exact arbitrary reference reproduction.
+
+## v0.24 development — corroborated gradual-boundary correction
+
+A previous actual four-shot synthetic reference exposed a weak final
+moving dissolve for which the conservative cadence stage left multiple
+cut-like sample firings. An additional narrowly constrained correction
+requires a corroborating shifted-endpoint blend hypothesis, at least two
+existing sample firings inside the accepted envelope, and no independently
+supported hard cut inside it. It does not insert a cut in the absence of
+duplicate evidence or remove firings outside that envelope. In the exact
+original diagnostic the prior six estimated boundaries became three
+(the known interior count); median estimated intervals changed from
+2.625 to 3.219 seconds (nominal ~3.25s), while measured transition character
+remained three dissolves with heuristic confidence .621. Independent prior
+hard/dissolve/dip/edge-fade/pan-flash behavior remained unchanged. A short
+global exposure gradient still had weak abrupt evidence and no pacing
+target; adjacent genuine blend and hard cut remained distinct. This is
+bounded synthetic regression evidence, not real-world accuracy. Full
+integrated native/package QA is required before release.

@@ -406,6 +406,7 @@ struct GradualCandidate{
     // Temporary sampled boundary estimate only. Opening/closing fades have
     // no interior scene boundary; this field is never serialized.
     boundary:Option<usize>,
+    corroborated:bool,
 }
 fn overlaps_candidate(a:GradualCandidate,b:GradualCandidate)->bool{
     !(a.hi.saturating_add(1)<b.lo||b.hi.saturating_add(1)<a.lo)
@@ -456,7 +457,7 @@ fn fade_candidates(coarse:&[Coarse],stats:&[FrameStats],polarity:&[i8],rate:f64)
                 let Some(middle)=ramp(stats,content,edge,p)else{continue};
                 if middle<2{continue;}
                 let q=0.65+0.25*(middle as f64/4.).min(1.);
-                let c=GradualCandidate{lo:content.min(edge),hi:content.max(edge),quality:q,kind:GradualKind::FadeDip,boundary:None};
+                let c=GradualCandidate{lo:content.min(edge),hi:content.max(edge),quality:q,kind:GradualKind::FadeDip,boundary:None,corroborated:false};
                 if best.is_none_or(|b|q>b.quality){best=Some(c);}
             }
         }else if hi-lo+1<=max_neutral{
@@ -473,7 +474,7 @@ fn fade_candidates(coarse:&[Coarse],stats:&[FrameStats],polarity:&[i8],rate:f64)
                     if d<0.18||h<0.18{continue;}
                     let q=(d/0.35).min(1.)*(h/0.3).min(1.)*((left+right) as f64/4.).min(1.);
                     if q<0.50{continue;}
-                    let c=GradualCandidate{lo:s,hi:e,quality:q,kind:GradualKind::FadeDip,boundary:Some((lo+hi+1)/2)};
+                    let c=GradualCandidate{lo:s,hi:e,quality:q,kind:GradualKind::FadeDip,boundary:Some((lo+hi+1)/2),corroborated:false};
                     if best.is_none_or(|b|q>b.quality||q==b.quality&&e-s<b.hi-b.lo){best=Some(c);}
                 }
             }
@@ -525,6 +526,20 @@ fn coherent_motion(stats:&[FrameStats],c:GradualCandidate)->bool{
     }
     coherent>=2
 }
+/// A second fit with shifted *both* endpoints can corroborate a marginal
+/// accepted blend. It must independently meet all existing blend-quality
+/// tests, lead to essentially the same crossing, and cover much of the
+/// same envelope. Overlapping fits are corroboration, not independent
+/// statistical samples or a reason to relax the primary quality gate.
+fn corroborates(a:GradualCandidate,b:GradualCandidate)->bool{
+    if a.kind!=GradualKind::Dissolve||b.kind!=GradualKind::Dissolve
+        ||a.quality<0.60||b.quality<0.60||a.lo==b.lo||a.hi==b.hi{return false;}
+    let (Some(x),Some(y))=(a.boundary,b.boundary)else{return false;};
+    let overlap=a.hi.min(b.hi).saturating_sub(a.lo.max(b.lo));
+    let shorter=(a.hi-a.lo).min(b.hi-b.lo);
+    x.abs_diff(y)<=1&&a.lo.abs_diff(b.lo)<=2&&a.hi.abs_diff(b.hi)<=2
+        &&overlap*4>=shorter*3
+}
 /// Temporary cadence correction. Only repeated, reliable aggregate visual
 /// evidence and individually strong gradual hypotheses can alter the old
 /// cut-detector result. Positions exist solely in this local computation;
@@ -534,20 +549,31 @@ struct TransitionAnalysis{
     corrected:Option<(Vec<(usize,f64)>,f64)>,
 }
 fn correct_cadence(
-    cuts:&[(usize,f64)],gradual:&[GradualCandidate],hard:&[usize],
+    cuts:&[(usize,f64)],gradual:&[GradualCandidate],hard:&[usize],isolated:&[usize],
     character:&TransitionCharacter,rate:f64
 )->Option<(Vec<(usize,f64)>,f64)>{
     if character.confidence<0.45{return None;}
     let radius=(rate*0.25).round().clamp(1.,2.) as usize;
     let mut boundaries=cuts.to_vec();let mut inserted=Vec::new();let mut changed=false;
     for &c in gradual{
-        if c.quality<0.65{continue;}
+        let usual=c.quality>=0.65;
+        let inside=|i:usize|i>=c.lo&&i<=c.hi;
+        // Marginal but corroborated blends may only consolidate *multiple
+        // existing* nearby ambiguous firings, never add a new scene cut or
+        // remove a separately supported isolated jump. No surrounding
+        // radius removal on this narrower path.
+        let duplicate_only=!usual&&c.kind==GradualKind::Dissolve&&c.quality>=0.60
+            &&c.corroborated&&c.boundary.is_some()
+            &&boundaries.iter().filter(|(i,_)|inside(*i)).count()>=2
+            &&!isolated.iter().any(|&i|inside(i));
+        if !usual&&!duplicate_only{continue;}
         let before=boundaries.len();
         // A gradual sequence often fires the abrupt detector at several
         // adjacent samples. Remove those inside the envelope and adjacent
         // weak firings. Preserve a separately supported abrupt cut outside
         // that envelope, even if close to the gradual boundary.
         boundaries.retain(|&(i,_)|{
+            if duplicate_only{return !inside(i);}
             let nearby=i>=c.lo.saturating_sub(radius)&&i<=c.hi.saturating_add(radius);
             let independently_hard=hard.contains(&i)&&!contains_boundary(c,i);
             !nearby||independently_hard
@@ -590,7 +616,7 @@ fn transition_character(frames:&[&[u8]],stats:&[FrameStats],cuts:&[(usize,f64)],
     for s in 1..frames.len().saturating_sub(min_span+1){
         stopped(cancel)?;
         for e in s+min_span..=(s+max_span).min(frames.len()-2){
-            let c=GradualCandidate{lo:s,hi:e,quality:0.,kind:GradualKind::Dissolve,boundary:None};
+            let c=GradualCandidate{lo:s,hi:e,quality:0.,kind:GradualKind::Dissolve,boundary:None,corroborated:false};
             if unique.iter().any(|&b|overlaps_candidate(c,b)){continue;}
             if let Some((q,index))=blend_quality(&coarse,stats,&polarity,s,e){if q>=0.46{blends.push(GradualCandidate{quality:q,boundary:Some(index),..c});}}
         }
@@ -598,21 +624,35 @@ fn transition_character(frames:&[&[u8]],stats:&[FrameStats],cuts:&[(usize,f64)],
     blends.sort_by(|a,b|b.quality.total_cmp(&a.quality).then(a.lo.cmp(&b.lo)));
     // Bound optional translation checks even on extremely repetitive inputs.
     let mut checks=0usize;let check_limit=frames.len().min(128);
-    for c in blends{
+    for &c in &blends{
         stopped(cancel)?;
         if unique.iter().any(|&b|overlaps_candidate(c,b)){continue;}
         if checks>=check_limit{break;}
         checks+=1;
         if !coherent_motion(stats,c){unique.push(c);}
     }
+    // Keep the original classification and its score. Corroboration is
+    // only a temporary condition for the duplicate-consolidation path;
+    // it never changes the published transition fraction or confidence.
+    for c in &mut unique{
+        stopped(cancel)?;
+        if c.quality>=0.65||c.quality<0.60||c.kind!=GradualKind::Dissolve
+            ||cuts.iter().filter(|(i,_)|*i>=c.lo&&*i<=c.hi).count()<2{continue;}
+        for &other in &blends{
+            if !corroborates(*c,other){continue;}
+            if checks>=check_limit{break;}
+            checks+=1;
+            if !coherent_motion(stats,other){c.corroborated=true;break;}
+        }
+    }
     let mut counts=[0u32;3];let mut evidence=Vec::new();
     for c in &unique{
         let index=if c.kind==GradualKind::FadeDip{1}else{2};counts[index]+=1;evidence.push(c.quality);
     }
-    let runs=neutral_runs(&polarity);let mut hard=Vec::new();
+    let runs=neutral_runs(&polarity);let mut hard=Vec::new();let mut isolated=Vec::new();
     for &(i,score) in cuts{
         stopped(cancel)?;
-        if unique.iter().any(|&c|contains_boundary(c,i))||i<2||i+1>=frames.len(){continue;}
+        if i<2||i+1>=frames.len(){continue;}
         // A brief neutral excursion with a return is ambiguous (flash or
         // very short insert), not sufficient evidence of hard-cut style.
         if runs.iter().any(|&(lo,hi,_)|hi-lo+1<=(rate*0.30).round().max(1.) as usize
@@ -620,6 +660,8 @@ fn transition_character(frames:&[&[u8]],stats:&[FrameStats],cuts:&[(usize,f64)],
         let before=difference(frames[i-2],frames[i-1],&stats[i-2],&stats[i-1]).score;
         let after=difference(frames[i],frames[i+1],&stats[i],&stats[i+1]).score;
         if score<0.155_f64.max(1.35*before.max(after)){continue;}
+        isolated.push(i);
+        if unique.iter().any(|&c|contains_boundary(c,i)){continue;}
         counts[0]+=1;hard.push(i);evidence.push((score/0.38).clamp(0.45,1.));
     }
     let total=counts.iter().sum::<u32>();
@@ -628,7 +670,7 @@ fn transition_character(frames:&[&[u8]],stats:&[FrameStats],cuts:&[(usize,f64)],
     let confidence=((0.30+0.17*(total.min(4)-1) as f64)*(rate/8.).clamp(0.5,1.)*(0.90+0.10*quality)).clamp(0.,0.85);
     let character=TransitionCharacter{abrupt_candidates:counts[0],fade_dip_candidates:counts[1],dissolve_candidates:counts[2],
         fractions:counts.map(|n|n as f64/total as f64),confidence};
-    let corrected=correct_cadence(cuts,&unique,&hard,&character,rate);
+    let corrected=correct_cadence(cuts,&unique,&hard,&isolated,&character,rate);
     Ok(TransitionAnalysis{character:Some(character),corrected})
 }
 fn cadence(cuts:&[(usize,f64)],duration:f64,rate:f64)->Cadence{
@@ -844,12 +886,20 @@ mod tests{
                 "-vf","crop=w=192:h=108:x='min(192,t*24)':y=0,drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='between(t,3.0,3.09)'"]);},
             "edge_fades"=>{cmd.args(["-f","lavfi","-i","testsrc2=size=192x108:rate=24:duration=6",
                 "-vf","fade=t=in:st=0:d=1,fade=t=out:st=5:d=1"]);},
+            "short_gradient"=>{cmd.args(["-f","lavfi","-i","testsrc2=size=192x108:rate=24:duration=8",
+                "-vf","eq=brightness='if(between(t,3,3.5),0.12*(t-3)/0.5,if(between(t,3.5,4),0.12*(4-t)/0.5,0))':eval=frame"]);},
+            "adjacent_hard"=>{
+                for duration in ["4","1.5","3"]{cmd.args(["-f","lavfi","-i",&format!("testsrc2=size=192x108:rate=24:duration={duration}")]);}
+                cmd.args(["-filter_complex_threads","1","-filter_complex",
+                    "[0:v]hue=h=0:s=1,setsar=1[a];[1:v]hue=h=120:s=1,hflip,setsar=1[b];[2:v]hue=h=240:s=1,vflip,setsar=1[c];[a][b]xfade=transition=fade:duration=1:offset=3[ab];[ab][c]concat=n=2:v=1:a=0[v]","-map","[v]"]);
+            },
             _=>{
-                for _ in 0..3{cmd.args(["-f","lavfi","-i","testsrc2=size=192x108:rate=24:duration=4"]);}
+                for _ in 0..if kind=="four_dissolves"{4}else{3}{cmd.args(["-f","lavfi","-i","testsrc2=size=192x108:rate=24:duration=4"]);}
                 let transition:String=match kind{
                     "hard"=>"[a][b][c]concat=n=3:v=1:a=0[v]".into(),
                     "dissolve"=>"[a][b]xfade=transition=fade:duration=1:offset=3[ab];[ab][c]xfade=transition=fade:duration=1:offset=6[v]".into(),
                     "dip"=>"[a][b]xfade=transition=fadeblack:duration=1:offset=3[ab];[ab][c]xfade=transition=fadeblack:duration=1:offset=6[v]".into(),
+                    "four_dissolves"=>"[3:v]hue=h=60:s=1,hflip,vflip,setsar=1[d];[a][b]xfade=transition=fade:duration=1:offset=3[ab];[ab][c]xfade=transition=fade:duration=1:offset=6[abc];[abc][d]xfade=transition=fade:duration=1:offset=9[v]".into(),
                     _=>panic!("Unknown original synthetic fixture"),
                 };
                 let filters=format!("[0:v]hue=h=0:s=1,setsar=1[a];[1:v]hue=h=120:s=1,hflip,setsar=1[b];[2:v]hue=h=240:s=1,vflip,setsar=1[c];{transition}");
@@ -862,19 +912,36 @@ mod tests{
     fn only_reliable_gradual_evidence_collapses_cadence_and_preserves_hard(){
         let cuts=vec![(2,0.2),(10,0.2),(11,0.3),(14,0.2),(17,0.5),(30,0.5)];
         let gradual=[
-            GradualCandidate{lo:0,hi:5,quality:0.9,kind:GradualKind::FadeDip,boundary:None},
-            GradualCandidate{lo:9,hi:15,quality:0.8,kind:GradualKind::Dissolve,boundary:Some(12)},
+            GradualCandidate{lo:0,hi:5,quality:0.9,kind:GradualKind::FadeDip,boundary:None,corroborated:false},
+            GradualCandidate{lo:9,hi:15,quality:0.8,kind:GradualKind::Dissolve,boundary:Some(12),corroborated:false},
         ];
         let mut character=TransitionCharacter{abrupt_candidates:2,fade_dip_candidates:1,dissolve_candidates:1,fractions:[0.5,0.25,0.25],confidence:0.3};
         // Low-confidence character returns exact old cadence, no correction.
-        assert!(correct_cadence(&cuts,&gradual,&[17,30],&character,8.).is_none());
+        assert!(correct_cadence(&cuts,&gradual,&[17,30],&[17,30],&character,8.).is_none());
         character.confidence=0.7;
-        let (adjusted,cap)=correct_cadence(&cuts,&gradual,&[17,30],&character,8.).unwrap();
+        let (adjusted,cap)=correct_cadence(&cuts,&gradual,&[17,30],&[17,30],&character,8.).unwrap();
         assert_eq!(adjusted.iter().map(|c|c.0).collect::<Vec<_>>(),vec![12,17,30]);
         assert_eq!(cap,0.7);
-        assert!(correct_cadence(&[],&[GradualCandidate{quality:0.7,..gradual[1]}],&[],&character,8.).is_none());
-        let (added,_)=correct_cadence(&[],&[gradual[1]],&[],&character,8.).unwrap();
+        assert!(correct_cadence(&[],&[GradualCandidate{quality:0.7,..gradual[1]}],&[],&[],&character,8.).is_none());
+        let (added,_)=correct_cadence(&[],&[gradual[1]],&[],&[],&character,8.).unwrap();
         assert_eq!(added.len(),1);assert_eq!(added[0].0,12);
+    }
+    #[test]
+    fn corroborated_marginal_blend_only_consolidates_multiple_nonisolated_firings(){
+        let c=GradualCandidate{lo:9,hi:15,quality:0.635,kind:GradualKind::Dissolve,boundary:Some(12),corroborated:true};
+        let alt=GradualCandidate{lo:8,hi:16,quality:0.629,boundary:Some(12),..c};
+        assert!(corroborates(c,alt));
+        assert!(!corroborates(c,GradualCandidate{lo:9,..alt})); // same endpoint is insufficient
+        assert!(!corroborates(c,GradualCandidate{boundary:Some(14),..alt})); // inconsistent crossing
+        let ch=TransitionCharacter{abrupt_candidates:2,fade_dip_candidates:0,dissolve_candidates:1,
+            fractions:[2./3.,0.,1./3.],confidence:0.7};
+        let cuts=vec![(8,0.55),(10,0.18),(12,0.17),(14,0.16),(16,0.55)];
+        let (fixed,_)=correct_cadence(&cuts,&[c],&[8,16],&[8,16],&ch,8.).unwrap();
+        assert_eq!(fixed.iter().map(|v|v.0).collect::<Vec<_>>(),vec![8,12,16]);
+        assert!(correct_cadence(&cuts,&[GradualCandidate{corroborated:false,..c}],&[8,16],&[8,16],&ch,8.).is_none());
+        assert!(correct_cadence(&cuts,&[c],&[8,16],&[8,12,16],&ch,8.).is_none());
+        assert!(correct_cadence(&[(12,0.18)],&[c],&[],&[],&ch,8.).is_none());
+        assert!(correct_cadence(&[],&[c],&[],&[],&ch,8.).is_none());
     }
     #[tokio::test]
     async fn actual_hard_fade_dip_moving_dissolve_and_pan_flash_character(){
@@ -886,10 +953,13 @@ mod tests{
         // copyrighted examples or user media. Same source content, separate
         // actual transition operators; no fixture timestamps reach profile.
         for (kind,duration,expected) in [
-            ("hard",12.,Some((2,0,0,TransitionPreference::Abrupt))),
-            ("dissolve",10.,Some((0,0,2,TransitionPreference::Gradual))),
-            ("dip",10.,Some((0,2,0,TransitionPreference::Gradual))),
-            ("edge_fades",6.,Some((0,2,0,TransitionPreference::Gradual))),
+            ("hard",12.,Some((2,0,0,Some(TransitionPreference::Abrupt)))),
+            ("dissolve",10.,Some((0,0,2,Some(TransitionPreference::Gradual)))),
+            ("dip",10.,Some((0,2,0,Some(TransitionPreference::Gradual)))),
+            ("four_dissolves",13.,Some((0,0,3,Some(TransitionPreference::Gradual)))),
+            ("short_gradient",8.,Some((2,0,0,Some(TransitionPreference::Abrupt)))),
+            ("adjacent_hard",7.5,Some((1,0,1,None))),
+            ("edge_fades",6.,Some((0,2,0,Some(TransitionPreference::Gradual)))),
             ("pan_flash",8.,None),
         ]{
             let path=root.join(format!("{kind}.mp4"));encode_fixture(&path,kind);
@@ -904,14 +974,17 @@ mod tests{
                 "hard"=>{assert_eq!(profile.cadence.cut_candidates,2);assert!((profile.cadence.median_shot_seconds-4.).abs()<0.20);},
                 "dissolve"=>{assert_eq!(profile.cadence.cut_candidates,2);assert!((profile.cadence.median_shot_seconds-3.5).abs()<0.30);assert!(old_count>2);},
                 "dip"=>{assert_eq!(profile.cadence.cut_candidates,2);assert!((profile.cadence.median_shot_seconds-3.5).abs()<0.45);assert!(old_count>2);},
+                "four_dissolves"=>{assert_eq!(profile.cadence.cut_candidates,3);assert!((profile.cadence.median_shot_seconds-3.25).abs()<0.30);assert!(old_count>3);},
                 "edge_fades"=>{assert_eq!(profile.cadence.cut_candidates,0);assert_eq!(profile.cadence.median_shot_seconds,6.);assert_eq!(profile.cadence.confidence,0.);assert!(profile.target_shot_seconds().is_none());},
                 "pan_flash"=>{assert_eq!(profile.cadence.cut_candidates as usize,old_count);assert!(profile.target_shot_seconds().is_none());},
+                "short_gradient"=>{assert_eq!(profile.cadence.cut_candidates as usize,old_count);assert!(profile.target_shot_seconds().is_none());},
+                "adjacent_hard"=>{assert_eq!(profile.cadence.cut_candidates,2);},
                 _=>unreachable!(),
             }
             if let Some((hard,fade,dissolve,preference))=expected{
                 let t=profile.transitions.as_ref().unwrap_or_else(||panic!("No transition evidence for {kind}"));
                 assert_eq!((t.abrupt_candidates,t.fade_dip_candidates,t.dissolve_candidates),(hard,fade,dissolve),"{kind}");
-                assert_eq!(t.preference(),Some(preference),"{kind} confidence {}",t.confidence);
+                assert_eq!(t.preference(),preference,"{kind} confidence {}",t.confidence);
             }else{assert!(profile.transitions.is_none(),"Unexpected transition evidence for {kind}");}
             let encoded=serde_json::to_string(&profile).unwrap();
             assert!(!encoded.contains("timestamps")&&!encoded.contains("boundaries")&&!encoded.contains("pixels")&&!encoded.contains("source_in"));
