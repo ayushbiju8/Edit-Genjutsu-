@@ -424,6 +424,9 @@ async fn synthesis(
         .current_dir(scratch)
         .env("TMPDIR", scratch)
         .env_remove("EG_ELEVENLABS_API_KEY")
+        // ONNX Runtime 1DS opt-out must precede initialization. A
+        // later Python API toggle can miss the initial telemetry event.
+        .env("ORT_DISABLE_TELEMETRY", "1")
         .env("HF_HUB_OFFLINE", "1")
         .env("TRANSFORMERS_OFFLINE", "1")
         .env("OMP_NUM_THREADS", "2")

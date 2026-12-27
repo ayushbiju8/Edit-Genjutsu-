@@ -174,7 +174,7 @@ pub async fn infer(path:&Path,duration:f64,cancel:&AtomicBool)->Result<Result<In
     for key in ["PATH","LD_LIBRARY_PATH","LANG","LC_ALL","SystemRoot"]{
         if let Some(value)=std::env::var_os(key){cmd.env(key,value);}
     }
-    cmd.env("OMP_NUM_THREADS","2").env("TF_CPP_MIN_LOG_LEVEL","2");
+    cmd.env("ORT_DISABLE_TELEMETRY","1").env("OMP_NUM_THREADS","2").env("TF_CPP_MIN_LOG_LEVEL","2");
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
     let task=async{
         let mut child=cmd.spawn().map_err(|_|"helper could not start")?;

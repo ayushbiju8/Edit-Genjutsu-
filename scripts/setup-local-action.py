@@ -95,7 +95,7 @@ def installed():
 
 def clean_env():
     env={k:v for k,v in os.environ.items() if not k.startswith('PIP_') and k not in ('PYTHONPATH','PYTHONHOME','PYTHONSTARTUP')}
-    env.update(PIP_CONFIG_FILE=os.devnull,PIP_DISABLE_PIP_VERSION_CHECK='1',PIP_NO_CACHE_DIR='1',PYTHONNOUSERSITE='1')
+    env.update(PIP_CONFIG_FILE=os.devnull,PIP_DISABLE_PIP_VERSION_CHECK='1',PIP_NO_CACHE_DIR='1',PYTHONNOUSERSITE='1',ORT_DISABLE_TELEMETRY='1')
     return env
 
 def command(argv,**kw):
@@ -151,7 +151,7 @@ def setup(wheel_dir,download):
             # model download, web service, or inference on personal data.
             if BACKEND=='clip':
                 command([python,'-I','-c',
-                         'import onnxruntime as ort; from tokenizers import Tokenizer; import sys; '
+                         'import onnxruntime as ort; ort.disable_telemetry_events(); from tokenizers import Tokenizer; import sys; '
                          's=ort.SessionOptions(); s.intra_op_num_threads=2; s.inter_op_num_threads=1; '
                          'm=ort.InferenceSession(sys.argv[1],sess_options=s,providers=["CPUExecutionProvider"]); '
                          'assert {x.name for x in m.get_inputs()}=={"input_ids","attention_mask","pixel_values"}; '

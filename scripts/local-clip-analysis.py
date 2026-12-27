@@ -4,6 +4,9 @@ This is still-image/text resemblance across sampled footage, NOT temporal action
 recognition, proof of events, identity recognition, or an aesthetic score.
 """
 import argparse,hashlib,json,math,pathlib,stat,subprocess,sys,time
+import os
+# Set before importing ONNX Runtime, also for direct offline helper use.
+os.environ["ORT_DISABLE_TELEMETRY"]="1"
 
 MODEL_ID="tinyclip-vit8m-16-text3m-yfcc15m-int8-v1"
 MODEL_SHA="10921310ddef06557ec1598d1260470a0a4db53f70ffe0deb60b946dcad6d27a"
@@ -113,6 +116,7 @@ class Clip:
  def __init__(self,model,tokenizer):
   import numpy as np
   import onnxruntime as ort
+  ort.disable_telemetry_events()
   from tokenizers import Tokenizer
   self.np=np
   opt=ort.SessionOptions();opt.intra_op_num_threads=2;opt.inter_op_num_threads=1
