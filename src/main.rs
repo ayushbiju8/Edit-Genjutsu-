@@ -14,6 +14,7 @@ mod research_comparison;
 mod topic_research;
 mod reference_style;
 mod reference_edit;
+mod shortform;
 mod footage_audio;
 mod semantic;
 mod skill_library;
@@ -723,6 +724,12 @@ struct Generate {
     preserve_original_audio: bool,
     #[serde(default)]
     reference_soft_backdrop: bool,
+    #[serde(default)]
+    reference_short_form: bool,
+    #[serde(default)]
+    reference_hook: Option<String>,
+    #[serde(default)]
+    reference_fill_crop: bool,
 }
 fn preserve_audio_default()->bool{true}
 
@@ -820,6 +827,10 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
             ||g.share_asset_labels||g.audio_roles.is_some()||!skills.is_empty(){
             return Err(err("Reference Edit is local-only. Confirm reference permission, choose distinct original videos, and do not use external or separate audio/visual scope."));
         }
+        if g.reference_fill_crop&&(!g.reference_short_form||g.reference_soft_backdrop){return Err(err("Full-frame crop is optional short-form polish, not a soft backdrop."));}
+        if g.reference_hook.as_ref().is_some_and(|t|!g.reference_short_form||t.chars().count()>48||t.chars().any(char::is_control)){
+            return Err(err("Short-form hook requires the optional polish mode and up to 48 characters."));
+        }
         let ref_id=g.reference_asset_id.as_deref().ok_or_else(||err("Choose a local reference video"))?;
         let raw_id=g.footage_asset_id.as_deref().ok_or_else(||err("Choose raw footage distinct from the reference"))?;
         let reference=i.p.assets.iter().find(|x|x.id==ref_id).cloned().ok_or_else(||err("Reference video not found"))?;
@@ -827,7 +838,7 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
         reference_style::validate_assets(&a.root,&reference,&raw).map_err(err)?;
         Some((reference,raw))
     }else{
-        if g.reference_asset_id.is_some()||g.reference_authorized||g.reference_soft_backdrop{return Err(err("Reference options require Reference Edit theme"));}
+        if g.reference_asset_id.is_some()||g.reference_authorized||g.reference_soft_backdrop||g.reference_short_form||g.reference_hook.is_some()||g.reference_fill_crop{return Err(err("Reference options require Reference Edit theme"));}
         None
     };
     let footage = if reference_pair.is_some()||data_plan.is_some()||comparison_plan.is_some(){None}else{highlight_source(&i.p.assets, &g).map_err(err)?};
@@ -1890,13 +1901,16 @@ fn compose_reference_with_analysis(
         c.effects.brightness=adjustment.brightness;
         c.effects.contrast=adjustment.contrast;
         c.effects.saturation=adjustment.saturation;
-        c.effects.fit="contain".into();
+        c.effects.fit=if g.reference_fill_crop{"cover"}else{"contain"}.into();
         c.effects.ambient=g.reference_soft_backdrop;
+        // Explicit fill can crop content; never silently apply it. Contained
+        // motion model is not reused on a cropped clip.
+
         // Same lag, same spatial resolution; only a reliably stable core
         // receives a bounded contained push. Legacy/incomplete diagnostics
         // never justify animation. Neither incoming nor outgoing dissolve
         // overlap changes scale. No crop, retiming or source replacement.
-        if !reference_motion_disabled(&g.brief)&&raw_motion.len()==plan.shots.len(){
+        if !g.reference_fill_crop&&!reference_motion_disabled(&g.brief)&&raw_motion.len()==plan.shots.len(){
             let core=plan.shots[k].frames;
             let incoming=handles[k];
             let outgoing=handles.get(k+1).copied().unwrap_or(0);
@@ -1956,7 +1970,7 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     let rhythm_strength=reference_rhythm_strength(&profile,&g.brief,g.preserve_original_audio);
     let fast_abrupt_target=if rhythm_strength==0.&&!reference_edit::fast_cadence_opt_out(&g.brief){reference_edit::corroborated_fast_cadence(&profile)}else{None};
     let (plan,report,rhythm)=footage::analyze_with_style_and_rhythm(&a.root,&raw,fps,want,&g.brief,&a.cancel,
-        target,profile.cadence.confidence,profile.cadence.duration_fractions,rhythm_strength,fast_abrupt_target).await?;
+        target,profile.cadence.confidence,profile.cadence.duration_fractions,rhythm_strength,fast_abrupt_target,g.reference_short_form).await?;
     if plan.duration_frames<requested{
         job_event(a,"Director","planning",&format!("Requested {:.2}s; verified original footage supplies {:.2}s. Keeping available frames without repetition or retiming.",requested as f64/fps as f64,plan.duration_frames as f64/fps as f64)).await;
     }else if plan.duration_frames>plan.source_frames.saturating_mul(3).saturating_div(4){
@@ -2003,8 +2017,19 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
         job_event(a,"Sound","editing","Extracting only raw original audio locally, reference audio remains analysis-only").await;
         Some(footage_audio::extract(&a.root,&raw,&a.cancel).await?.ok_or("Raw original audio could not be recovered")?)
     }else{None};
+    let accents=if g.reference_short_form&&shortform::sound_enabled(&g.brief)&&!a.cancel.load(Ordering::SeqCst){
+        match shortform::create_audio(&a.root){
+            Ok(asset)=>Some(asset),
+            Err(e)=>{if let Some(asset)=original.as_ref(){footage_audio::cleanup(&a.root,asset);}return Err(e);}
+        }
+    }else{None};
     let result=async{
-        let next=compose_reference_with_analysis(&snapshot,&g,&raw,&reference,&plan,&profile,original.as_ref(),&raw_motion,grade_override.as_deref())?;
+        let mut next=compose_reference_with_analysis(&snapshot,&g,&raw,&reference,&plan,&profile,original.as_ref(),&raw_motion,grade_override.as_deref())?;
+        let polish=if g.reference_short_form{
+            let hook=shortform::hook_text(g.reference_hook.as_deref(),&g.brief);
+            shortform::apply(&mut next,&plan,hook.as_deref(),accents.as_ref(),original.is_some())
+        }else{shortform::PolishReport::default()};
+        next.validate()?;
         let mut i=a.inner.lock().await;
         if a.cancel.load(Ordering::SeqCst)||i.p.revision!=snapshot.revision{
             return Err("Edit cancelled or timeline changed; previous project preserved".into());
@@ -2018,21 +2043,22 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
                 "Scenes"=>("Director","Placed native raw-source scene timed by aggregate reference style"),
                 "Media"=>("Cut","Placed non-overlapping original raw footage interval with native grade"),
                 "Voice"=>("Sound","Placed synchronized original raw-source audio"),
+                "SFX"=>("Sound","Placed original locally synthesized cut accent"),
                 _=>("Motion","Placed editable native effect"),
             };
             event(&mut i,worker,"committed",msg,Some(c));
         }
-        event(&mut i,"Assets","done","Reference measured locally; all timeline media comes from raw source",None);
+        event(&mut i,"Assets","done",if g.reference_short_form{"Reference measured locally; all picture footage comes from raw source"}else{"Reference measured locally; all timeline media comes from raw source"},None);
         event(&mut i,"Script","done","No reference captions or unsupported event descriptions copied",None);
         event(&mut i,"Captions","done","No invented or copied speech captions",None);
         if reference_grade_disabled(&g.brief){
             event(&mut i,"Colour","done","Original raw colors retained; grading disabled",None);
         }else if let Some(grades)=grade_override.as_ref(){
-            event(&mut i,"Colour","done",&format!("Applied {} bounded selected-shot grades; full raw framing retained",grades.len()),None);
+            event(&mut i,"Colour","done",&format!("Applied {} bounded selected-shot grades; editable source fit retained",grades.len()),None);
         }else{
             let mut adj=reference_edit::grade(&profile);
             if reference_no_desaturation(&g.brief){adj.saturation=1.;}
-            event(&mut i,"Colour","done",&format!("Bounded relative look: brightness {:.2}, contrast {:.2}, saturation {:.2}; contained full raw frame",adj.brightness,adj.contrast,adj.saturation),None);
+            event(&mut i,"Colour","done",&format!("Bounded relative look: brightness {:.2}, contrast {:.2}, saturation {:.2}; editable source fit",adj.brightness,adj.contrast,adj.saturation),None);
         }
         if let Some(fraction)=reference_edit::mixed_gradual_fraction(&profile){
             if !reference_hard_cut_requested(&g.brief){
@@ -2045,13 +2071,22 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
         let animated=clips.iter().filter(|c|c.track=="Media"&&c.keyframes.iter().any(|k|k.property==keyframes::Property::Scale)).count();
         event(&mut i,"Motion","done",&format!("Native direct cuts and moving-frame handles follow broad style; {animated} raw shots received evidence-gated contained scale motion (no copied path)."),None);
         if g.reference_soft_backdrop {event(&mut i,"Colour","done","User-enabled soft raw-frame backdrop fills aspect-ratio bars where present; full foreground stays contained",None);}
-        event(&mut i,"Sound","done",if original.is_some(){"Raw original audio follows selected source intervals"}else{"No reference sound or music copied; output silent"},None);
+        if g.reference_fill_crop{event(&mut i,"Motion","done","User-enabled full-frame center crop; original source remains unchanged and crop is editable",None);}
+        if polish.hook{event(&mut i,"Motion","done","Added one original editable hook from the creative brief; no reference text copied",None);}
+        if polish.accents>0{event(&mut i,"Sound","done",&format!("Added {} original non-musical local cut accents; no reference sound copied",polish.accents),None);}
+        else{event(&mut i,"Sound","done",if original.is_some(){"Raw original audio follows selected source intervals"}else{"No reference sound or music copied; output silent"},None);}
+        if g.reference_short_form&&target<=1.3&&plan.shots.len() as f64/(plan.duration_frames as f64/fps as f64)<0.55{
+            event(&mut i,"QA","done","Fast reference pace could not be matched confidently; choose a shorter duration or more varied raw footage. No fake cuts were inserted.",None);
+        }
         event(&mut i,"Cut","done",&format!("Actual edit: {} chronological source shots, exact {} output frames",plan.shots.len(),plan.duration_frames),None);
         event(&mut i,"QA","done","Validated reference-independent raw media, source bounds and timing; full decode follows export",None);
         event(&mut i,"Director","done","Reference-style edit ready; local measured approximation, not a cloned video",None);
         Ok(())
     }.await;
     if result.is_err(){if let Some(asset)=original.as_ref(){footage_audio::cleanup(&a.root,asset);}}
+    if let Some(asset)=accents.as_ref(){
+        if result.is_err(){shortform::cleanup(&a.root,asset);}
+    }
     result
 }
 

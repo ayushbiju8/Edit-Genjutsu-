@@ -302,6 +302,8 @@ struct ReferenceCadence {
     tempo_fractions:[f64;4],
     // Separate policy gate, never a change to the measured confidence.
     fast_abrupt_target:Option<f64>,
+    // An explicit short-form polish job values its first visible beat.
+    hook_priority:bool,
 }
 const REFERENCE_MIN_CONFIDENCE:f64=0.45;
 const REFERENCE_FULL_CONFIDENCE:f64=0.85;
@@ -454,7 +456,12 @@ fn select_with_rhythm(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
             let v=window_score(values,source,start,len)*if preferred{len as f64*n as f64/target as f64}else{1.};
             let displacement=(start as f64+len as f64*0.5-center)/width as f64;
             let diversity_penalty=(0.08*displacement.powi(2)).min(0.13);
-            let preference=if i==0&&start==0||i+1==lengths.len()&&start+len==source{0.045}else{0.};
+            let preference=if i==0&&cadence.is_some_and(|c|c.hook_priority&&c.confidence>=0.45){
+                // First half-second must earn the opening on measured raw
+                // salience, not simply being frame zero. No subject claims.
+                let opening=window_score(values,source,start,len.min((fps/2).max(1)));
+                0.22*opening
+            }else if i==0&&start==0||i+1==lengths.len()&&start+len==source{0.045}else{0.};
             next[start as usize]=prior+v-diversity_penalty+preference-cut_penalty[start as usize]-cut_penalty[(start+len) as usize]-crate::shot_quality::boundary_penalty(quality,motion,source,start,len);
             if i>0{parent[start as usize]=chosen_previous;}
         }
@@ -489,7 +496,7 @@ pub async fn analyze_with_brief(root:&Path,asset:&Asset,fps:u32,requested_frames
 /// boundary quality analysis are reused. No reference media or exact
 /// shot boundaries enter this function.
 pub async fn analyze_with_style(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:&str,cancel:&AtomicBool,target_shot_seconds:f64,confidence:f64,tempo_fractions:[f64;4])->Result<(FootagePlan,crate::semantic::Report),String>{
-    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions,fast_abrupt_target:None}),0.).await.map(|(plan,report,_)|(plan,report))
+    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions,fast_abrupt_target:None,hook_priority:false}),0.).await.map(|(plan,report,_)|(plan,report))
 }
 /// Counts compare against the unchanged native cadence result; these are
 /// measured proximity hints, not beat detection or a guarantee of musicality.
@@ -666,8 +673,8 @@ fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
         report.applied=true;report.selected_matches=after;(candidate,report)
     }else{(baseline,report)}
 }
-pub async fn analyze_with_style_and_rhythm(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:&str,cancel:&AtomicBool,target_shot_seconds:f64,confidence:f64,tempo_fractions:[f64;4],rhythm_strength:f64,fast_abrupt_target:Option<f64>)->Result<(FootagePlan,crate::semantic::Report,RhythmReport),String>{
-    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions,fast_abrupt_target}),rhythm_strength).await
+pub async fn analyze_with_style_and_rhythm(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:&str,cancel:&AtomicBool,target_shot_seconds:f64,confidence:f64,tempo_fractions:[f64;4],rhythm_strength:f64,fast_abrupt_target:Option<f64>,hook_priority:bool)->Result<(FootagePlan,crate::semantic::Report,RhythmReport),String>{
+    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions,fast_abrupt_target,hook_priority}),rhythm_strength).await
 }
 async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:Option<&str>,cancel:&AtomicBool,cadence:Option<ReferenceCadence>,rhythm_strength:f64)->Result<(FootagePlan,crate::semantic::Report,RhythmReport),String>{
     stopped(cancel)?;
@@ -727,7 +734,16 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
                         s.source_in_frames+=trim.trim_frames;
                         s.score=window_score(&values,source_frames,s.source_in_frames,s.frames);
                     }
-                    if average_quality(&alternate,target)+0.025>=average_quality(&shots,target){
+                    // A verified dead opening is an editorial defect, not
+                    // merely a low-scoring sample. Permit a narrowly
+                    // bounded salience tradeoff only when the opening itself
+                    // improves substantially, while preserving all duration
+                    // and protected/source constraints.
+                    let old_quality=average_quality(&shots,target);
+                    let new_quality=average_quality(&alternate,target);
+                    let opening=|s:&Shot|window_score(&values,source_frames,s.source_in_frames,s.frames.min(fps.max(1)));
+                    let improved=shots.first().zip(alternate.first()).is_some_and(|(old,new)|opening(new)>=opening(old)+0.20);
+                    if new_quality+0.025>=old_quality||(improved&&new_quality+0.12>=old_quality){
                         candidate_report.opening_trim_frames=trim.trim_frames;
                         shots=alternate;rhythm_report=candidate_report;
                     }
@@ -746,7 +762,7 @@ mod tests {
     fn long_reference_target_keeps_exact_budget_and_only_genuine_gaps(){
         let source=1106;let target=900;let fps=30;
         let c=ReferenceCadence{target_seconds:1.,confidence:0.783,
-            tempo_fractions:[0.,8./9.,1./9.,0.],fast_abrupt_target:Some(1.)};
+            tempo_fractions:[0.,8./9.,1./9.,0.],fast_abrupt_target:Some(1.),hook_priority:false};
         let values=(0..37).map(|i|0.45+((i*13)%17)as f64/40.).collect::<Vec<_>>();
         let quality=vec![0.9;values.len()];
         let (shots,_)=choose_rhythm_plan(&values,source,target,fps,&[],&quality,&[],Some(c),None);
@@ -823,7 +839,7 @@ mod tests {
         assert_eq!(shots.last().unwrap().source_in_frames+shots.last().unwrap().frames,source);
     }
     fn pace(seconds:f64,confidence:f64,fractions:[f64;4])->ReferenceCadence{
-        ReferenceCadence{target_seconds:seconds,confidence,tempo_fractions:fractions,fast_abrupt_target:None}
+        ReferenceCadence{target_seconds:seconds,confidence,tempo_fractions:fractions,fast_abrupt_target:None,hook_priority:false}
     }
     fn valid_plan(shots:&[Shot],source:u32,target:u32,min_gap:u32){
         assert_eq!(shots.iter().map(|s|s.frames).sum::<u32>(),target);
