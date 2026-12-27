@@ -9,10 +9,10 @@ import bisect,hashlib,json,os,pathlib,shutil,subprocess,tempfile,time,urllib.req
 import numpy as np
 from playwright.sync_api import sync_playwright
 REPO=pathlib.Path(__file__).resolve().parents[1];BIN=os.environ["EG_TEST_BINARY"];CHROME=os.environ["EG_CHROMIUM"]
-MODE=os.environ.get("EG_STRICT_FIXTURE","cfr");GUARD=os.environ.get("EG_STRICT_GUARD","");FRESH=os.environ.get("EG_STRICT_FRESH_RECOVERY","");NATIVE=os.environ.get("EG_STRICT_NATIVE_ORIGINAL","");PORT=int(os.environ.get("EG_TEST_PORT","17996"));BASE=f"http://127.0.0.1:{PORT}"
+MODE=os.environ.get("EG_STRICT_FIXTURE","cfr");GUARD=os.environ.get("EG_STRICT_GUARD","");FRESH=os.environ.get("EG_STRICT_FRESH_RECOVERY","");NATIVE=os.environ.get("EG_STRICT_NATIVE_ORIGINAL","");MOVING=os.environ.get("EG_STRICT_MOVING","");PORT=int(os.environ.get("EG_TEST_PORT","17996"));BASE=f"http://127.0.0.1:{PORT}"
 REPEAT=int(os.environ.get("EG_STRICT_REPEATS","2"));ROOT=pathlib.Path(tempfile.mkdtemp(prefix=f"eg-strict-{MODE}-"))
 FPS=30;ID="ce00112233445566778899aabbccddee";W,H=320,180;DATA=ROOT/"data";DATA.mkdir();(DATA/"media").mkdir()
-SRC=DATA/"media"/(ID+(".webm" if MODE in ("webm","webm25") else ".mp4"))
+SRC=DATA/"media"/(ID+(".webm" if MODE in ("webm","webm25","webmvfr") else ".mp4"))
 def ff(*args):return subprocess.check_output(["ffmpeg","-v","error",*map(str,args)])
 def create():
     raw=ROOT/"source.rgb";base=ROOT/"source-cfr.mp4";yy,xx=np.mgrid[:H,:W];u=xx/W;v=yy/H
@@ -29,8 +29,8 @@ def create():
     if MODE=="cfr":shutil.copy2(base,SRC)
     elif MODE=="vfr":
         ff("-i",base,"-vf","setpts=if(lt(N\\,40)\\,N*2\\,N+40)/(30*TB)","-fps_mode","vfr","-an","-c:v","libx264","-crf",17,"-pix_fmt","yuv420p","-threads",1,SRC)
-    elif MODE in ("webm","webm25"):
-        vf=["-vf","fps=25"] if MODE=="webm25" else []
+    elif MODE in ("webm","webm25","webmvfr"):
+        vf=["-vf","fps=25"] if MODE=="webm25" else (["-vf","setpts=if(lt(N\\,40)\\,N*2\\,N+40)/(30*TB)","-fps_mode","vfr"] if MODE=="webmvfr" else [])
         ff("-i",base,*vf,"-an","-c:v","libvpx","-deadline","realtime","-cpu-used",6,"-threads",1,"-pix_fmt","yuv420p","-crf",10,"-b:v","0",SRC)
     elif MODE=="origin":
         ff("-itsoffset","1.0","-i",base,"-map","0:v","-c:v","copy",SRC)
@@ -48,7 +48,7 @@ def create():
     offset=.4 if MODE=="offset" else 0.
     # Genuine moving-frame raw cross-dissolve for CFR; VFR uses an editable
     # Scene wipe with held boundary frames. All ordinary source frames exact.
-    moving=MODE=="cfr"
+    moving=MODE=="cfr" or MOVING=="1"
     clips=[dict(id="1"*32,track="Scenes",start=0,duration=2.,presentation="clean",style="ink",motion="none",text=""),
            dict(id="2"*32,track="Scenes",start=2.,duration=2.,presentation="clean",style="ink",motion="none",text="",transition=dict(kind="cut" if moving else "wipe_left",frames=0 if moving else 5)),
            dict(id="3"*32,track="Media",start=0,duration=2.,asset_id=ID,source_in=offset,style="media",motion="none",effects=dict(fit="contain",frame=False)),
@@ -78,7 +78,7 @@ def validate_movie(movie,p,pts,srcframes):
     ff("-i",movie,"-f","null","-")
     frames=np.frombuffer(ff("-i",movie,"-an","-vf","scale=320:180:flags=area","-pix_fmt","rgb24","-threads",1,"-f","rawvideo","pipe:1"),np.uint8).reshape(-1,H,W,3)
     assert len(frames)==120
-    media=[c for c in p["clips"] if c["track"]=="Media"];moving=MODE=="cfr"
+    media=[c for c in p["clips"] if c["track"]=="Media"];moving=MODE=="cfr" or MOVING=="1"
     ordinary=[];mixed=[];repeats=0;prior=None
     for n,f in enumerate(frames):
         t=n/FPS
@@ -102,7 +102,7 @@ def validate_movie(movie,p,pts,srcframes):
         assert want==got,("wrong actual source frame",MODE,n,idx,pts[idx],want,got)
         if prior==idx:repeats+=1
         prior=idx;ordinary.append(dict(output=n,source_index=idx,source_pts=pts[idx],barcode=got))
-    if MODE in ("vfr","webm25"):assert repeats>10,repeats
+    if MODE in ("vfr","webm25","webmvfr"):assert repeats>10,repeats
     if moving:assert len(mixed)==12
     return dict(frames=120,ordinary_exact=len(ordinary),legitimate_same_source_intervals=repeats,moving_overlap=mixed,ordinary=ordinary,
                 sha256=hashlib.sha256(movie.read_bytes()).hexdigest())

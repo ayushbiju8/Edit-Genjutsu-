@@ -43,7 +43,11 @@ try:
  req(path,req0,expected=400)
  # Original frame 0 is intentionally repeated at output 1; corrupt a
  # private copy after cache is populated and verify no cached success.
- with fixture.SRC.open("ab") as f:f.write(b"mutation")
+ before=fixture.SRC.stat()
+ with fixture.SRC.open("r+b") as f:
+  f.seek(-16,2);old=f.read(1);f.seek(-1,1);f.write(bytes([old[0]^1]))
+ os.utime(fixture.SRC,ns=(before.st_atime_ns,before.st_mtime_ns))
+ after=fixture.SRC.stat();assert before.st_size==after.st_size and before.st_mtime_ns==after.st_mtime_ns
  req(path,dict(req0,output_frame=1,composition_frame=1),expected=400)
  req(f"/api/export/{meta['id']}/abort",{})
  req(path,req0,expected=409)
