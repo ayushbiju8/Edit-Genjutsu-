@@ -314,3 +314,18 @@ retrying a partial frame. This overlaps transport wait only, not video
 seeks or simultaneous rendering. Measured wall-clock results must be
 reported for specific source/host conditions; the overlap alone does
 not establish a universal speedup.
+
+## v0.31 — quality-gated separated reference cadence
+
+A reliable non-rhythm reference may prefer more aggregate cadence windows
+than the canonical raw-source optimizer can realize as distinct shots
+because touching windows merge. One alternate native DP reuses the
+preferred ordered window lengths with at least half a second of genuine
+source separation. It competes against the canonical result on weighted
+selection salience, poor-quality sample coverage, high-confidence
+protected intervals and per-edge sampled costs. Only a bounded
+quality-comparable alternative with exact source bounds and total frame
+coverage is accepted. No reference frame/timestamp is retained or copied.
+If evidence or footage is insufficient, the canonical result remains.
+Raw-audio rhythm alignment retains the existing actual merged-duration
+contract; this non-rhythm alternative does not loosen that proof.

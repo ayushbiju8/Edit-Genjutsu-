@@ -87,6 +87,22 @@ unmeasured or unsupported shots remain unanimated. Explicit “no motion”,
 “no zoom” or “static framing” also disables this adaptation. See the
 [same-lag pilot details](REFERENCE_SAME_LAG_MOTION.md).
 
+### Quality-gated cadence fidelity
+
+When a high-confidence reference cadence prefers more shots than the
+canonical raw-footage selection actually contains (touching source
+windows merge), the local non-rhythm planner may evaluate one strictly
+separated alternative. It retains the aggregate preferred durations,
+requires meaningful raw-source gaps and exact total frame coverage, and
+checks source salience, poor-quality sample coverage, protected moments
+and sampled boundary costs against the canonical plan. If the alternative
+fails, the existing fewer-shot plan remains. No raw footage is repeated,
+no fake cuts are inserted, and no exact reference shot times are copied.
+Strong original-audio rhythm matching retains its existing canonical
+shot-count contract. The Cut worker reports preferred, canonical and
+selected counts; a reference analysis alone is not a guarantee of a
+particular shot count.
+
 ### Optional rhythm matching
 
 If the reference contains repeatedly supported abrupt cut events associated
