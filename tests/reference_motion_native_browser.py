@@ -4,7 +4,7 @@ Run --fixtures-only to create the source videos/manifest without browser work.
 Default uses actual native import/analyze/generate, not a manual timeline.
 Preview and optional --export verify original raw frame fingerprint, full source corners, contained scale and PCM.
 """
-import argparse,base64,hashlib,io,json,os,pathlib,shutil,subprocess,time
+import argparse,base64,hashlib,http.server,io,json,os,pathlib,shutil,subprocess,threading,time
 import numpy as np
 from PIL import Image
 from playwright.sync_api import sync_playwright
@@ -223,10 +223,11 @@ def strict_export(page,project,raw_frames,points,previews):
     fixture.ff("-i",movie,"-f","null","-")
     info=json.loads(subprocess.check_output(["ffprobe","-v","error","-show_entries","stream=codec_type,width,height,nb_frames","-of","json",str(movie)]))["streams"]
     v=next(s for s in info if s["codec_type"]=="video")
-    assert (v["width"],v["height"],int(v["nb_frames"]))==(1280,720,450),info
+    expected_frames=fixture.OUTSEC*FPS
+    assert (v["width"],v["height"],int(v["nb_frames"]))==(1280,720,expected_frames),info
     assert any(s["codec_type"]=="audio" for s in info)
     pixels=fixture.ff("-i",movie,"-an","-vf",f"scale={CHECK_W}:{CHECK_H}:flags=area","-pix_fmt","rgb24","-threads",1,"-f","rawvideo","pipe:1")
-    decoded=np.frombuffer(pixels,np.uint8).reshape(-1,CHECK_H,CHECK_W,3);assert len(decoded)==450
+    decoded=np.frombuffer(pixels,np.uint8).reshape(-1,CHECK_H,CHECK_W,3);assert len(decoded)==expected_frames
     checks=[]
     for k,c in points:
         proof=pixel_proof(Image.fromarray(decoded[k]),c,k,raw_frames)
@@ -239,12 +240,17 @@ def strict_export(page,project,raw_frames,points,previews):
     # rejection for this fixture (source identity/correlation are).
     audio=fixture.verify_audio(movie,project)
     (ROOT/"motion-export-path.txt").write_text(str(movie))
-    result=dict(decoded_frames=450,source_picture_checks=checks,audio=audio,export_sha256=hashlib.sha256(movie.read_bytes()).hexdigest())
+    result=dict(decoded_frames=expected_frames,source_picture_checks=checks,audio=audio,export_sha256=hashlib.sha256(movie.read_bytes()).hexdigest())
     (ROOT/"motion-export-proof.json").write_text(json.dumps(result,indent=2))
     print("actual strict native motion export",result,flush=True)
     return result
 
-def run(do_export=False):
+def run(do_export=False,longer=False):
+    # The 15s run on this exact raw fixture intentionally selected only
+    # already-mobile cores, correctly abstaining. Request 30s in the actual
+    # UI; reference edit clips this 32s recording to its native 24s budget,
+    # ensuring enough selected cores to test stable AND mobile motion.
+    fixture.OUTSEC=24 if longer else 15
     hashes=fixtures()
     raw_frames=np.frombuffer(fixture.ff("-i",RAW,"-an","-pix_fmt","rgb24","-f","rawvideo","pipe:1"),np.uint8).reshape(-1,H,W,3)
     assert len(raw_frames)==fixture.RAWSEC*SR
@@ -252,6 +258,19 @@ def run(do_export=False):
     for k in list(env):
         if k.startswith("EG_ACTION_") or k in {"EG_LLM_KEY","EG_ALLOW_AGY","EG_PEXELS_KEY","EG_ELEVENLABS_KEY","EG_ELEVENLABS_API_KEY","EG_ALLOW_MCP"}:
             env.pop(k,None)
+    # App backend is configured with a local deny/count proxy; localhost
+    # native requests bypass it, all other proxy-aware HTTP(S) is denied.
+    denied=[]
+    class Deny(http.server.BaseHTTPRequestHandler):
+        def blocked(self):
+            denied.append((self.command,self.path));self.send_error(403,"Native local QA denies external traffic")
+        do_CONNECT=do_GET=do_POST=do_HEAD=do_PUT=do_DELETE=do_OPTIONS=blocked
+        def log_message(self,*args):pass
+    proxy=http.server.ThreadingHTTPServer(("127.0.0.1",0),Deny)
+    threading.Thread(target=proxy.serve_forever,daemon=True).start()
+    address=f"http://127.0.0.1:{proxy.server_port}"
+    for k in ("HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"):env[k]=address
+    env["NO_PROXY"]=env["no_proxy"]="127.0.0.1,localhost"
     log=(ROOT/"native-motion.log").open("w")
     app=subprocess.Popen([fixture.BIN],env=env,stdout=log,stderr=subprocess.STDOUT)
     try:
@@ -265,14 +284,19 @@ def run(do_export=False):
             browser=pw.chromium.launch(**opts);page=browser.new_page(viewport={"width":1440,"height":900})
             errors=[];outside=[]
             page.on("pageerror",lambda e:errors.append(str(e)))
-            page.on("request",lambda r:outside.append(r.url) if r.url.startswith(("http:","https:")) and not r.url.startswith(fixture.BASE+"/") else None)
+            def route(r):
+                u=r.request.url
+                if u.startswith(("http:","https:")) and not u.startswith(fixture.BASE+"/"):
+                    outside.append(u);r.abort()
+                else:r.continue_()
+            page.route("**/*",route)
             page.goto(fixture.BASE);page.locator("#import").set_input_files([str(REF),str(RAW)])
             for _ in range(200):
                 page.wait_for_timeout(200);p=fixture.state()["project"]
                 if len(p["assets"])==2:break
             else:raise AssertionError("native import timeout")
             assets={a["name"]:a for a in p["assets"]};raw=assets[RAW.name];ref=assets[REF.name]
-            page.locator("#duration").select_option("15");page.locator("#localDesign").select_option("reference_edit")
+            page.locator("#duration").select_option("30" if longer else "15");page.locator("#localDesign").select_option("reference_edit")
             page.locator("#referenceAsset").select_option(ref["id"]);page.locator("#referenceRaw").select_option(raw["id"])
             page.locator("#referencePreserveAudio").check();page.locator("#referenceAuthorized").check()
             before=fixture.state()
@@ -302,17 +326,18 @@ def run(do_export=False):
                 page.screenshot(path=str(ROOT/(label+"-editor.png")))
                 outputs.append(p);print(label,metrics,flush=True)
             assert normalized(outputs[0])==normalized(outputs[1]),"Motion opt-out changed canonical source/audio timeline"
-            assert not errors and not outside,(errors,outside)
+            assert not errors and not outside and not denied,(errors,outside,denied)
+            (ROOT/"network-proof.json").write_text(json.dumps(dict(backend_proxy_denied=denied,browser_denied=outside,page_errors=errors)))
             browser.close()
             print("PASS native same-lag local-shot motion and framing opt-out",ROOT,flush=True)
     finally:
         app.terminate()
         try:app.wait(10)
         except subprocess.TimeoutExpired:app.kill();app.wait()
-        log.close()
+        log.close();proxy.shutdown();proxy.server_close()
     assert all(hashlib.sha256(p.read_bytes()).hexdigest()==hashes[p.name] for p in (REF,RAW))
 
 if __name__=="__main__":
-    parser=argparse.ArgumentParser();parser.add_argument("--fixtures-only",action="store_true");parser.add_argument("--export",action="store_true");args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument("--fixtures-only",action="store_true");parser.add_argument("--export",action="store_true");parser.add_argument("--longer",action="store_true",help="30s request / native 24s raw budget");args=parser.parse_args()
     if args.fixtures_only:print(fixtures(),ROOT)
-    else:run(args.export)
+    else:run(args.export,args.longer)
