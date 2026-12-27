@@ -125,12 +125,52 @@ async function loadVideo(url,name,strict=false){
   return element;
  }catch(e){dispose(element);throw e}
 }
-export async function loadVisualAsset(asset,strict,cache){
+// Strict Reference Edit's raw moving overlaps may reuse a second decoder.
+// Keep this conservative: a single verified local original video, whole
+// frame intervals, native cut Scenes, at most two simultaneous Media clips.
+// No-op for ordinary/mixed assets, ambiguous manual edits or hard cuts.
+export function referenceDecoderLanes(project){
+ const ref=project?.reference_edit,rawId=ref?.raw_asset_id,fps=project?.fps;
+ if(!ref||typeof rawId!=='string'||!/^[a-f0-9]{32}$/.test(rawId)||rawId===ref.reference_asset_id||![24,25,30].includes(fps)
+    ||!Array.isArray(project.assets)||!Array.isArray(project.clips)||project.assets.some(a=>!a||typeof a!=='object')
+    ||project.clips.some(c=>!c||typeof c!=='object'))return null;
+ const originals=project.assets.filter(a=>a.id===rawId);
+ if(originals.length!==1)return null;
+ const raw=originals[0];
+ if(raw.kind!=='video'||raw.source||raw.efhub_capture||raw.voiceover||!Number.isFinite(raw.duration)||raw.duration<=0
+    ||typeof raw.url!=='string'||!new RegExp('^/media/'+rawId+'\\.(?:mp4|mov|webm|mkv)$').test(raw.url))return null;
+ // Native reference edits author cut Scenes and moving Media opacity.
+ // Composite or ambiguous authored Scene transitions stay on the old path.
+ if(project.clips.some(c=>c.track==='Scenes'&&c.transition&&c.transition.kind!=='cut'))return null;
+ const whole=t=>typeof t==='number'&&Number.isFinite(t)&&Math.abs(t*fps-Math.round(t*fps))<1e-5;
+ if(!whole(project.duration)||project.duration<=0)return null;
+ const media=project.clips.map((clip,index)=>({clip,index})).filter(({clip})=>clip.track==='Media');
+ if(media.length<2)return null;
+ const ids=new Set(),total=Math.round(project.duration*fps);
+ for(const {clip:c} of media){
+  if(c.asset_id!==rawId||typeof c.id!=='string'||!c.id||ids.has(c.id)
+     ||!whole(c.start)||!whole(c.duration)||!whole(c.source_in)||c.start<0||c.source_in<0||Math.round(c.duration*fps)<1
+     ||Math.round((c.start+c.duration)*fps)>total||c.source_in+c.duration>raw.duration+1e-5)return null;
+  ids.add(c.id);
+ }
+ media.sort((a,b)=>Math.round(a.clip.start*fps)-Math.round(b.clip.start*fps)||a.index-b.index);
+ const ends=[0,0],lanes=new Map();let overlap=false;
+ for(const {clip:c} of media){
+  const start=Math.round(c.start*fps),end=start+Math.round(c.duration*fps);
+  // Half-open intervals match frameContains: adjacent clips need only lane 0.
+  const lane=ends[0]<=start?0:ends[1]<=start?1:-1;
+  if(lane<0)return null; // never use a third decoder or partially optimize.
+  overlap||=lane===1;lanes.set(c.id,lane);ends[lane]=end;
+ }
+ return overlap?lanes:null;
+}
+export async function loadVisualAsset(asset,strict,cache,lane=0){
+ if(lane!==0&&!(lane===1&&strict&&asset.kind==='video'))throw Error('Invalid strict original video decoder lane');
  if(strict&&asset.kind==='video'&&(typeof HTMLVideoElement.prototype.requestVideoFrameCallback!=='function'||typeof HTMLVideoElement.prototype.cancelVideoFrameCallback!=='function'))
   throw Error('Strict video export requires browser frame-presentation callbacks; use a supported browser');
  let choice=sourceFor(asset,strict);
  for(let attempt=0;attempt<2;attempt++){
-  const key=asset.id+':'+choice.url;
+  const key=asset.id+':'+choice.url+(lane===1?':strict-lane-1':'');
   if(cache.has(key)){const hit=cache.get(key);cache.delete(key);cache.set(key,hit);return hit}
   let element=null;
   try{

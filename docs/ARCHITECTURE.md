@@ -297,3 +297,18 @@ legacy, ambiguous, unreliable and unmeasured shots, or explicit
 no-motion/no-zoom instructions, receive no adaptation. Analyze reports
 reference evidence only; generation decides per raw core. See
 [REFERENCE_SAME_LAG_MOTION.md](REFERENCE_SAME_LAG_MOTION.md).
+
+## v0.29 — bounded strict original-video decoder lanes
+
+Eligible local Reference Edit exports may reuse two strict original-video
+decoder lanes when native Media intervals genuinely overlap on the same
+raw source. Adjacent or hard-cut-only clips, composite scene transitions,
+unverified source identity, fractional timing, or more than two concurrent
+Media intervals use the prior path. The two half-open frame lanes share
+the same original URL and FFprobe timing data; each independently confirms
+its expected source presentation timestamp and compositor turns. Painter
+order, frame count, JPEG quality, native audio mix and encoder are unchanged.
+The existing bounded cache and seek proof remain; both elements are released
+on success, failure or cancellation. This avoids unnecessary alternating
+source seeks during eligible overlaps. It does not guarantee a particular
+wall-clock speedup or resolve an unclassified prior export abort.
