@@ -4,7 +4,7 @@
 use crate::model::Asset;
 use serde::{Deserialize,Serialize};
 use serde_json::Value;
-use std::{path::{Path,PathBuf},process::Stdio,sync::atomic::{AtomicBool,Ordering},time::Duration};
+use std::{path::{Path,PathBuf},process::Stdio,sync::atomic::{AtomicBool,Ordering},time::{Duration,Instant}};
 use tokio::{io::AsyncReadExt,process::Command,time::{sleep,timeout}};
 
 const SIDE:usize=48;
@@ -114,6 +114,26 @@ impl RhythmCoupling{
             &&(self.confidence-(self.matched_cuts as f64/self.cut_count as f64-self.chance_fraction).min(0.85)).abs()<1e-6
     }
 }
+/// Same-lag coherent translation proxy: all pairs use 48px samples at
+/// 8fps. A reliable still is zero; untrackable motion is not mistaken for
+/// a still. No physical velocity, camera direction or path is retained.
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MotionAggregate{
+    pub median:f64,pub p75:f64,pub usable_pairs:u32,pub total_pairs:u32,
+}
+const MOTION_RATE:f64=8.;
+const MAX_MOTION_SHOTS:usize=24;
+const MAX_RAW_MOTION_FRAMES:usize=192;
+impl MotionAggregate{
+    fn valid(&self,max:usize)->bool{
+        self.total_pairs>=4&&self.total_pairs as usize<=max&&self.usable_pairs>=4
+            &&self.usable_pairs<=self.total_pairs&&self.usable_pairs as f64/self.total_pairs as f64>=0.60
+            &&self.median.is_finite()&&self.p75.is_finite()&&(0. ..=1.).contains(&self.median)
+            &&(self.median..=1.).contains(&self.p75)
+    }
+    pub fn mobile(&self)->bool{self.valid(MAX_SAMPLES)&&self.median>=0.14&&self.p75>=0.22}
+}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ReferenceStyle{
@@ -127,6 +147,8 @@ pub struct ReferenceStyle{
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transitions:Option<TransitionCharacter>,
     pub look:Look,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub motion:Option<MotionAggregate>,
     /// Optional bounded sample of the opening raw footage (not the reference).
     pub raw_look:Option<Look>,
     pub raw_look_sample_count:usize,
@@ -169,6 +191,7 @@ impl ReferenceStyle{
             ||!in01(c.confidence)||c.confidence>0.85+1e-6||c.cut_candidates==0&&c.confidence!=0.{
             return Err("Invalid reference aggregate cadence".into());
         }
+        if self.motion.as_ref().is_some_and(|m|!m.valid(self.sample_count)|| (self.sampling_fps-MOTION_RATE).abs()>1e-6){return Err("Invalid same-lag reference motion aggregate".into());}
         if self.transitions.as_ref().is_some_and(|t|!t.valid(self.sample_count)){
             return Err("Invalid reference transition-character aggregate".into());
         }
@@ -576,6 +599,7 @@ fn corroborates(a:GradualCandidate,b:GradualCandidate)->bool{
 struct TransitionAnalysis{
     character:Option<TransitionCharacter>,
     corrected:Option<(Vec<(usize,f64)>,f64)>,
+    motion_excluded:Vec<(usize,usize)>,
 }
 fn correct_cadence(
     cuts:&[(usize,f64)],gradual:&[GradualCandidate],hard:&[usize],isolated:&[usize],
@@ -632,7 +656,7 @@ fn correct_cadence(
 fn transition_character(frames:&[&[u8]],stats:&[FrameStats],cuts:&[(usize,f64)],rate:f64,cancel:&AtomicBool)->Result<TransitionAnalysis,String>{
     // At least four samples/s; shorter than about 0.4 s gradual transitions
     // and visually weak/similar endpoint blends remain unknown.
-    if rate<4.||frames.len()<8{return Ok(TransitionAnalysis{character:None,corrected:None});}
+    if rate<4.||frames.len()<8{return Ok(TransitionAnalysis{character:None,corrected:None,motion_excluded:vec![]});}
     let coarse=frames.iter().map(|f|coarse_rgb(f)).collect::<Vec<_>>();
     let polarity=coarse.iter().zip(stats).map(|(c,s)|neutral(c,s)).collect::<Vec<_>>();
     let mut selected=fade_candidates(&coarse,stats,&polarity,rate);
@@ -694,13 +718,13 @@ fn transition_character(frames:&[&[u8]],stats:&[FrameStats],cuts:&[(usize,f64)],
         counts[0]+=1;hard.push(i);evidence.push((score/0.38).clamp(0.45,1.));
     }
     let total=counts.iter().sum::<u32>();
-    if total==0{return Ok(TransitionAnalysis{character:None,corrected:None});}
+    if total==0{return Ok(TransitionAnalysis{character:None,corrected:None,motion_excluded:vec![]});}
     let quality=evidence.iter().sum::<f64>()/evidence.len() as f64;
     let confidence=((0.30+0.17*(total.min(4)-1) as f64)*(rate/8.).clamp(0.5,1.)*(0.90+0.10*quality)).clamp(0.,0.85);
     let character=TransitionCharacter{abrupt_candidates:counts[0],fade_dip_candidates:counts[1],dissolve_candidates:counts[2],
         fractions:counts.map(|n|n as f64/total as f64),confidence};
     let corrected=correct_cadence(cuts,&unique,&hard,&isolated,&character,rate);
-    Ok(TransitionAnalysis{character:Some(character),corrected})
+    Ok(TransitionAnalysis{character:Some(character),corrected,motion_excluded:unique.iter().map(|c|(c.lo,c.hi)).collect()})
 }
 fn cadence(cuts:&[(usize,f64)],duration:f64,rate:f64)->Cadence{
     // Temporary boundaries exist only to calculate an unordered distribution.
@@ -737,6 +761,45 @@ fn look(stats:&[FrameStats],cuts:&[(usize,f64)],cancel:&AtomicBool)->Result<Look
         contrast:quantile(&stats.iter().map(|s|s.contrast).collect::<Vec<_>>(),0.5),
         saturation:quantile(&stats.iter().map(|s|s.saturation).collect::<Vec<_>>(),0.5),
         global_motion:(global.iter().sum::<f64>()/global.len().max(1)as f64).clamp(0.,1.),motion_samples:global.len()as u32})
+}
+fn motion_aggregate(stats:&[FrameStats],excluded:&[(usize,f64)],cancel:&AtomicBool)->Result<Option<MotionAggregate>,String>{
+    let mut accepted=Vec::new();let mut total=0u32;
+    // Adjacent pairs have the identical lag on both reference and raw.
+    // Exclude near known boundaries; the denominator measures failures
+    // among remaining within-shot opportunities.
+    for i in 1..stats.len(){
+        stopped(cancel)?;
+        if excluded.iter().any(|c|c.0.abs_diff(i)<=1){continue;}
+        total+=1;
+        let (a,b)=(&stats[i-1],&stats[i]);
+        if a.contrast<0.05||b.contrast<0.05{continue;}
+        let Some(e)=crate::shot_quality::translation_evidence(&a.gray,&b.gray,SIDE)else{continue};
+        let m=e.metrics;
+        if m.residual>0.055||m.abrupt>0.15||e.search_edge{continue;}
+        // Exact/near static high-detail texture is reliable; if not static,
+        // demand a trustworthy coherent fit rather than treating failed
+        // matching as zero motion.
+        if e.zero_error<=0.012 {accepted.push(0.);}
+        else if e.confidence>=0.55&&m.global_shift>0.01{accepted.push(m.global_shift);}
+    }
+    let a=MotionAggregate{median:quantile(&accepted,0.5),p75:quantile(&accepted,0.75),
+        usable_pairs:accepted.len()as u32,total_pairs:total};
+    Ok(a.valid(stats.len()).then_some(a))
+}
+/// The 8fps reference is already sampled. Global motion from the older
+/// Look structure remains a diagnostic only, never compared across rates.
+fn reference_motion(stats:&[FrameStats],cuts:&[(usize,f64)],rate:f64,cancel:&AtomicBool)->Result<Option<MotionAggregate>,String>{
+    if (rate-MOTION_RATE).abs()>1e-6{return Ok(None);}
+    motion_aggregate(stats,cuts,cancel)
+}
+/// Relative missing motion, not a physical camera simulation. Strong
+/// reference evidence and a reliable *local* stable raw shot are required.
+pub fn contained_motion_amount(reference:Option<&MotionAggregate>,raw:Option<&MotionAggregate>,seconds:f64)->Option<f64>{
+    let (r,q)=(reference?,raw?);
+    if !r.mobile()||!q.valid(8)||q.p75>0.14|| !seconds.is_finite()||seconds<1.{return None;}
+    let deficit=r.p75-q.p75;
+    if deficit<0.08{return None;}
+    Some((0.015+(deficit-0.08)*0.07).clamp(0.015,0.06).min(0.035*seconds))
 }
 /// Shared local energy detector. Times live only in this analysis/planning
 /// stack and are never returned or serialized as reference evidence.
@@ -821,9 +884,13 @@ fn analyze_pixels(data:&[u8],duration:f64,rate:f64,display_aspect:f64,audio:Opti
             ||cadence.cut_candidates as usize!=cuts.len(){return None;}
         coupling(&cuts,rate,duration,a,onsets)
     });
+    let mut excluded=cuts.clone();
+    for &(lo,hi) in &analysis.motion_excluded{excluded.extend((lo..=hi).map(|i|(i,0.)));}
+    if let Some((corrected,_))=&analysis.corrected{excluded.extend(corrected.iter().copied());}
+    let motion=reference_motion(&stats,&excluded,rate,cancel)?;
     let look=look(&stats,&cuts,cancel)?;
     Ok(ReferenceStyle{duration_seconds:duration,display_aspect,landscape:display_aspect>1.,sampling_fps:rate,
-        sample_count:frames.len(),cadence,transitions:analysis.character,look,raw_look:None,raw_look_sample_count:0,raw_look_sampled_seconds:None,audio:audio.map(|(a,_)|a),rhythm})
+        sample_count:frames.len(),cadence,transitions:analysis.character,look,motion,raw_look:None,raw_look_sample_count:0,raw_look_sampled_seconds:None,audio:audio.map(|(a,_)|a),rhythm})
 }
 /// Both IDs must be explicitly selected original local assets. Only reference
 /// is decoded here; the separate raw source is validated for later editing.
@@ -861,6 +928,50 @@ pub async fn analyze(root:&Path,reference:&Asset,raw:&Asset,cancel:&AtomicBool)-
     Ok(profile)
 }
 
+/// Measure only selected raw core intervals, at the reference's exact
+/// sampling lag and resolution. At most 24 × 8 frames, local only. The
+/// temporary per-shot aggregates are never written into the style profile.
+pub async fn raw_shot_motion(root:&Path,raw:&Asset,plan:&crate::footage::FootagePlan,fps:u32,cancel:&AtomicBool)->Result<Vec<Option<MotionAggregate>>,String>{
+    stopped(cancel)?;
+    let mut result=vec![None;plan.shots.len()];
+    if ![24,25,30].contains(&fps)||plan.shots.is_empty()||plan.shots.len()>MAX_MOTION_SHOTS{return Ok(result);}
+    let path=original_path(root,raw,MAX_ORIGINAL_SECONDS)?;
+    let before=std::fs::metadata(&path).map_err(|_|"Raw footage unavailable")?;
+    let deadline=Instant::now()+Duration::from_secs(30);let mut frames=0usize;
+    for (i,shot) in plan.shots.iter().enumerate(){
+        stopped(cancel)?;
+        let Some(end)=shot.source_in_frames.checked_add(shot.frames)else{return Err("Invalid raw motion source range".into())};
+        if end>plan.source_frames||end as f64/fps as f64>raw.duration+1e-6{return Err("Invalid raw motion source range".into());}
+        if shot.frames<fps{continue;}
+        let Some(left)=deadline.checked_duration_since(Instant::now())else{break;};
+        if left<Duration::from_millis(250)||frames+8>MAX_RAW_MOTION_FRAMES{break;}
+        let midpoint=(shot.source_in_frames as f64+(shot.frames-fps)as f64/2.)/fps as f64;
+        // Accurate input seek, fixed rate and size. Eight decoded samples
+        // lie wholly inside the selected original core (not handle frames).
+        let mut c=Command::new("ffmpeg");
+        c.args(["-v","error","-nostdin","-threads","2","-protocol_whitelist","file,pipe","-format_whitelist",FORMATS,
+            "-ss",&format!("{midpoint:.8}"),"-i"]).arg(&path);
+        c.args(["-map","0:V:0","-an","-sn","-dn","-filter_threads","1","-t","1.0",
+            "-vf","fps=fps=8:start_time=0,scale=48:48:flags=area,format=rgb24",
+            "-frames:v","8","-pix_fmt","rgb24","-threads:v","1","-f","rawvideo","pipe:1"]);
+        frames+=8;
+        let data=match bounded(&mut c,8*RGB,left.min(Duration::from_secs(5)),cancel,"Raw shot motion sample").await{
+            Ok(data) if data.len()==8*RGB=>data,
+            Err(e) if e==CANCELLED=>return Err(e),
+            _=>continue,
+        };
+        let pixels=data.chunks_exact(RGB).collect::<Vec<_>>();let stats=pixels.iter().map(|f|frame_stats(f)).collect::<Vec<_>>();
+        let cuts=cut_candidates(&pixels,&stats,MOTION_RATE);
+        // A cut/flash inside a selected core is not a stable-motion window.
+        if !cuts.is_empty(){continue;}
+        result[i]=motion_aggregate(&stats,&[],cancel)?;
+    }
+    stopped(cancel)?;
+    let after=std::fs::symlink_metadata(&path).map_err(|_|"Raw footage changed during motion analysis")?;
+    if !unchanged(&before,&after){return Err("Raw footage changed during motion analysis; reimport before editing".into());}
+    Ok(result)
+}
+
 /// Very sparse diagnostic of the opening raw footage, not a second source
 /// planner. Up to 60 frames within the first 60 seconds and short deadline.
 async fn sample_raw_look(root:&Path,raw:&Asset,cancel:&AtomicBool)->Result<(Look,usize,f64),String>{
@@ -888,6 +999,76 @@ async fn sample_raw_look(root:&Path,raw:&Asset,cancel:&AtomicBool)->Result<(Look
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    fn texture_frames(n:usize,shift:usize)->Vec<u8>{
+        let mut seed=731u32;let mut tex=Vec::new();
+        for _ in 0..96*96{seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);tex.push((seed>>24)as u8);}
+        let mut frames=Vec::new();
+        for k in 0..n{for y in 0..SIDE{for x in 0..SIDE{
+            let v=tex[y*96+(x+k*shift)%96];frames.extend([v,v,v]);
+        }}}
+        frames
+    }
+    fn aggregate_fixture(frames:&[u8],rate:f64)->Option<MotionAggregate>{
+        let stats=frames.chunks_exact(RGB).map(frame_stats).collect::<Vec<_>>();
+        reference_motion(&stats,&[],rate,&AtomicBool::new(false)).unwrap()
+    }
+    #[test]
+    fn same_lag_coherent_motion_and_abstention(){
+        let mobile=aggregate_fixture(&texture_frames(8,2),8.).unwrap();
+        let static_raw=aggregate_fixture(&texture_frames(8,0),8.).unwrap();
+        println!("same-lag mobile {mobile:?}, still {static_raw:?}");
+        assert!(mobile.mobile());assert_eq!(static_raw.p75,0.);
+        assert!(contained_motion_amount(Some(&mobile),Some(&static_raw),2.).is_some_and(|v|(0.015..=0.06).contains(&v)));
+        assert!(contained_motion_amount(Some(&mobile),Some(&mobile),2.).is_none());
+        assert!(contained_motion_amount(Some(&static_raw),Some(&static_raw),2.).is_none());
+        // Same physical motion measured with unmatched sampling is forbidden,
+        // not divided by rate or interpreted as a still.
+        assert!(aggregate_fixture(&texture_frames(8,2),1.).is_none());
+        assert!(aggregate_fixture(&texture_frames(8,10),8.).is_none());
+        assert!(aggregate_fixture(&[128;RGB*8],8.).is_none());
+        assert!(contained_motion_amount(Some(&mobile),Some(&static_raw),0.65).is_none());
+        let mut unreliable=static_raw.clone();unreliable.usable_pairs=2;
+        assert!(contained_motion_amount(Some(&mobile),Some(&unreliable),2.).is_none());
+        let mut local=texture_frames(8,0);
+        for k in 1..8{for y in 0..SIDE/2{for x in 0..SIDE/2{let j=k*RGB+(y*SIDE+x)*3;local[j..j+3].fill(if k%2==0{240}else{5});}}}
+        // High residual from foreground activity is not misreported as a
+        // still that would justify extra motion.
+        assert!(aggregate_fixture(&local,8.).is_none());
+    }
+    #[tokio::test]
+    async fn actual_ffmpeg_same_lag_selected_raw_windows(){
+        // Original technical RGB frame sequence at 8fps. First 2 seconds
+        // still, second 2 seconds has a known pixel translation per sample.
+        // Encoding and native bounded seeking/decoding are genuine.
+        let root=std::env::temp_dir().join(format!("eg-motion-fixture-{}",uuid::Uuid::new_v4().simple()));
+        struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(root.clone());std::fs::create_dir_all(root.join("media")).unwrap();
+        let id="abcdef1234567890abcdef1234567890".to_string();
+        let rgb=root.join("original.rgb");let mut bytes=texture_frames(16,0);bytes.extend(texture_frames(16,2));std::fs::write(&rgb,&bytes).unwrap();
+        let path=root.join("media").join(format!("{id}.mp4"));
+        assert!(std::process::Command::new("ffmpeg").args(["-v","error","-y","-f","rawvideo","-pixel_format","rgb24","-video_size","48x48","-framerate","8","-i"]).arg(&rgb)
+            .args(["-c:v","libx264","-crf","0","-pix_fmt","yuv420p","-threads","1"]).arg(&path).status().unwrap().success());
+        let asset=Asset{id:id.clone(),name:"Original synthetic translation".into(),kind:"video".into(),url:format!("/media/{id}.mp4"),duration:4.,source:None,voiceover:None,efhub_capture:None};
+        let plan=crate::footage::FootagePlan{shots:vec![
+            crate::footage::Shot{source_in_frames:0,frames:48,score:0.8},
+            crate::footage::Shot{source_in_frames:72,frames:48,score:0.8}],
+            source_frames:120,sample_count:8,has_audio:false,duration_frames:96,display_aspect:1.,landscape:false};
+        let cancel=AtomicBool::new(false);let original=std::fs::read(&path).unwrap();
+        let measured=raw_shot_motion(&root,&asset,&plan,30,&cancel).await.unwrap();
+        println!("actual decoded shot-local motion {measured:?}");
+        assert_eq!(measured.len(),2);
+        assert_eq!(measured[0].as_ref().unwrap().p75,0.);
+        assert!(measured[1].as_ref().unwrap().mobile());
+        let reference=aggregate_fixture(&texture_frames(8,2),8.).unwrap();
+        assert!(contained_motion_amount(Some(&reference),measured[0].as_ref(),1.6).is_some());
+        assert!(contained_motion_amount(Some(&reference),measured[1].as_ref(),1.6).is_none());
+        assert_eq!(original,std::fs::read(&path).unwrap());
+        let mut short=plan.clone();short.shots[0].frames=20;
+        assert!(raw_shot_motion(&root,&asset,&short,30,&cancel).await.unwrap()[0].is_none());
+        cancel.store(true,Ordering::Relaxed);
+        assert_eq!(raw_shot_motion(&root,&asset,&plan,30,&cancel).await.unwrap_err(),CANCELLED);
+    }
     fn solid(rgb:[u8;3])->Vec<u8>{let mut v=Vec::with_capacity(RGB);for _ in 0..PIXELS{v.extend_from_slice(&rgb);}v}
     #[test]
     fn persistent_color_cuts_and_short_flash_are_distinguished(){

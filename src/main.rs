@@ -1815,9 +1815,20 @@ fn compose_highlight_with_handles(
     Ok(next)
 }
 
-fn compose_reference(
+fn reference_motion_disabled(brief:&str)->bool{
+    let words=brief.split(|c:char|!c.is_alphanumeric()).filter(|s|!s.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
+    let text=format!(" {} ",words.join(" "));
+    ["no motion","no zoom","no camera motion","no camera movement","no movement","no animation",
+        "without motion","without zoom","without camera motion","no zooming","static framing","static camera","keep framing"].iter().any(|p|text.contains(&format!(" {p} ")))
+}
+#[cfg(test)]
+fn compose_reference(snapshot:&Project,g:&Generate,raw:&Asset,reference:&Asset,plan:&footage::FootagePlan,
+    profile:&reference_style::ReferenceStyle,source_audio:Option<&Asset>)->Result<Project,String>{
+    compose_reference_with_motion(snapshot,g,raw,reference,plan,profile,source_audio,&[])
+}
+fn compose_reference_with_motion(
     snapshot:&Project,g:&Generate,raw:&Asset,reference:&Asset,plan:&footage::FootagePlan,
-    profile:&reference_style::ReferenceStyle,source_audio:Option<&Asset>
+    profile:&reference_style::ReferenceStyle,source_audio:Option<&Asset>,raw_motion:&[Option<reference_style::MotionAggregate>]
 )->Result<Project,String>{
     use reference_edit::{ReferenceEditSnapshot,grade,transition_brief};
     let mut source_plan=plan.clone();
@@ -1843,25 +1854,38 @@ fn compose_reference(
     next.title="Reference Edit".into();
     next.brief=if g.brief.trim().is_empty(){"Reference-style raw footage edit".into()}else{g.brief.clone()};
     let adjustment=grade(profile);
+    let fps=snapshot.fps;
+    let handles=next.clips.iter().filter(|c|c.track=="Media").zip(&plan.shots)
+        .map(|(c,shot)|((c.duration*fps as f64).round()as u32).saturating_sub(shot.frames)).collect::<Vec<_>>();
     for (k,c) in next.clips.iter_mut().filter(|c|c.track=="Media").enumerate(){
         c.effects.brightness=adjustment.brightness;
         c.effects.contrast=adjustment.contrast;
         c.effects.saturation=adjustment.saturation;
         c.effects.fit="contain".into();
         c.effects.ambient=g.reference_soft_backdrop;
-        // A modest native push/pull may preserve the energy of a more mobile
-        // reference when the raw footage is relatively static. Never crop,
-        // synthesize frames or copy an exact camera path.
-        let more_motion=profile.raw_look.as_ref().is_some_and(|r|r.motion_samples>=2
-            &&profile.look.motion_samples>=2&&profile.look.global_motion>r.global_motion+0.025);
-        let last=(c.duration*snapshot.fps as f64).round()as u32;
-        if more_motion&&last>=snapshot.fps{
-            use keyframes::{Keyframe,Property,LINEAR};
-            let (from,to)=if k%2==0{(0.96,1.0)}else{(1.0,0.96)};
-            c.keyframes.extend([
-                Keyframe::new(Property::Scale,0,from,[0.42,0.,0.58,1.]),
-                Keyframe::new(Property::Scale,last-1,to,LINEAR)
-            ]);
+        // Same lag, same spatial resolution; only a reliably stable core
+        // receives a bounded contained push. Legacy/incomplete diagnostics
+        // never justify animation. Neither incoming nor outgoing dissolve
+        // overlap changes scale. No crop, retiming or source replacement.
+        if !reference_motion_disabled(&g.brief)&&raw_motion.len()==plan.shots.len(){
+            let core=plan.shots[k].frames;
+            let incoming=handles[k];
+            let outgoing=handles.get(k+1).copied().unwrap_or(0);
+            let last=core+incoming-1;
+            let end=last.saturating_sub(outgoing);
+            let ramp=end.saturating_sub(incoming);
+            if core>=fps&&ramp>=fps/2{
+                let seconds=ramp as f64/fps as f64;
+                if let Some(amount)=reference_style::contained_motion_amount(profile.motion.as_ref(),raw_motion[k].as_ref(),seconds.max(1.)){
+                    use keyframes::{Keyframe,Property,LINEAR};
+                    let amount=amount.min(0.035*seconds);
+                    let initial=1.-amount;
+                    c.keyframes.push(Keyframe::new(Property::Scale,0,initial,if incoming>0{LINEAR}else{[0.42,0.,0.58,1.]}));
+                    if incoming>0{c.keyframes.push(Keyframe::new(Property::Scale,incoming,initial,[0.42,0.,0.58,1.]));}
+                    c.keyframes.push(Keyframe::new(Property::Scale,end,1.,LINEAR));
+                    if end<last{c.keyframes.push(Keyframe::new(Property::Scale,last,1.,LINEAR));}
+                }
+            }
         }
         if c.asset_id!=raw.id{return Err("Reference analysis attempted to use non-raw media".into());}
     }
@@ -1907,14 +1931,20 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     if g.preserve_original_audio&&plan.has_audio&&raw.duration>120. {
         return Err("Raw original audio extraction supports recordings up to 120 seconds; choose shorter footage or explicitly mute raw audio".into());
     }
+    // Same-lag local motion analysis is optional and only triggered by
+    // reliable mobile reference evidence; it cannot change source selection.
+    let raw_motion=if !reference_motion_disabled(&g.brief)&&profile.motion.as_ref().is_some_and(|m|m.mobile()){
+        job_event(a,"Motion","editing","Measuring bounded selected raw-shot windows at the reference sampling lag").await;
+        reference_style::raw_shot_motion(&a.root,&raw,&plan,fps,&a.cancel).await?
+    }else{vec![]};
     // Validate native clip coverage and aggregate grade BEFORE deriving audio.
-    compose_reference(&snapshot,&g,&raw,&reference,&plan,&profile,None)?;
+    compose_reference_with_motion(&snapshot,&g,&raw,&reference,&plan,&profile,None,&raw_motion)?;
     let original=if g.preserve_original_audio&&plan.has_audio{
         job_event(a,"Sound","editing","Extracting only raw original audio locally, reference audio remains analysis-only").await;
         Some(footage_audio::extract(&a.root,&raw,&a.cancel).await?.ok_or("Raw original audio could not be recovered")?)
     }else{None};
     let result=async{
-        let next=compose_reference(&snapshot,&g,&raw,&reference,&plan,&profile,original.as_ref())?;
+        let next=compose_reference_with_motion(&snapshot,&g,&raw,&reference,&plan,&profile,original.as_ref(),&raw_motion)?;
         let mut i=a.inner.lock().await;
         if a.cancel.load(Ordering::SeqCst)||i.p.revision!=snapshot.revision{
             return Err("Edit cancelled or timeline changed; previous project preserved".into());
@@ -1945,7 +1975,8 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
                 event(&mut i,"Motion","done",&format!("Mixed reference evidence: native moving dissolves {actual}/{boundaries} (target {target}; limited by safe raw handles). Other boundaries stay hard cuts."),None);
             }
         }
-        event(&mut i,"Motion","done","Native direct cuts, moving-frame handles and bounded motion adaptation follow broad style, not reference cut sequence",None);
+        let animated=clips.iter().filter(|c|c.track=="Media"&&c.keyframes.iter().any(|k|k.property==keyframes::Property::Scale)).count();
+        event(&mut i,"Motion","done",&format!("Native direct cuts and moving-frame handles follow broad style; {animated} raw shots received evidence-gated contained scale motion (no copied path)."),None);
         if g.reference_soft_backdrop {event(&mut i,"Colour","done","User-enabled soft raw-frame backdrop fills aspect-ratio bars where present; full foreground stays contained",None);}
         event(&mut i,"Sound","done",if original.is_some(){"Raw original audio follows selected source intervals"}else{"No reference sound or music copied; output silent"},None);
         event(&mut i,"Cut","done",&format!("Actual edit: {} chronological source shots, exact {} output frames",plan.shots.len(),plan.duration_frames),None);
@@ -2075,7 +2106,7 @@ mod footage_workflow_tests {
                 shots_per_minute:60.,duration_fractions:[0.,1.,0.,0.],confidence:0.8},
             transitions:None,
             look:Look{brightness:0.6,contrast:0.25,saturation:0.6,global_motion:0.09,motion_samples:45},
-            raw_look:Some(Look{brightness:0.4,contrast:0.2,saturation:0.3,global_motion:0.02,motion_samples:7}),
+            motion:None,raw_look:Some(Look{brightness:0.4,contrast:0.2,saturation:0.3,global_motion:0.02,motion_samples:7}),
             raw_look_sample_count:8,raw_look_sampled_seconds:Some(8.),audio:None,rhythm:None,
         };
         profile.validate_profile().unwrap();
@@ -2088,7 +2119,7 @@ mod footage_workflow_tests {
         assert!(!edited.clips.iter().any(|c|c.track=="Graphics"));
         let media=edited.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
         assert_eq!(media.len(),2);assert!(media.iter().all(|c|c.asset_id==raw.id&&c.effects.fit=="contain"&&c.effects.brightness>1.&&c.effects.saturation>1.));
-        assert!(media.iter().any(|c|c.keyframes.iter().any(|k|k.property==keyframes::Property::Scale)));
+        assert!(media.iter().all(|c|c.keyframes.iter().all(|k|k.property!=keyframes::Property::Scale)));
         assert!(media.iter().all(|c|!c.effects.ambient));
         g.reference_soft_backdrop=true;
         let with_backdrop=compose_reference(&snapshot,&g,&raw,&reference,&plan,&profile,Some(&original)).unwrap();
@@ -2127,6 +2158,45 @@ mod footage_workflow_tests {
         assert!((cuts[1].start-cuts[0].start-cuts[0].duration).abs()<1e-6);
 
     }
+
+    #[test]
+    fn same_lag_motion_only_stable_core_and_overlap_holds(){
+        use crate::{footage::{FootagePlan,Shot},reference_style::MotionAggregate,keyframes::Property};
+        let reference=asset(&"a".repeat(32),"video");let raw=asset(&"b".repeat(32),"video");let original=asset(&"c".repeat(32),"audio");
+        let mut snapshot=Project::default();snapshot.assets.extend([reference.clone(),raw.clone()]);
+        let mut profile=mixed_profile();
+        profile.motion=Some(MotionAggregate{median:0.4,p75:0.6,usable_pairs:7,total_pairs:7});
+        profile.transitions=Some(reference_style::TransitionCharacter{abrupt_candidates:0,fade_dip_candidates:0,dissolve_candidates:4,fractions:[0.,0.,1.],confidence:0.75});
+        profile.validate_profile().unwrap();
+        let mut g=request("Reference Edit");g.duration=6.;g.local_design=typography::LocalDesign::ReferenceEdit;
+        let plan=FootagePlan{shots:vec![Shot{source_in_frames:0,frames:60,score:0.8},
+            Shot{source_in_frames:90,frames:60,score:0.8},Shot{source_in_frames:180,frames:60,score:0.8}],
+            source_frames:360,sample_count:20,has_audio:true,duration_frames:180,landscape:true,display_aspect:16./9.};
+        let still=MotionAggregate{median:0.,p75:0.,usable_pairs:7,total_pairs:7};
+        let mobile=MotionAggregate{median:0.4,p75:0.6,usable_pairs:7,total_pairs:7};
+        let q=vec![Some(still.clone()),Some(still),Some(mobile)];
+        let canonical=compose_reference(&snapshot,&g,&raw,&reference,&plan,&profile,Some(&original)).unwrap();
+        let edited=compose_reference_with_motion(&snapshot,&g,&raw,&reference,&plan,&profile,Some(&original),&q).unwrap();
+        let media=edited.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
+        let scale=|c:&Clip|c.keyframes.iter().filter(|k|k.property==Property::Scale).map(|k|(k.frame,k.value)).collect::<Vec<_>>();
+        assert!(!scale(media[0]).is_empty()&&!scale(media[1]).is_empty()&&scale(media[2]).is_empty());
+        for i in 0..2{
+            let keys=scale(media[i]);let incoming=(media[i].duration*30.).round()as u32-60;
+            let outgoing=(media[i+1].duration*30.).round()as u32-60;
+            let last=(media[i].duration*30.).round()as u32-1;
+            assert!(keys.iter().all(|(_,v)|(0.94..=1.).contains(v)));
+            assert!(keys.windows(2).all(|w|w[0].1<=w[1].1));
+            if incoming>0{assert_eq!(keys[0].1,keys[1].1);assert_eq!(keys[1].0,incoming);}
+            if outgoing>0{assert_eq!(keys[keys.len()-2],(last-outgoing,1.));assert_eq!(*keys.last().unwrap(),(last,1.));}
+        }
+        let strip=|p:&Project|{let mut clips=p.clips.clone();for c in &mut clips{c.id.clear();c.keyframes.retain(|k|k.property!=Property::Scale);}clips};
+        assert_eq!(strip(&canonical),strip(&edited),"motion must not alter timeline, fades or geometry");
+        for brief in ["no-motion","no zoom","without camera motion","static framing"]{
+            g.brief=brief.into();
+            let no=compose_reference_with_motion(&snapshot,&g,&raw,&reference,&plan,&profile,Some(&original),&q).unwrap();
+            assert!(no.clips.iter().all(|c|scale(c).is_empty()),"{brief}");
+        }
+    }
     fn mixed_profile()->reference_style::ReferenceStyle{
         use reference_style::{ReferenceStyle,Cadence,Look,TransitionCharacter};
         ReferenceStyle{duration_seconds:5.,display_aspect:16./9.,landscape:true,sampling_fps:8.,sample_count:40,
@@ -2135,7 +2205,7 @@ mod footage_workflow_tests {
             transitions:Some(TransitionCharacter{abrupt_candidates:2,fade_dip_candidates:0,dissolve_candidates:2,
                 fractions:[0.5,0.,0.5],confidence:0.75}),
             look:Look{brightness:0.4,contrast:0.2,saturation:0.3,global_motion:0.,motion_samples:9},
-            raw_look:Some(Look{brightness:0.4,contrast:0.2,saturation:0.3,global_motion:0.,motion_samples:9}),
+            motion:None,raw_look:Some(Look{brightness:0.4,contrast:0.2,saturation:0.3,global_motion:0.,motion_samples:9}),
             raw_look_sample_count:12,raw_look_sampled_seconds:Some(12.),audio:None,rhythm:None}
     }
     #[test]

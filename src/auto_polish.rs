@@ -268,7 +268,7 @@ mod tests {
                 shots_per_minute:60.,duration_fractions:[0.,1.,0.,0.],confidence:0.8},
             transitions:None,
             look:Look{brightness:0.6,contrast:0.25,saturation:0.6,global_motion:0.09,motion_samples:45},
-            raw_look:None,raw_look_sample_count:0,raw_look_sampled_seconds:None,audio:None,rhythm:None,
+            motion:None,raw_look:None,raw_look_sample_count:0,raw_look_sampled_seconds:None,audio:None,rhythm:None,
         };
         for id in ["a".repeat(32), "b".repeat(32)] {
             p.assets.push(Asset { id:id.clone(),name:"Original reference fixture".into(),kind:"video".into(),

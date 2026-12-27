@@ -38,7 +38,17 @@ fn robust(mut errors: [f64; BLOCKS]) -> f64 {
     errors[..12].iter().sum::<f64>() / 12.
 }
 
-pub fn motion_metrics(a: &[u8], b: &[u8], side: usize) -> Option<MotionMetrics> {
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub(crate) struct TranslationEvidence {
+    pub metrics:MotionMetrics,
+    pub confidence:f64,
+    pub zero_error:f64,
+    pub search_edge:bool,
+}
+pub fn motion_metrics(a:&[u8],b:&[u8],side:usize)->Option<MotionMetrics>{
+    translation_evidence(a,b,side).map(|e|e.metrics)
+}
+pub(crate) fn translation_evidence(a: &[u8], b: &[u8], side: usize) -> Option<TranslationEvidence> {
     if !(32..=128).contains(&side) || a.len() != side * side || b.len() != side * side {
         return None;
     }
@@ -47,6 +57,7 @@ pub fn motion_metrics(a: &[u8], b: &[u8], side: usize) -> Option<MotionMetrics> 
     let zero_score = robust(zero);
     let mut best = zero;
     let mut shift = 0.;
+    let mut search_edge=false;
     let mut best_score = zero_score;
     let r = radius as isize;
     for dy in -r..=r {
@@ -60,6 +71,7 @@ pub fn motion_metrics(a: &[u8], b: &[u8], side: usize) -> Option<MotionMetrics> 
             if score < best_score {
                 best_score = score;
                 shift = length;
+                search_edge=dx.abs()==r||dy.abs()==r;
                 best = errors;
             }
         }
@@ -72,7 +84,7 @@ pub fn motion_metrics(a: &[u8], b: &[u8], side: usize) -> Option<MotionMetrics> 
     let residual = best.iter().sum::<f64>() / BLOCKS as f64;
     let widespread = best.iter().filter(|x| **x > 0.15).count() as f64 / BLOCKS as f64;
     let abrupt = ((fitted - 0.10) / 0.21).clamp(0., 1.) * widespread;
-    Some(MotionMetrics { global_shift, residual, abrupt })
+    Some(TranslationEvidence{metrics:MotionMetrics { global_shift, residual, abrupt },confidence,zero_error:zero_score,search_edge})
 }
 
 /// Give mild credit for localized compensated change; downgrade widespread
