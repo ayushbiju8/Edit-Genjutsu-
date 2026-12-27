@@ -49,11 +49,15 @@ const waves = new Map();
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 function defaultRole(project, asset) {
+  // Generated speech is scene-bound (often several Voice clips per project),
+  // not a reusable whole-video narrator. Keep it on the existing timeline;
+  // only an explicit Audio roles choice can reuse it in a new edit.
+  if (asset.voiceover) return 'ignore';
   const clip = project.clips.find(c => c.asset_id === asset.id && audioTracks.has(c.track));
   if (clip) return {Voice:'narration',Music:'music',SFX:'sfx'}[clip.track];
   // Legacy default, visible and changeable: first audio file is narration.
   return !project.clips.some(c=>audioTracks.has(c.track))
-    && project.assets.find(a=>a.kind==='audio')?.id === asset.id ? 'narration' : 'ignore';
+    && project.assets.find(a=>a.kind==='audio'&&!a.voiceover)?.id === asset.id ? 'narration' : 'ignore';
 }
 export function roleForAsset(project, asset) {
   syncDraft(project);
@@ -79,7 +83,7 @@ export function initAudioControls(projectGetter, projectIdGetter) {
   panelHead.append(button);
   dialog=document.createElement('dialog');dialog.id='audioRolesDialog';
   const title=document.createElement('h3');title.textContent='Imported audio roles';
-  const explain=document.createElement('p');explain.textContent='Choose the narration, optional music bed and effects for Generate edit. Only Narration is sent to your locally configured speech recognizer.';
+  const explain=document.createElement('p');explain.textContent='Choose the narration, optional music bed and effects for Generate edit. Generated scene narration is not reused unless explicitly selected here. Only Narration is sent to your locally configured speech recognizer.';
   list=document.createElement('div');list.className='audio-role-list';
   const timing=document.createElement('label');timing.className='audio-role-row';
   const timingLabel=document.createElement('span');timingLabel.textContent='Caption timing';

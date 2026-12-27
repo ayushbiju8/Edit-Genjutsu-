@@ -20,7 +20,8 @@ pub enum AudioRole {
 }
 pub type Assignments = HashMap<String, AudioRole>;
 
-/// Omitted assignments retain the old API's first-audio behavior; an explicit
+/// Omitted assignments retain the old API's first imported audio behavior;
+/// previously generated narration cues are never reused without selection. An explicit
 /// empty mapping means no audio. Explicit roles refer only to current imports.
 pub fn assignments<'a>(
     assets: &'a [Asset],
@@ -29,7 +30,7 @@ pub fn assignments<'a>(
     let Some(roles) = roles else {
         return Ok(assets
             .iter()
-            .find(|a| a.kind == "audio")
+            .find(|a| a.kind == "audio" && a.voiceover.is_none())
             .map(|a| vec![(a, AudioRole::Narration)])
             .unwrap_or_default());
     };
@@ -280,6 +281,19 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn generated_cues_require_explicit_selection_for_new_edits() {
+        let mut cue=a("generated",1.);
+        cue.voiceover=Some(crate::voiceover::Provenance{
+            engine:crate::voiceover::VoiceEngine::Piper,synthetic:true,sample_rate:16000,channels:1,
+            original_samples:16000,padded_samples:16000,processing:None,
+        });
+        assert!(assignments(&[cue.clone()],None).unwrap().is_empty());
+        let assets=vec![cue,a("imported",2.)];
+        assert_eq!(assignments(&assets,None).unwrap()[0].0.id,"imported");
+        let chosen=assignments(&assets,Some(&HashMap::from([("generated".into(),AudioRole::Narration)]))).unwrap();
+        assert_eq!(chosen[0].0.id,"generated");
     }
     #[test]
     fn peak_buckets_preserve_silence_and_negative_full_scale() {

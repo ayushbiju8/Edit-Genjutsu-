@@ -23,3 +23,16 @@ test('preview gain matches linear clip-local fade envelope and bounded timeline'
  assert.equal(audioGainAt(c,5),0);
  assert.equal(audioGainAt({volume:.75,duration:1},.5),.75);
 });
+
+test('generated scene narration is not inferred as a new edit narrator',()=>{
+ const generated=Array.from({length:5},(_,i)=>({id:'g'+i,kind:'audio',voiceover:{engine:'piper',synthetic:true,processing:{version:1}}}));
+ const cloud={id:'cloud',kind:'audio',voiceover:{engine:'elevenlabs',synthetic:true}};
+ const speech={id:'speech',kind:'audio'},music={id:'music',kind:'audio'};
+ const assets=[...generated,cloud,speech,music];
+ const clips=[...generated,cloud].map(a=>({asset_id:a.id,track:'Voice'}));
+ const defaults=Object.fromEntries([...generated,cloud].map(a=>[a.id,'ignore']));
+ assert.deepEqual(audioRoles({assets,clips}),{...defaults,speech:'ignore',music:'ignore'});
+ assert.deepEqual(audioRoles({assets,clips:[]}),{...defaults,speech:'narration',music:'ignore'});
+ assert.deepEqual(audioRoles({assets,clips:[...clips,{asset_id:'speech',track:'Voice'},{asset_id:'music',track:'Music'}]}),{...defaults,speech:'narration',music:'music'});
+ assert.equal(trackForAsset({assets,clips},generated[0]),'Voice'); // manual timeline use remains possible
+});

@@ -324,3 +324,26 @@ returning Eiffel Tower (one official request, no retry). The user still
 must select and review the real entity and facts. This does not establish
 a successful live facts/photos/narration chain. Initial text search
 failure in a separate live test remained a safe, visible upstream error.
+
+A further actual post-narration restart exposed an ordinary-generation
+audio-role regression: the UI inferred all five previously generated
+scene cues as separate narration inputs, so the generic API rejected
+the new edit. Generated voiceover assets now default to Ignore for new
+generation (including the legacy omitted-roles API path), while explicit
+user role selections and existing clips are preserved. Actual native
+restart of the five-cue workspace confirmed five Ignore defaults, explicit
+one-cue reuse remained selectable, and a subsequent Classic generation
+succeeded with no stale Voice clips or Data Story snapshot reused.
+
+The corrected Reference Edit analyzer was separately exercised with
+actual comparably paced four-shot abrupt and four-shot moving-dissolve
+original references. Both 15-second outputs fully decoded 450 frames.
+The gradual reference now yielded exactly three interior dissolve
+boundaries, median 3.21875 seconds, and three 13-frame moving raw
+cross-dissolves with matched original audio fades. The abrupt reference
+median 3.34375 seconds produced direct cuts. All sampled source barcodes
+matched exact raw frames; independent mixed transition probes confirmed
+real advancing source frames, preview/export MAE was below 1.01/255,
+and raw audio correlation exceeded .99993 with negligible reference-only
+tone. This is a specific corrected synthetic fixture, not universal trend
+recognition.
