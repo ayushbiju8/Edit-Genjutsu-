@@ -34,10 +34,19 @@ pub fn grade(p:&ReferenceStyle)->Grade{
             saturation:ratio(p.look.saturation,raw.saturation,0.75,1.30)}
     }else{Grade{brightness:1.,contrast:1.,saturation:1.}}
 }
-/// Fast measured cadence suggests crisp direct cuts; slow cadence suggests
-/// restrained real-frame dissolves where the raw source has usable handles.
-/// No attempt to reconstruct or infer a reference-specific transition.
+/// Prefer repeatedly supported aggregate transition character over merely
+/// guessing from the cadence. Gradual evidence requests native moving
+/// dissolves rather than reproducing a particular reference transition.
+/// An opening/closing fade alone is not evidence about interior boundaries.
 pub fn transition_brief(p:&ReferenceStyle)->&'static str {
+    use crate::reference_style::TransitionPreference;
+    if p.cadence.cut_candidates>0 {
+        match p.transitions.as_ref().and_then(|t|t.preference()) {
+            Some(TransitionPreference::Abrupt)=>return "hard cuts",
+            Some(TransitionPreference::Gradual)=>return if p.cadence.median_shot_seconds<1.7{"dynamic"}else{"smooth transitions"},
+            None=>{}
+        }
+    }
     if p.cadence.confidence>=0.45&&p.cadence.median_shot_seconds<1.7{"hard cuts"}
     else if p.cadence.confidence>=0.45&&p.cadence.median_shot_seconds>=3.0{"smooth transitions"}
     else{"dynamic"}

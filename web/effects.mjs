@@ -26,8 +26,8 @@ export function filterString(e,canvasWidth=1080,logicalWidth=1080){
  return filters.join(' ')||'none';
 }
 // Each immutable decoded still owns at most one 96-pixel-long cached matte.
-// Replacing/releasing the image releases the cache; videos never enter it.
-// Blur is paid once at tiny resolution, not per preview/export frame.
+// Replacing/releasing the image releases the cache. Still blur is paid once.
+// Videos use a separate bounded pair of tiny surfaces, refreshed synchronously.
 const ambientCache=new WeakMap();
 function ambientMatte(image,width,height){
  const scale=96/Math.max(width,height),w=Math.max(1,Math.round(width*scale)),h=Math.max(1,Math.round(height*scale));
@@ -46,6 +46,37 @@ function ambientMatte(image,width,height){
  ctx.fillStyle='rgba(14,17,24,0.23)';ctx.fillRect(0,0,w,h);
  ambientCache.set(image,canvas);return canvas;
 }
+const videoMatteCache=new WeakMap();
+function videoAmbientMatte(video,width,height){
+ const scale=96/Math.max(width,height),w=Math.max(1,Math.round(width*scale)),h=Math.max(1,Math.round(height*scale));
+ let entry=videoMatteCache.get(video);
+ if(!entry||entry.matte.width!==w||entry.matte.height!==h){
+  const scratch=document.createElement('canvas'),matte=document.createElement('canvas');
+  scratch.width=matte.width=w;scratch.height=matte.height=h;
+  entry={scratch,matte,sourceCtx:scratch.getContext('2d',{alpha:false}),matteCtx:matte.getContext('2d',{alpha:false})};
+  videoMatteCache.set(video,entry);
+ }
+ const {scratch,matte,sourceCtx,matteCtx}=entry;
+ // The source is the very same paused/seeked element used for the sharp draw.
+ // Never seek, prefetch, or cache a video image by timestamp. Every render
+ // samples its actual currently presented frame and then paints synchronously.
+ // The blur input and destination are tiny even when the original is 4K.
+ sourceCtx.fillStyle='#151820';sourceCtx.fillRect(0,0,w,h);
+ sourceCtx.save();
+ try{
+  sourceCtx.translate(w/2,h/2);sourceCtx.imageSmoothingEnabled=true;sourceCtx.imageSmoothingQuality='high';
+  sourceCtx.drawImage(video,...fitRect(video.videoWidth,video.videoHeight,'cover',w,h));
+ }finally{sourceCtx.restore()}
+ matteCtx.fillStyle='#151820';matteCtx.fillRect(0,0,w,h);
+ matteCtx.save();
+ try{
+  matteCtx.translate(w/2,h/2);
+  if('filter' in matteCtx)matteCtx.filter='blur(7px) brightness(0.50) saturate(0.65)';
+  const z=1.45;matteCtx.drawImage(scratch,-w*z/2,-h*z/2,w*z,h*z);
+ }finally{matteCtx.restore()}
+ matteCtx.fillStyle='rgba(14,17,24,0.23)';matteCtx.fillRect(0,0,w,h);
+ return matte;
+}
 function drawAmbientBars(ctx,image,g,foreground){
  // Draw only the uncovered area, never an underlay beneath the foreground.
  // This preserves exact sharp pixels, including transparency and opacity fades
@@ -57,7 +88,8 @@ function drawAmbientBars(ctx,image,g,foreground){
   ctx.beginPath();ctx.rect(-g.width/2,-g.height/2,g.width,g.height);
   ctx.rect(x,y,w,h);ctx.clip('evenodd');
   ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality='high';
-  ctx.drawImage(ambientMatte(image,g.width,g.height),-g.width/2,-g.height/2,g.width,g.height);
+  const matte=image.videoWidth?videoAmbientMatte(image,g.width,g.height):ambientMatte(image,g.width,g.height);
+  ctx.drawImage(matte,-g.width/2,-g.height/2,g.width,g.height);
  }finally{ctx.restore()}
 }
 export function drawSource(ctx,loaded,clip,t,fps,spec,accent,canvasWidth){
@@ -78,7 +110,7 @@ export function drawSource(ctx,loaded,clip,t,fps,spec,accent,canvasWidth){
   if(!w||!h)return;
   ctx.beginPath();ctx.rect(-g.width/2,-g.height/2,g.width,g.height);ctx.clip();
   const foreground=fitRect(w,h,e.fit,g.width,g.height);
-  if(e.ambient&&e.fit==='contain'&&spec.fullBleed&&!e.inset&&loaded.naturalWidth&&!loaded.videoWidth)
+  if(e.ambient&&e.fit==='contain'&&spec.fullBleed&&!e.inset&&(loaded.naturalWidth||(loaded.videoWidth&&loaded.readyState>=2)))
    drawAmbientBars(ctx,loaded,g,foreground);
   const filter=filterString(e,canvasWidth,spec.canvasW||1080);
   if(filter!=='none'){
@@ -123,8 +155,8 @@ export function installMediaEffectsInspector(onFade,onSelect){
  }
  const fit=document.createElement('select');fit.id='effectFit';for(const [v,name]of [['cover','Cover / crop'],['contain','Contain / full source']]){const o=new Option(name,v);fit.append(o)}labeled(panel,'Source fit',fit);
  const frame=document.createElement('input');frame.type='checkbox';frame.id='effectFrame';labeled(panel,'Accent border',frame);
- const ambient=document.createElement('input');ambient.type='checkbox';ambient.id='effectAmbient';labeled(panel,'Soft photo backdrop',ambient);
- ambient.title='Fill empty bars with a dim blurred copy of the still photo (full-bleed contain only).';
+ const ambient=document.createElement('input');ambient.type='checkbox';ambient.id='effectAmbient';labeled(panel,'Soft source backdrop',ambient);
+ ambient.title='Fill empty bars with a dim, softly blurred sample of the same photo or video frame (full-bleed contain only).';
  fit.addEventListener('change',()=>{ambient.disabled=ambient.dataset.available!=='true'||fit.value!=='contain';if(fit.value!=='contain')ambient.checked=false});
  const help=document.createElement('small');help.textContent='Higher layers draw above lower ones. Fit and colour affect media; accent border is legacy/framed only.';help.className='effect-help';help.id='effectHelp';panel.append(help);
  const fade=document.createElement('details');fade.id='fadeEffects';fade.hidden=true;const ftitle=document.createElement('summary');ftitle.textContent='Opacity fade preset';fade.append(ftitle);
@@ -149,10 +181,10 @@ export function syncMediaEffectsInspector(c,locked,project){
  const e=effectsOf(c),inset=!!e.inset;$('effectHelp').textContent=inset?'Full-source inset preserves the complete user-provided screenshot/video. Fit and color filters are locked; native position/scale keys remain editable.':'Higher layers draw above lower ones. Fit and colour affect media; accent border is legacy/framed only.';
  const fields=[['effectLayer','layer'],['effectBrightness','brightness'],['effectContrast','contrast'],['effectSaturation','saturation'],['effectBlur','blur'],['effectFit','fit']];
  for(const [id,key]of fields){$(id).value=e[key];$(id).disabled=locked||!media||(key!=='layer'&&!c?.asset_id)||(inset&&key!=='layer')}
- const ambient=$('effectAmbient'),still=media&&project?.assets.find(a=>a.id===c.asset_id)?.kind==='image'&&!inset;
- ambient.parentElement.hidden=!still;
- ambient.dataset.available=String(!!still&&!locked);
- ambient.checked=!!e.ambient&&e.fit==='contain';ambient.disabled=!still||locked||e.fit!=='contain';
+ const ambient=$('effectAmbient'),asset=media?project?.assets.find(a=>a.id===c.asset_id):null,source=!!asset&&['image','video'].includes(asset.kind)&&!inset&&!asset.efhub_capture;
+ ambient.parentElement.hidden=!source;
+ ambient.dataset.available=String(source&&!locked);
+ ambient.checked=!!e.ambient&&e.fit==='contain';ambient.disabled=!source||locked||e.fit!=='contain';
  $('effectFrame').checked=e.frame;$('effectFrame').disabled=locked||!media||!c?.asset_id||inset;
  for(const id of ['effectFade','effectFadeFrames','effectFadeApply'])$(id).disabled=locked||!visual;
 }

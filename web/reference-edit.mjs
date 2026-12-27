@@ -2,12 +2,12 @@
 export function referenceCandidates(project){
  return (project?.assets||[]).filter(a=>a.kind==='video'&&!a.source&&!a.efhub_capture);
 }
-export function referenceSelection(project,referenceId,footageId,preserve=true,authorized=false){
+export function referenceSelection(project,referenceId,footageId,preserve=true,authorized=false,softBackdrop=false){
  const ids=new Set(referenceCandidates(project).map(a=>a.id));
  if(!ids.has(referenceId)||!ids.has(footageId)||referenceId===footageId)
   throw Error('Choose two distinct locally imported videos: a reference and raw footage.');
  if(!authorized)throw Error('Confirm you have permission to analyze the reference.');
- return {reference_asset_id:referenceId,footage_asset_id:footageId,reference_authorized:true,preserve_original_audio:!!preserve};
+ return {reference_asset_id:referenceId,footage_asset_id:footageId,reference_authorized:true,preserve_original_audio:!!preserve,...(softBackdrop?{reference_soft_backdrop:true}:{})};
 }
 const $=id=>document.getElementById(id);
 let hooks, projectKey='',revisionKey=null,busy=false,result=null;
@@ -16,7 +16,7 @@ const active=()=>$('provider').value==='local'&&$('localDesign').value==='refere
 export function referenceEditActive(){return active()}
 export function referencePayload(project){
  if(!active())return {};
- return referenceSelection(project,$('referenceAsset').value,$('referenceRaw').value,$('referencePreserveAudio').checked,$('referenceAuthorized').checked);
+ return referenceSelection(project,$('referenceAsset').value,$('referenceRaw').value,$('referencePreserveAudio').checked,$('referenceAuthorized').checked,$('referenceSoftBackdrop').checked);
 }
 function status(text){$('referenceStatus').textContent=text}
 function updateOptions(select,clips,exclude=''){
@@ -30,12 +30,13 @@ function updateOptions(select,clips,exclude=''){
 const printable=v=>typeof v==='string'&&v.trim()?v.trim():typeof v==='number'&&Number.isFinite(v)?String(v):'Not measured';
 const number=(v,n=2,suffix='')=>Number.isFinite(v)?v.toFixed(n)+suffix:'–';
 export function styleProfileRows(profile={}){
- const pace=profile.cadence||{},look=profile.look||{};
+ const pace=profile.cadence||{},look=profile.look||{},transitions=profile.transitions;
  return [
   ['Aspect',printable(profile.display_aspect??profile.aspect)],
   ['Duration',number(profile.duration_seconds,2,' s')],
   ['Pacing',number(pace.median_shot_seconds,2,' s median')+' · '+number(pace.shots_per_minute,1,' shots/min')],
   ['Cut estimates',number(pace.cut_candidates,0)+' candidates · '+printable(pace.confidence)],
+  ['Transition character',transitions?number(transitions.abrupt_candidates,0)+' abrupt · '+number(transitions.fade_dip_candidates,0)+' fade/dip · '+number(transitions.dissolve_candidates,0)+' dissolve · evidence '+number(transitions.confidence):'Not measured confidently'],
   ['Color','Brightness '+number(look.brightness)+' · Contrast '+number(look.contrast)+' · Saturation '+number(look.saturation)],
   ['Motion','Global motion '+number(look.global_motion)+' · '+number(look.motion_samples,0)+' samples'],
   ['Sampling',number(profile.sampling_fps,1,' fps')+' · '+number(profile.sample_count,0)+' frames']
@@ -55,7 +56,7 @@ export function syncReferenceEdit(reset=false){
  const {project,projectId,blocked}=hooks.getContext();
  const panel=$('referenceEditPanel'),ref=$('referenceAsset'),raw=$('referenceRaw');
  if(reset||projectKey!==projectId){
-  projectKey=projectId;ref.value=raw.value='';$('referencePreserveAudio').checked=true;$('referenceAuthorized').checked=false;result=null;renderProfile();
+  projectKey=projectId;ref.value=raw.value='';$('referencePreserveAudio').checked=true;$('referenceSoftBackdrop').checked=false;$('referenceAuthorized').checked=false;result=null;renderProfile();
  }
  if(revisionKey!==project?.revision){revisionKey=project?.revision;result=null;renderProfile()}
  const clips=referenceCandidates(project);
@@ -64,7 +65,7 @@ export function syncReferenceEdit(reset=false){
  updateOptions(ref,clips,raw.value);
  updateOptions(raw,clips,ref.value);
  if(result&&(result.id!==ref.value||result.raw!==raw.value)){result=null;renderProfile()}
- for(const el of [ref,raw,$('referencePreserveAudio'),$('referenceAuthorized'),$('referenceImport')])el.disabled=!!blocked||busy;
+ for(const el of [ref,raw,$('referencePreserveAudio'),$('referenceSoftBackdrop'),$('referenceAuthorized'),$('referenceImport')])el.disabled=!!blocked||busy;
  let ready=false;try{referenceSelection(project,ref.value,raw.value,$('referencePreserveAudio').checked,$('referenceAuthorized').checked);ready=true}catch{}
  $('referenceAnalyze').disabled=!!blocked||busy||!ready;
  if(!ready)$('run').disabled=true;
@@ -80,6 +81,7 @@ export function initReferenceEdit(options){
  $('referenceRaw').onchange=changed;
  $('referenceAuthorized').onchange=()=>hooks.changed();
  $('referencePreserveAudio').onchange=()=>hooks.changed();
+ $('referenceSoftBackdrop').onchange=()=>hooks.changed();
  $('referenceAnalyze').onclick=async()=>{
   const {projectId,project,blocked}=hooks.getContext(),id=$('referenceAsset').value,raw=$('referenceRaw').value,revision=project?.revision;
   if(blocked||busy)return;try{referenceSelection(project,id,raw,true,$('referenceAuthorized').checked)}catch{return}

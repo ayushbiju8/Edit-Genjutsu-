@@ -90,7 +90,13 @@ def wait_job(page,before):
     page.wait_for_selector(f'.clip[data-id="{s["project"]["clips"][0]["id"]}"]')
     return s["project"],events
 def verify_profile(profile,fast):
-    assert set(profile)=={"duration_seconds","display_aspect","landscape","sampling_fps","sample_count","cadence","look","raw_look","raw_look_sample_count","raw_look_sampled_seconds","audio"},profile
+    required={"duration_seconds","display_aspect","landscape","sampling_fps","sample_count","cadence","look","raw_look","raw_look_sample_count","raw_look_sampled_seconds","audio"}
+    assert set(profile) in (required,required|{"transitions"}),profile
+    if (t:=profile.get("transitions")) is not None:
+        assert set(t)=={"abrupt_candidates","fade_dip_candidates","dissolve_candidates","fractions","confidence"},t
+        counts=[t[k] for k in ("abrupt_candidates","fade_dip_candidates","dissolve_candidates")]
+        total=sum(counts);assert total>0 and 0.<t["confidence"]<=.85
+        assert all(abs(f-n/total)<1e-6 for f,n in zip(t["fractions"],counts)),t
     c=profile["cadence"]
     assert set(c)=={"cut_candidates","median_shot_seconds","p25_shot_seconds","p75_shot_seconds","shots_per_minute","duration_fractions","confidence"}
     assert c["confidence"]>=.45 and c["cut_candidates"]>=(6 if fast else 2),c
@@ -132,7 +138,11 @@ def check_project(p,raw,reference,profile,preserve):
     target=grade(profile)
     assert all(abs(c["effects"][k]-t)<1e-8 for c in media for k,t in zip(("brightness","contrast","saturation"),target))
     assert all(k["value"]<=1.+1e-7 for c in media for k in c["keyframes"] if k["property"]=="scale")
-    if fast:assert not any(overlaps),overlaps
+    # Slow cadence alone is not gradual transition evidence. A reliably
+    # abrupt reference must remain direct-cut at either cadence.
+    character=profile.get("transitions") or {}
+    abrupt=character.get("confidence",0)>=.45 and character.get("fractions",[0])[0]>=.72
+    if fast or abrupt:assert not any(overlaps),overlaps
     if preserve:
         assert len(voices)==len(media)
         assert all(all(frame(c[k])==frame(v[k]) for k in ("start","duration","source_in")) for c,v in zip(media,voices))

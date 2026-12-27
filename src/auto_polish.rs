@@ -266,6 +266,7 @@ mod tests {
             duration_seconds:8.,display_aspect:9./16.,landscape:false,sampling_fps:8.,sample_count:64,
             cadence:Cadence{cut_candidates:7,median_shot_seconds:1.,p25_shot_seconds:1.,p75_shot_seconds:1.,
                 shots_per_minute:60.,duration_fractions:[0.,1.,0.,0.],confidence:0.8},
+            transitions:None,
             look:Look{brightness:0.6,contrast:0.25,saturation:0.6,global_motion:0.09,motion_samples:45},
             raw_look:None,raw_look_sample_count:0,raw_look_sampled_seconds:None,audio:None,
         };

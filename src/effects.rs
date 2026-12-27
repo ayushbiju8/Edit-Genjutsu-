@@ -42,7 +42,7 @@ pub struct MediaEffects {
     pub saturation: f64,
     /// Blur in 1080-wide logical composition pixels.
     pub blur: f64,
-    /// Source-derived, softly blurred matte for full-bleed contained stills.
+    /// Source-derived, softly blurred matte for full-bleed contained stills or video (explicit opt-in).
     #[serde(default, skip_serializing_if = "is_false")]
     pub ambient: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

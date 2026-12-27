@@ -9,8 +9,16 @@ test('distinct imported local video IDs, explicit authorization and audio defaul
  assert.throws(()=>referenceSelection(p,'x','b',true,true));
  assert.deepEqual(referenceSelection(p,'a','b',undefined,true),{reference_asset_id:'a',footage_asset_id:'b',reference_authorized:true,preserve_original_audio:true});
  assert.equal(referenceSelection(p,'a','b',false,true).preserve_original_audio,false);
+ assert.equal(referenceSelection(p,'a','b',true,true,true).reference_soft_backdrop,true);
+ assert.equal(referenceSelection(p,'a','b',true,true,false).reference_soft_backdrop,undefined);
+ assert.throws(()=>referenceSelection(p,'a','b',true,false,true));
 });
 test('measured profile fields only, no guessed style',()=>{
  const rows=Object.fromEntries(styleProfileRows({display_aspect:'9:16',duration_seconds:12.5,cadence:{median_shot_seconds:1,shots_per_minute:60},look:{brightness:.6,contrast:.5,saturation:.2,global_motion:.03,motion_samples:20},sample_count:30,sampling_fps:2}));
  assert.equal(rows.Aspect,'9:16');assert.equal(rows.Duration,'12.50 s');assert.match(rows.Pacing,/1.00 s median/);assert.match(rows.Motion,/0.03/);assert.match(rows.Sampling,/30 frames/);
+});
+test('optional measured transition character is aggregate and labeled as evidence',()=>{
+ const prior=Object.fromEntries(styleProfileRows({}));assert.equal(prior['Transition character'],'Not measured confidently');
+ const rows=Object.fromEntries(styleProfileRows({transitions:{abrupt_candidates:2,fade_dip_candidates:1,dissolve_candidates:3,confidence:.70}}));
+ assert.equal(rows['Transition character'],'2 abrupt · 1 fade/dip · 3 dissolve · evidence 0.70');
 });

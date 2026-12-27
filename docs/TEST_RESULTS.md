@@ -224,3 +224,40 @@ The five independent workstreams were integrated and tested together, with a sep
 - **Preview**: observed a blank cold frame, stale stopped scrub, and immediate backing-canvas clear on quality changes in the old preview. Atomic private painting eliminated those states in the independent browser fixture; while waiting, the ready previous image is labeled, and missing source displays explicit unavailable state. Settled underlying Canvas pixels matched the previous correct composition exactly at both tested preview resolutions. A separate intermittent strict-seek issue was discovered during repeated exports: one rendered source barcode was the previous frame even after a seek settled. The new original-only packet presentation index and browser confirmation explicitly distinguish same-frame variable-frame-rate intervals from a stale texture. Independent native CFR and VFR fixtures each rendered two byte-identical 120-frame exports; all 108/110 ordinary frames respectively had exact source barcodes, and moving blends/directional transition frames matched their expected source timestamps. The VFR fixture intentionally held the same source interval for 27 samples. A separate audio-leading-offset 120-frame fixture also passed 110 exact ordinary source barcodes. These bounded fixtures establish the corrected seek path on tested source formats, not universal codec support.
 
 A live native Wikidata package run separately resolved the reviewed public Eiffel Tower item Q243, selected three source-backed cards (lattice tower, France and Champ de Mars), produced an actual 450-frame/15s abstract portrait export with no photos or audio requested, decoded all frames, retained exact source credits, and passed Undo/Redo and stale/fabricated pack rejection. Sampled preview/export MAE was 0.588–1.195/255. This was one successful public topic query, not general web-research or visual-quality accuracy.
+
+## v0.23 — reference transition evidence and soft source framing
+
+Original synthetic FFmpeg reference fixtures checked repeated abrupt cuts,
+actual moving dissolves, fade-to-black changes, opening/closing fades, and
+camera pan plus a short flash. In the tested gradual fixtures, supported
+interior-boundary estimates improved from five to two for actual two
+dissolves, six to two for two dips, and six to zero for edge-only fades.
+The explicit hard-cut baseline remained two. A more complex four-shot
+gradual fixture still overcounted some cut-like samples: the detector is
+conservative, misses weaker cases, and does not establish scene-boundary
+accuracy across real-world trends.
+
+The optional native Reference Edit soft backdrop was tested with actual
+portrait reference and landscape raw footage. Two independent 150-frame
+exports used identical source intervals, grade, and synchronized original
+audio, with only the editable ambient flag changed. Sharp foreground
+mean decoded RGB MAE was 0.056/255 (worst sampled frame 0.102/255);
+unused bars changed while all 150 source-color checks corresponded to
+the actual raw frame. Decoded on/off audio correlation was 1.0, and
+reference-only calibration tone power was negligible. Default off,
+project-switch reset, and non-reference option rejection passed.
+
+An independent actual native strict-render A/B used comparable measured
+median reference cadence (3.34375 versus 3.3125 seconds), with three
+abrupt detected changes versus two genuine moving dissolves. The same
+original 32-second raw footage produced two 15-second, four-scene
+1280 × 720 outputs. Hard reference output had no overlapping Media
+intervals; gradual reference output had three 13-frame genuine moving
+overlaps and matched audio fades, with the same selected core source
+ranges. All 450 frames per output decoded, independent sampled source
+barcodes were exact, all three overlap samples combined distinct
+advancing raw-source frames, and preview/export MAE was 0.914–1.008/255.
+Original-audio mix correlations were 0.999952 and 0.999933; synthetic
+reference-only tone power ratios were about 2e−9. This verifies a native
+difference driven by measured transition character rather than cadence
+alone. It does not demonstrate exact arbitrary reference reproduction.

@@ -155,3 +155,21 @@ browser-compatible video decoding. Other origins stop in preflight with
 explicit guidance to prepare a zero-based original rather than silently
 shift the edit timeline. A video stream beginning later inside a zero-based
 container is supported when presentation timestamps match.
+
+## v0.23 — richer reference-style evidence and raw-video framing
+
+Reference analysis estimates dominant abrupt versus gradual transition
+character only from repeated bounded local visual evidence. Strong detected
+gradual windows consolidate cut-like sample candidates into approximate
+interior boundaries; edge fades are not interior cuts. No exact reference
+sequence or visual/audio content is persisted. When evidence is dominant,
+the raw-only editor chooses direct cuts or native moving-frame dissolves
+with available source handles. Low-confidence evidence retains the prior
+selection policy, and the user's explicit hard-cut instruction wins.
+
+An optional default-off Reference Edit soft backdrop fills the unused aspect
+bars with a tiny blurred, dimmed copy of the same displayed raw video frame.
+It keeps the original foreground visible, does not seek again or use a
+reference frame, and remains an ordinary editable Media effect. The support
+works with original and preview proxy video while strict export always uses
+the original.

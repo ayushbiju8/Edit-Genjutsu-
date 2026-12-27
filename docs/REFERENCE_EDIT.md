@@ -10,14 +10,21 @@ bounded aggregate signals used by Generate.
 The local FFmpeg analyzer estimates shot cadence (median/percentiles,
 coarse duration bins and evidence strength), orientation, brightness,
 contrast, saturation, global motion, and optional broad audio-energy
-transient statistics. It discards reference samples; no reference frames,
+transient statistics, plus optional repeated-event estimates of abrupt cuts,
+fades/dips and moving dissolves. Strong gradual evidence can consolidate
+multiple cut-like samples into one approximate internal boundary; opening
+and closing fades do not count as interior edits. It discards reference samples; no reference frames,
 audio samples, melody, speech, titles, logos or exact timestamp sequence
 enter the output. The optional raw look sample supports a gentle relative
 exposure/color adjustment, bounded to conservative factors. A sparse
-sample does not represent every scene. Fast cadence tends toward direct
-cuts; slower cadence can use matched real moving-frame dissolves where
-there are usable raw source handles. The analyzer does not infer exact
-transition effects, object identity, beat sequences or proprietary style.
+sample does not represent every scene. Dominant repeatedly supported abrupt versus gradual evidence takes priority
+over cadence-only transition policy. Gradual evidence can request matched
+real moving-frame dissolves where the raw source has usable handles. Weak
+or ambiguous evidence falls back to cadence. The analyzer does not infer
+exact transition effects, object identity, beat sequences or proprietary style.
+Transition hypotheses are conservative and can miss complex/weak gradual
+changes or overcount cut-like samples. They are not trained classifiers or
+a guarantee of exact scene count on arbitrary references.
 
 Generate uses the raw footage's local salience/quality analysis and
 adjusts preferred shot count and distribution based on the reference
@@ -27,7 +34,9 @@ chronological, non-overlapping, frame-aligned and non-repeating; adjacent
 windows merge, and short/near-full source ranges cannot be artificially
 chopped just to match a cut count. The output uses the reference's broad
 portrait or landscape orientation and contains the raw image rather than
-cropping away people or objects. Native effects are editable. Modest
+cropping away people or objects. The optional soft backdrop uses only the
+same raw frame in the unused side/top bars, leaving foreground containment
+and source timing unchanged. Native effects are editable. Modest
 push/pull keys may be added when raw motion is low relative to the
 reference, without enlarging past the full-frame aperture.
 

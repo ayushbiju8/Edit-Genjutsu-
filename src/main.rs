@@ -685,6 +685,8 @@ struct Generate {
     reference_authorized: bool,
     #[serde(default="preserve_audio_default")]
     preserve_original_audio: bool,
+    #[serde(default)]
+    reference_soft_backdrop: bool,
 }
 fn preserve_audio_default()->bool{true}
 
@@ -746,7 +748,7 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
         reference_style::validate_assets(&a.root,&reference,&raw).map_err(err)?;
         Some((reference,raw))
     }else{
-        if g.reference_asset_id.is_some()||g.reference_authorized{return Err(err("Reference video requires Reference Edit theme"));}
+        if g.reference_asset_id.is_some()||g.reference_authorized||g.reference_soft_backdrop{return Err(err("Reference options require Reference Edit theme"));}
         None
     };
     let footage = if reference_pair.is_some(){None}else{highlight_source(&i.p.assets, &g).map_err(err)?};
@@ -1653,6 +1655,7 @@ fn compose_reference(
         c.effects.contrast=adjustment.contrast;
         c.effects.saturation=adjustment.saturation;
         c.effects.fit="contain".into();
+        c.effects.ambient=g.reference_soft_backdrop;
         // A modest native push/pull may preserve the energy of a more mobile
         // reference when the raw footage is relatively static. Never crop,
         // synthesize frames or copy an exact camera path.
@@ -1682,6 +1685,9 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     let profile=reference_style::analyze(&a.root,&reference,&raw,&a.cancel).await?;
     let target=profile.target_shot_seconds().unwrap_or(4.);
     job_event(a,"Director","planning",&format!("Reference median shot {:.2}s, evidence {:.2}; raw editing target {:.2}s per preferred shot",profile.cadence.median_shot_seconds,profile.cadence.confidence,target)).await;
+    if let Some(character)=profile.transitions.as_ref(){
+        job_event(a,"Motion","planning",&format!("Measured transition character: {} abrupt, {} fade/dip, {} dissolve candidates; broad evidence {:.2}. Native raw-source transitions remain bounded by available handles.",character.abrupt_candidates,character.fade_dip_candidates,character.dissolve_candidates,character.confidence)).await;
+    }
     let requested=(g.duration*fps as f64).round()as u32;
     let source_frames=(raw.duration*fps as f64+1e-6).floor()as u32;
     let maximum=requested.min(source_frames);
@@ -1726,6 +1732,7 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
         let adj=reference_edit::grade(&profile);
         event(&mut i,"Colour","done",&format!("Bounded relative look: brightness {:.2}, contrast {:.2}, saturation {:.2}; contained full raw frame",adj.brightness,adj.contrast,adj.saturation),None);
         event(&mut i,"Motion","done","Native direct cuts, moving-frame handles and bounded motion adaptation follow broad style, not reference cut sequence",None);
+        if g.reference_soft_backdrop {event(&mut i,"Colour","done","User-enabled soft raw-frame backdrop fills aspect-ratio bars where present; full foreground stays contained",None);}
         event(&mut i,"Sound","done",if original.is_some(){"Raw original audio follows selected source intervals"}else{"No reference sound or music copied; output silent"},None);
         event(&mut i,"Cut","done",&format!("Actual edit: {} chronological source shots, exact {} output frames",plan.shots.len(),plan.duration_frames),None);
         event(&mut i,"QA","done","Validated reference-independent raw media, source bounds and timing; full decode follows export",None);
@@ -1852,6 +1859,7 @@ mod footage_workflow_tests {
             duration_seconds:8.,display_aspect:9./16.,landscape:false,sampling_fps:8.,sample_count:64,
             cadence:Cadence{cut_candidates:7,median_shot_seconds:1.,p25_shot_seconds:1.,p75_shot_seconds:1.,
                 shots_per_minute:60.,duration_fractions:[0.,1.,0.,0.],confidence:0.8},
+            transitions:None,
             look:Look{brightness:0.6,contrast:0.25,saturation:0.6,global_motion:0.09,motion_samples:45},
             raw_look:Some(Look{brightness:0.4,contrast:0.2,saturation:0.3,global_motion:0.02,motion_samples:7}),
             raw_look_sample_count:8,raw_look_sampled_seconds:Some(8.),audio:None,
@@ -1867,6 +1875,16 @@ mod footage_workflow_tests {
         let media=edited.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
         assert_eq!(media.len(),2);assert!(media.iter().all(|c|c.asset_id==raw.id&&c.effects.fit=="contain"&&c.effects.brightness>1.&&c.effects.saturation>1.));
         assert!(media.iter().any(|c|c.keyframes.iter().any(|k|k.property==keyframes::Property::Scale)));
+        assert!(media.iter().all(|c|!c.effects.ambient));
+        g.reference_soft_backdrop=true;
+        let with_backdrop=compose_reference(&snapshot,&g,&raw,&reference,&plan,&profile,Some(&original)).unwrap();
+        assert!(with_backdrop.clips.iter().filter(|c|c.track=="Media").all(|c|c.effects.ambient&&c.effects.fit=="contain"&&c.asset_id==raw.id));
+        assert!(with_backdrop.clips.iter().filter(|c|c.track!="Media").all(|c|!c.effects.ambient));
+        let mut off=edited.clips.clone();let mut on=with_backdrop.clips.clone();
+        for c in &mut off {c.id.clear();}
+        for c in &mut on {c.id.clear();c.effects.ambient=false;}
+        assert_eq!(off,on,"Backdrop cannot alter raw intervals, audio, motion or text");
+        g.reference_soft_backdrop=false;
         let voice=edited.clips.iter().filter(|c|c.track=="Voice").collect::<Vec<_>>();
         assert_eq!(voice.len(),2);assert!(voice.iter().all(|c|c.asset_id==original.id));
         let saved:Project=serde_json::from_str(&serde_json::to_string(&edited).unwrap()).unwrap();saved.validate().unwrap();
@@ -1875,6 +1893,25 @@ mod footage_workflow_tests {
         assert!(normal.reference_edit.is_none());
         let muted=compose_reference(&snapshot,&g,&raw,&reference,&plan,&profile,None).unwrap();
         assert!(!muted.clips.iter().any(|c|c.track=="Voice"));
+        // Repeated gradual evidence overrides a fast cadence's usual hard
+        // cuts, but the generated dissolve uses only raw source handles.
+        let mut gradual=profile.clone();
+        gradual.transitions=Some(crate::reference_style::TransitionCharacter{abrupt_candidates:0,fade_dip_candidates:0,dissolve_candidates:2,fractions:[0.,0.,1.],confidence:0.46});
+        gradual.validate_profile().unwrap();
+        assert_eq!(crate::reference_edit::transition_brief(&gradual),"dynamic");
+        let smoothed=compose_reference(&snapshot,&g,&raw,&reference,&plan,&gradual,Some(&original)).unwrap();
+        let mut media=smoothed.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
+        media.sort_by(|a,b|a.start.total_cmp(&b.start));
+        assert_eq!(media.len(),2);assert!(media[1].start<media[0].start+media[0].duration);
+        assert!(media.iter().all(|c|c.asset_id==raw.id));
+        let mut abrupt=gradual.clone();abrupt.transitions=Some(crate::reference_style::TransitionCharacter{abrupt_candidates:2,fade_dip_candidates:0,dissolve_candidates:0,fractions:[1.,0.,0.],confidence:0.47});
+        assert_eq!(crate::reference_edit::transition_brief(&abrupt),"hard cuts");
+        g.brief="hard cuts".into();
+        let optout=compose_reference(&snapshot,&g,&raw,&reference,&plan,&gradual,None).unwrap();
+        let mut cuts=optout.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
+        cuts.sort_by(|a,b|a.start.total_cmp(&b.start));
+        assert!((cuts[1].start-cuts[0].start-cuts[0].duration).abs()<1e-6);
+
     }
     #[test]
     fn existing_video_is_selected_only_when_intent_or_scope_is_explicit() {

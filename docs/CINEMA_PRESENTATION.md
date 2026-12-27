@@ -87,11 +87,44 @@ film-level artistry, semantic cropping, 3D generation or arbitrary effect graphs
 ### Soft still-photo backdrop
 For a Media clip using full-bleed **Contain / full source** (and no
 explicit inset), `effects.ambient: true` fills the unused bars with a dim,
-softly blurred source-derived matte. The Inspector exposes **Soft photo
-backdrop** for still images and disables it for cover fit. The saved default
-is off; existing projects, cover, inset, and video clips are unchanged.
+softly blurred source-derived matte. The Inspector exposes **Soft source
+backdrop** and disables it for cover fit. The saved default
+is off; old project defaults, cover and inset remain unchanged.
 The original sharp foreground is not filtered by the backdrop; the matte only
 fills the bars, respects the clip opacity/geometry, and introduces no
 extra media layer. One low-resolution Canvas per decoded image (96 pixels on its
 longest side) is weakly cached and reused in preview and export. No model,
 separate asset, new network request, or per-frame blur is required.
+
+
+### Opt-in source video backdrop
+The same `effects.ambient: true` control also supports contained original
+video with genuine letterbox/pillarbox bars in a full-bleed composition.
+It is off by default, not a change to Reference Edit's default. The optional
+Inspector checkbox is **Soft source backdrop**; Cover/explicit insets ignore
+it. Protected contextual captures are not proposed in the Inspector.
+The renderer samples only the very same currently presented video element
+used for the foreground, including an optional preview proxy when chosen.
+Strict export still uses the actual original. No reference frame, second
+seek, external resource or generated filler is used. The source frame is
+downsampled to a tiny scratch surface and blurred/dimmed in a second tiny
+surface (each max 96px longest side, reused weakly per video element).
+The foreground is drawn normally; only bars receive the backdrop and the
+clip opacity/geometry is respected. Mismatched media is not stretched or
+cropped in the foreground.
+
+The independent moving-frame browser regression checks original and
+lower-resolution proxy draws through the same seek/render functions,
+backward/forward seeks, exact center pixels, opacity, cover/inset/legacy and
+matching aspect no-ops; it decodes all 60 H.264 frames per aspect and checks
+the matte color corresponds to the actual frame. Tiny Canvas submission
+timings are not end-to-end performance guarantees.
+
+Reference Edit has its own explicit **Soft backdrop for mismatched aspect
+ratio (no crop)** option. It is unchecked when a project opens or switches.
+Generation accepts that opt-in only in the local Reference Edit mode and
+sets the ordinary editable Media ambient flag on raw-source clips, without
+changing the separate raw-audio preference, cut intervals, grade, source
+provenance or reference analysis. The actual Media effects store the applied
+choice; the analysis snapshot need not duplicate it. If the raw and
+composition aspect match, the renderer does nothing.
