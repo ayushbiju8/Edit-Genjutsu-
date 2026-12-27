@@ -67,6 +67,23 @@ pub fn stable_focus(pixels:&[u8])->Option<Focus>{
         prominence:median(found.iter().map(|a|a.area as f64/PIXELS as f64).collect())})
 }
 
+/// Local temporal color-cue proxy for subject-first window selection. This
+/// measures coherent rare-color evidence, not recognized objects or people.
+pub fn cue_strengths(data:&[u8])->Vec<f64>{
+    if data.is_empty()||data.len()%RGB_BYTES!=0{return vec![]}
+    let clusters=data.chunks_exact(RGB_BYTES).map(one).collect::<Vec<_>>();
+    clusters.iter().enumerate().map(|(i,c)|{
+        let Some(c)=c else{return 0.};
+        let compatible=|d:&Cluster|hue_distance(c.hue,d.hue)<=1&&(c.x-d.x).abs()<=0.20&&(c.y-d.y).abs()<=0.20;
+        if !i.checked_sub(1).and_then(|j|clusters.get(j)).and_then(|d|d.as_ref()).is_some_and(compatible)
+            && !clusters.get(i+1).and_then(|d|d.as_ref()).is_some_and(compatible){return 0.}
+        let area=c.area as f64/PIXELS as f64;
+        // Avoid saturated scenery dominating the rank. Tiny stable cues
+        // still give useful evidence but remain deliberately bounded.
+        ((area/0.004).sqrt()).clamp(0.,1.)
+    }).collect()
+}
+
 /// Approve small crop magnification only when all measured matching color
 /// observations remain inside a margin of the proposed clamped aperture.
 pub fn zoom_confident(pixels:&[u8],focus:Focus,source_aspect:f64,target_aspect:f64,zoom:f64)->bool{

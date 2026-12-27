@@ -100,7 +100,7 @@ pub fn diverse_montage_allowed(brief:&str)->bool{
 /// Stable crop focus is editable and leaves the aperture fixed. For explicit
 /// silent montage, favor one existing early confident visual beat as hook;
 /// do not duplicate footage or change the remaining relative source order.
-pub fn apply_framing(p:&mut Project,plan:&FootagePlan,focus:&[Option<crate::reframe::Focus>],samples:&[Option<Vec<u8>>],allow_montage:bool,allow_diverse:bool)->Result<(FootagePlan,FramingReport),String>{
+pub fn apply_framing(p:&mut Project,plan:&FootagePlan,focus:&[Option<crate::reframe::Focus>],samples:&[Option<Vec<u8>>],allow_montage:bool,allow_diverse:bool,allow_zoom:bool)->Result<(FootagePlan,FramingReport),String>{
     let mut report=FramingReport::default();let mut ordered=plan.clone();
     if focus.len()!=plan.shots.len(){return Ok((ordered,report))}
     let mut media=p.clips.iter().enumerate().filter(|(_,c)|c.track=="Media").map(|(i,c)|(i,c.start)).collect::<Vec<_>>();
@@ -114,7 +114,7 @@ pub fn apply_framing(p:&mut Project,plan:&FootagePlan,focus:&[Option<crate::refr
         // A modest local aperture magnification only for a stable,
         // prominent focal cue away from vertical source boundaries.
         // Preserve wide contextual and final establishing beats.
-        if allow_montage&&k+1<focus.len()&&(0.001..=0.02).contains(&f.prominence)
+        if allow_zoom&&k+1<focus.len()&&(0.001..=0.02).contains(&f.prominence)
             &&(0.18..=0.82).contains(&f.y)&&(0.12..=0.88).contains(&f.x)
             &&samples.get(k).and_then(|d|d.as_deref()).is_some_and(|d|crate::reframe::zoom_confident(d,f,plan.display_aspect,target,1.12)){
             c.effects.crop_zoom=Some(1.12);
@@ -220,7 +220,7 @@ mod tests{
   let plan=FootagePlan{shots,source_frames:500,sample_count:35,has_audio:false,duration_frames:180,display_aspect:1.9,landscape:true};
   for i in 0..6{p.clips.push(Clip::new("Scenes",i as f64,1.,""));let mut m=Clip::new("Media",i as f64,1.,"raw");m.source_in=i as f64*50./30.;m.effects.fit="cover".into();p.clips.push(m);}
   let mut focus=vec![None;6];focus[2]=Some(Focus{x:0.25,y:0.5,prominence:0.004});
-  let (ordered,r)=apply_framing(&mut p,&plan,&focus,&[],true,false).unwrap();
+  let (ordered,r)=apply_framing(&mut p,&plan,&focus,&[],true,false,true).unwrap();
   assert!(r.reordered);assert_eq!(r.focused,1);assert_eq!(ordered.shots[0].source_in_frames,100);
   let hook=p.clips.iter().find(|c|c.track=="Media"&&c.start==0.).unwrap();
   assert_eq!(hook.source_in,100./30.);assert_eq!(hook.effects.crop_focus_x,Some(0.25));

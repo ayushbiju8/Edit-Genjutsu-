@@ -226,8 +226,56 @@ fn affinity(label:&str,brief:&str,specific:&[String],birthday:bool)->f64{
     if hits>0{return if hits>=2{0.95}else{0.72};}
     if specific.is_empty()&&!birthday{0.35}else{0.}
 }
+// Visual activity aliases are deliberately separate from the temporal
+// action backend. "Ice" or "mountains" alone are scenery, not an action
+// request; a generic person or an empty landscape never proves an activity.
+const OUTDOOR_ACTIVITIES:&[(&str,&[&str])]=&[
+    ("ice climbing",&["ice climbing","ice climb","ice climber","climbing ice","frozen waterfall climbing"]),
+    ("rock climbing",&["rock climbing","rock climb","rock climber","climbing rocks","bouldering"]),
+    ("mountaineering",&["mountaineering","mountaineer","alpinism","alpine climbing"]),
+    ("hiking",&["hiking","hike","hiker","trekking","trek","backpacking"]),
+    ("cycling",&["cycling","cyclist","bicycling","bicycle ride","bike riding"]),
+    ("mountain biking",&["mountain biking","mountain bike","mtb"]),
+    ("trail running",&["trail running","trail runner","trail run"]),
+    ("running",&["running","runner","jogging","jog","sprinting"]),
+    ("skiing",&["skiing","skier","ski"]),
+    ("snowboarding",&["snowboarding","snowboard","snowboarder"]),
+    ("kayaking",&["kayaking","kayak","kayaker"]),
+    ("surfing",&["surfing","surfer","surf"]),
+];
+fn outdoor_activities(brief:&str)->Vec<&'static str>{
+    let mut labels:Vec<_>=OUTDOOR_ACTIVITIES.iter()
+        .filter(|(_,cues)|cues.iter().any(|cue|phrase(brief,cue)))
+        .map(|(label,_)|*label).collect();
+    // More specific requests trump overlapping generic variants.
+    if labels.contains(&"trail running"){labels.retain(|l|*l!="running");}
+    if labels.is_empty()&&["climbing","climb","climber"].iter().any(|cue|phrase(brief,cue)) {
+        labels.extend(["ice climbing","rock climbing","mountaineering"]);
+    }
+    if labels.is_empty()&&["outdoor adventure","outdoor action","adventure sports","outdoor sports","adventure video","adventure montage","adventure film"].iter().any(|cue|phrase(brief,cue)){
+        labels.extend(OUTDOOR_ACTIVITIES.iter().map(|(label,_)|*label));
+    }
+    labels
+}
+fn absent_or_distant_subject(label:&str)->bool{
+    matches!(label,"empty rocky terrain"|"empty snowy landscape"|"distant person landscape")
+}
+fn outdoor_scene(label:&str)->bool{
+    matches!(label,"mountain landscape"|"forest"|"beach"|"water"|"road travel"|"person outdoors")
+}
+fn clip_affinity(label:&str,brief:&str,specific:&[String],birthday:bool,outdoors:&[&str])->f64{
+    let label=normalized(label);
+    if outdoors.is_empty(){return affinity(&label,brief,specific,birthday);}
+    if absent_or_distant_subject(&label){return 0.;}
+    if outdoors.contains(&label.as_str()){return 1.;}
+    // Related scenery/visible person can support a genuine visual peak,
+    // but remain context and can never qualify as a protected action cue.
+    if outdoor_scene(&label){return 0.62;}
+    if OUTDOOR_ACTIVITIES.iter().any(|(x,_)|*x==label){return 0.;}
+    affinity(&label,brief,specific,birthday)
+}
 fn visual_context(label:&str)->bool{
-    matches!(normalized(label).as_str(),"birthday party"|"birthday cake"|"family gathering"|"group portrait"|"sports event"|"mountain landscape"|"forest"|"beach"|"water"|"building"|"animal"|"car"|"motorcycle"|"city street"|"road travel"|"food on table")
+    matches!(normalized(label).as_str(),"birthday party"|"birthday cake"|"family gathering"|"group portrait"|"sports event"|"mountain landscape"|"forest"|"beach"|"water"|"building"|"animal"|"car"|"motorcycle"|"city street"|"road travel"|"food on table"|"person outdoors"|"empty rocky terrain"|"empty snowy landscape"|"distant person landscape")
 }
 fn visual_neutral(label:&str)->bool{
     matches!(normalized(label).as_str(),"abstract pattern"|"blank frame"|"text or screen"|"empty indoor room")
@@ -258,18 +306,24 @@ fn clip_profiles(windows:&[Window])->HashMap<String,TemporalProfile>{
 }
 pub struct Ranked {
     pub values:Vec<f64>, pub protected:Vec<(u32,u32,f64)>, pub report:Report,
+    /// Positive similarity support only for requested outdoor activity
+    /// hypotheses, on the same grid as values. Empty when not applicable;
+    /// zero is lack of accepted support, not evidence that a person is absent.
+    pub subject_support:Vec<f64>,
 }
 pub fn rank(base:&[f64],duration:f64,source:u32,brief:&str,data:Inference)->Ranked{
     let (brief,specific,birthday)=brief_terms(brief);
     let is_specific=!specific.is_empty()||birthday;
     let backend=data.backend;
+    let outdoors=if backend==Backend::Clip{outdoor_activities(&brief)}else{Vec::new()};
+    let relevant_affinity=|label:&str|if backend==Backend::Clip{clip_affinity(label,&brief,&specific,birthday,&outdoors)}else{affinity(label,&brief,&specific,birthday)};
     let profiles=if backend==Backend::Clip{clip_profiles(&data.windows)}else{HashMap::new()};
     let mut matches=Vec::new();
     let mut observed_counts:HashMap<String,usize>=HashMap::new();
     for w in &data.windows{
         let top=w.labels.iter().map(|label|label.score).fold(0.,f64::max);
         let best=w.labels.iter().filter_map(|label|{
-            let a=affinity(&label.label,&brief,&specific,birthday);
+            let a=relevant_affinity(&label.label);
             // Broad birthday-adjacent behavior (e.g. singing or hugging)
             // is less diagnostic than a direct cake/candle/action cue.
             // Demand stronger evidence instead of treating every weak
@@ -284,15 +338,21 @@ pub fn rank(base:&[f64],duration:f64,source:u32,brief:&str,data:Inference)->Rank
                     // observation. Don't treat them as calibrated probabilities.
                     // Require a specific requested cue, and separation from the
                     // competing non-relevant visual hypotheses.
-                    let negative=w.labels.iter().filter(|l|affinity(&l.label,&brief,&specific,birthday)==0.).map(|l|l.score).fold(0.,f64::max);
-                    let has_negative=w.labels.iter().any(|l|affinity(&l.label,&brief,&specific,birthday)==0.);
+                    let negative=w.labels.iter().filter(|l|relevant_affinity(&l.label)==0.).map(|l|l.score).fold(0.,f64::max);
+                    let has_negative=w.labels.iter().any(|l|relevant_affinity(&l.label)==0.);
                     let margin=label.score-negative;
                     let context=visual_context(&label.label);
                     let (floor,top_fraction,margin_floor)=if context||a<0.78{(0.12,0.75,0.035)}else{(0.045,0.15,0.020)};
                     let neutral=w.labels.iter().filter(|l|visual_neutral(&l.label)).map(|l|l.score).fold(0.,f64::max);
                     // Keep neutral/graphic frames out even when a visually
                     // adjacent action label happens to spike.
-                    let neutral_ok=neutral<0.15&&neutral<top*0.8;
+                    let distant=w.labels.iter().filter(|l|absent_or_distant_subject(&normalized(&l.label))).map(|l|l.score).fold(0.,f64::max);
+                    let subject=w.labels.iter().filter(|l|outdoors.contains(&normalized(&l.label).as_str())||normalized(&l.label)=="person outdoors").map(|l|l.score).fold(0.,f64::max);
+                    // Absence/distance is itself a model hypothesis, not a
+                    // negative human detector. Only veto on a strong lead;
+                    // a requested foreground activity can still win.
+                    let subject_ok=outdoors.is_empty()||distant<0.12||distant<subject*1.4;
+                    let neutral_ok=neutral<0.15&&neutral<top*0.8&&subject_ok;
                     let direct=if is_specific&&a>=0.60&&has_negative&&neutral_ok&&label.score>=floor&&label.score>=top*top_fraction
                         &&margin>=margin_floor&&label.score>=negative*1.4 {
                         let relative=(margin*4.).clamp(0.,1.);
@@ -302,7 +362,7 @@ pub fn rank(base:&[f64],duration:f64,source:u32,brief:&str,data:Inference)->Rank
                     // can be weak in absolute terms yet peak distinctly
                     // relative to themselves elsewhere in the *same* video.
                     // This is a temporal salience hint, not action detection.
-                    let scene=w.labels.iter().filter(|l|visual_context(&l.label)&&affinity(&l.label,&brief,&specific,birthday)>=0.60)
+                    let scene=w.labels.iter().filter(|l|visual_context(&l.label)&&relevant_affinity(&l.label)>=0.60)
                         .map(|l|l.score).fold(0.,f64::max);
                     let rare=if is_specific&&a>=0.60&&!context&&neutral_ok&&has_negative&&scene>=0.07&&scene>=negative*0.65 {
                         if let Some(p)=profiles.get(&normalized(&label.label)){
@@ -325,6 +385,7 @@ pub fn rank(base:&[f64],duration:f64,source:u32,brief:&str,data:Inference)->Rank
         }
     }
     let mut weights=vec![0.0_f64;base.len()];
+    let mut subject_support=if outdoors.is_empty(){Vec::new()}else{vec![0.0_f64;base.len()]};
     let mut protected=Vec::new();
     let mut evidence=Vec::<Observed>::new();
     for (window,label,relevance) in &matches{
@@ -335,11 +396,18 @@ pub fn rank(base:&[f64],duration:f64,source:u32,brief:&str,data:Inference)->Rank
         let selection=strength*(0.85+0.15*rarity);
         for (i,v) in weights.iter_mut().enumerate(){
             let t=(i as f64+0.5)*duration/base.len() as f64;
-            if t>=window.start&&t<=window.end{*v=v.max(selection);}
+            if t>=window.start&&t<=window.end{
+                *v=v.max(selection);
+                if outdoors.contains(&normalized(&label.label).as_str()){
+                    subject_support[i]=subject_support[i].max(selection);
+                }
+            }
         }
         let lo=(window.start/duration*source as f64).floor() as u32;
         let hi=(window.end/duration*source as f64).ceil().min(source as f64) as u32;
-        if strength>=0.30&&hi>lo{protected.push((lo,hi,strength));}
+        if strength>=0.30&&hi>lo&&(outdoors.is_empty()||!visual_context(&label.label)){
+            protected.push((lo,hi,strength));
+        }
         evidence.push(Observed{start:window.start,end:window.end,label:label.label.clone(),score:label.score,used:true});
     }
     // Preserve poorly lit/empty source rejection; do not invent an action
@@ -355,7 +423,7 @@ pub fn rank(base:&[f64],duration:f64,source:u32,brief:&str,data:Inference)->Rank
         }
     }
     evidence.sort_by(|a,b|b.score.total_cmp(&a.score));evidence.truncate(6);evidence.sort_by(|a,b|a.start.total_cmp(&b.start));
-    Ranked{values,protected,report:Report::Inferred{backend,model:data.model,windows:data.windows.len(),sampled_frames:data.sample_count,relevant:matches.len(),evidence}}
+    Ranked{values,protected,subject_support,report:Report::Inferred{backend,model:data.model,windows:data.windows.len(),sampled_frames:data.sample_count,relevant:matches.len(),evidence}}
 }
 
 #[cfg(test)]
@@ -414,6 +482,30 @@ mod tests {
    assert_eq!(r.values[33],base[33]);assert_eq!(r.values[1],base[1]);
  }
 
+ #[test]
+ fn outdoor_aliases_and_context_do_not_invent_actions(){
+   assert_eq!(outdoor_activities("short of ice climbing in the mountains"),vec!["ice climbing"]);
+   assert_eq!(outdoor_activities("hiking trail montage"),vec!["hiking"]);
+   assert_eq!(outdoor_activities("trail running highlights"),vec!["trail running"]);
+   assert_eq!(outdoor_activities("mountain biking adventure"),vec!["mountain biking"]);
+   assert!(outdoor_activities("mountains and snow cinematic").is_empty());
+   assert!(outdoor_activities("ice and rock scenery").is_empty());
+   let base=vec![0.5;20];
+   let labels=|items:&[(&str,f64)]|items.iter().map(|(s,n)|Label{label:s.to_string(),score:*n}).collect();
+   let data=Inference{backend:Backend::Clip,model:"test".into(),sample_count:24,windows:vec![
+       Window{start:0.,end:4.,labels:labels(&[("ice climbing",0.12),("empty snowy landscape",0.60),("person outdoors",0.08),("mountain landscape",0.15)])},
+       Window{start:4.,end:8.,labels:labels(&[("ice climbing",0.52),("empty snowy landscape",0.08),("person outdoors",0.20),("mountain landscape",0.11)])},
+       Window{start:8.,end:12.,labels:labels(&[("ice climbing",0.04),("empty snowy landscape",0.03),("person outdoors",0.62),("mountain landscape",0.20)])},
+       Window{start:12.,end:16.,labels:labels(&[("rock climbing",0.65),("ice climbing",0.08),("empty rocky terrain",0.02),("person outdoors",0.11)])},
+   ]};
+   let r=rank(&base,20.,600,"make a short of ice climbing",data.clone());
+   assert_eq!(r.values[1],base[1]);assert!(r.values[5]>base[5]+0.15);
+   assert_eq!(r.protected.len(),1);assert_eq!((r.protected[0].0,r.protected[0].1),(120,240));
+   assert_eq!(r.subject_support[1],0.);assert!(r.subject_support[5]>0.5);
+   assert_eq!(r.subject_support[9],0.);assert_eq!(r.subject_support[13],0.);
+   let generic=rank(&base,20.,600,"Edit this video",data);
+   assert!(generic.subject_support.is_empty());assert!(generic.protected.is_empty());
+ }
  #[test]
  fn bundled_runtime_requires_matching_marker(){
    let root=std::env::temp_dir().join(format!("eg-action-marker-{}",uuid::Uuid::new_v4()));

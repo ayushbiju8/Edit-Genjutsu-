@@ -23,7 +23,8 @@ FPS=1.5
 FORMATS="mov,mp4,m4a,3gp,3g2,mj2,matroska,webm"
 # Broad fixed library; two short visual descriptions per class, independent
 # of any user brief or per-file timestamps. Context distractors deliberately
-# distinguish cake/people merely present from an active event.
+# distinguish people merely present from activity and scenery from a
+# visible subject. Visual similarity never confirms motion or identity.
 PROMPTS={
  "birthday party":("a birthday party with people, cake and decorations","a group celebrating a birthday indoors"),
  "birthday cake":("a birthday cake on a table with candles","a close-up of a decorated birthday cake"),
@@ -54,6 +55,23 @@ PROMPTS={
  "restaurant":("people eating in a restaurant","a restaurant dining area"),
  "walking":("a person walking outside","people walking along a path"),
  "running":("a person running outdoors","someone jogging on a path"),
+ # Generic adventure/activity cues. Describe visible equipment, posture and
+ # setting, not inferred accomplishments or the location of the source.
+ "ice climbing":("a climber in helmet and harness using ice axes against a frozen steep wall","a person climbing steep ice with crampons and ice tools"),
+ "rock climbing":("a person in climbing gear gripping holds on a steep rock wall","a climber ascending a rock face with a climbing rope"),
+ "mountaineering":("mountaineers wearing backpacks and climbing gear on steep alpine terrain","a person in mountaineering gear ascending a snowy mountain slope"),
+ "hiking":("a hiker with a backpack walking along an outdoor trail","a person trekking with hiking gear on a mountain path"),
+ "cycling":("a cyclist riding a bicycle outdoors","a person in cycling clothing pedaling a bicycle"),
+ "mountain biking":("a rider on a mountain bike on an uneven outdoor trail","a cyclist with a mountain bike on rocky terrain"),
+ "trail running":("a person running on a rough mountain or forest trail","an outdoor runner on a narrow natural path"),
+ "skiing":("a person wearing skis and using ski poles on a snowy slope","a skier on a snow-covered mountain"),
+ "snowboarding":("a snowboarder standing sideways on a board on a snowy slope","a person riding a snowboard downhill"),
+ "kayaking":("a person sitting in a kayak holding a double-bladed paddle","a kayaker paddling a small boat on water"),
+ "surfing":("a surfer standing on a surfboard on an ocean wave","a person balancing on a surfboard in the sea"),
+ "person outdoors":("a clearly visible person in the foreground of an outdoor scene","a medium shot of a human subject in natural surroundings"),
+ "distant person landscape":("a tiny distant person barely visible in a very wide landscape","a broad scenic view with a very small human figure far away"),
+ "empty rocky terrain":("an empty rocky cliff or scree slope without people","a wide view of bare rocks and mountains without a visible subject"),
+ "empty snowy landscape":("an empty snowy mountain or frozen cliff without people","a wide winter landscape of snow and ice with no visible human subject"),
  "playing football":("people playing soccer on a football field","a football game with players and a ball"),
  "playing basketball":("people playing basketball on a court","a basketball player with a ball"),
  "exercising":("a person exercising at a gym","someone doing a fitness workout"),

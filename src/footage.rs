@@ -500,8 +500,8 @@ pub async fn analyze_with_style(root:&Path,asset:&Asset,fps:u32,requested_frames
 }
 /// Counts compare against the unchanged native cadence result; these are
 /// measured proximity hints, not beat detection or a guarantee of musicality.
-#[derive(Clone,Debug,Default,PartialEq,Eq)]
-pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32,pub diversity_replaced:usize}
+#[derive(Clone,Debug,Default,PartialEq)]
+pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32,pub diversity_replaced:usize,pub subject_first_applied:bool,pub subject_before:f64,pub subject_after:f64}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct CadenceFidelityReport{
     pub preferred_shots:usize,pub canonical_shots:usize,pub selected_shots:usize,
@@ -676,7 +676,7 @@ fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
     };
     if baseline.len()<2{return (baseline,RhythmReport::default());}
     let before=rhythm_matches(&baseline,bonuses);
-    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0,diversity_replaced:0};
+    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0,diversity_replaced:0,subject_first_applied:false,subject_before:0.,subject_after:0.};
     // The canonical cadence may merge touching nominal windows. Searching
     // those nominal lengths could unmerge them, only to fail the real-shot
     // guard. Reoptimize the real canonical lengths, with no touching starts,
@@ -694,9 +694,51 @@ fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
 pub async fn analyze_with_style_and_rhythm(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:&str,cancel:&AtomicBool,target_shot_seconds:f64,confidence:f64,tempo_fractions:[f64;4],rhythm_strength:f64,fast_abrupt_target:Option<f64>,hook_priority:bool)->Result<(FootagePlan,crate::semantic::Report,RhythmReport),String>{
     analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions,fast_abrupt_target,hook_priority}),rhythm_strength).await
 }
+
+async fn raw_subject_cues(path:&Path,duration:f64,cancel:&AtomicBool)->Result<Vec<f64>,String>{
+    let rate=(MAX_SAMPLES as f64/duration).min(2.).max(1./duration);
+    let mut cmd=ffmpeg(path);
+    cmd.args(["-map","0:V:0","-an","-sn","-dn","-filter_threads","1","-t",&format!("{duration:.6}"),
+        "-vf",&format!("fps=fps={rate:.8}:start_time=0,scale=96:96:flags=area,format=rgb24"),"-frames:v",&MAX_SAMPLES.to_string(),
+        "-pix_fmt","rgb24","-threads:v","1","-f","rawvideo","pipe:1"]);
+    let data=bounded(&mut cmd,MAX_SAMPLES*crate::reframe::RGB_BYTES,Duration::from_secs(35),cancel,"Raw focal-cue sampling").await?;
+    Ok(crate::reframe::cue_strengths(&data))
+}
+fn subject_first_requested(brief:&str)->bool{
+    let b=brief.to_ascii_lowercase();
+    ["subject first","subject-first","prioritize subject","story first","story-first","prioritize story","action first","action-first"].iter().any(|p|b.contains(p))
+        && !["no cuts","uncut","keep entire","full footage"].iter().any(|p|b.contains(p))
+}
+fn average_cue(shots:&[Shot],cue:&[f64],source:u32,target:u32)->f64{
+    shots.iter().map(|s|window_score(cue,source,s.source_in_frames,s.frames)*s.frames as f64).sum::<f64>()/target.max(1)as f64
+}
+fn subject_first_candidate(values:&[f64],cues:&[f64],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],protected:&[(u32,u32,f64)],source:u32,target:u32,fps:u32,baseline:&[Shot],cadence:Option<ReferenceCadence>)->Option<(Vec<Shot>,f64,f64)>{
+    if cues.len()!=values.len()||quality.len()!=values.len()||quality.len()<3||motion.len()+1!=quality.len()||baseline.len()<4||source<target.saturating_mul(2)||
+       cues.iter().filter(|&&x|x>=0.25).count()<5||target<fps*8||target>fps*60{return None}
+    let n=((target as f64/(fps as f64*2.65)).round()as u32).clamp(3,12).min((baseline.len()as u32).saturating_sub(1));
+    if n<3||source-target<(n-1)*(fps/2){return None}
+    let lengths=(0..n).map(|i|target/n+u32::from(i<target%n)).collect::<Vec<_>>();
+    // Distinct from grayscale novelty: when coherent focal evidence exists,
+    // prioritize longer windows containing it. This also preserves the
+    // semantic ranked values and protected moment constraints.
+    let weighted=values.iter().zip(cues).map(|(v,c)|(0.52*v+0.48*c).clamp(0.,1.)).collect::<Vec<_>>();
+    let mut candidate=select_with_rhythm(&weighted,source,target,fps,protected,quality,motion,cadence,&[],Some(&lengths));
+    if candidate.len()!=lengths.len()||candidate.iter().map(|s|s.frames).sum::<u32>()!=target||
+       candidate.windows(2).any(|p|p[0].source_in_frames+p[0].frames+(fps/2)>p[1].source_in_frames){return None}
+    for s in &mut candidate{s.score=window_score(values,source,s.source_in_frames,s.frames);}
+    let before=average_cue(baseline,cues,source,target);
+    let after=average_cue(&candidate,cues,source,target);
+    // Require measurable actual cue gain, not simply fewer cuts. Normal
+    // quality floor, protected coverage and boundary constraints remain.
+    let hook=|s:&Shot|window_score(cues,source,s.source_in_frames,s.frames.min(fps));
+    if after<before+0.07||candidate.first().zip(baseline.first()).is_none_or(|(a,b)|hook(a)+0.03<hook(b)||hook(a)<0.12)||candidate.iter().map(|s|window_score(cues,source,s.source_in_frames,s.frames)).filter(|&v|v>=0.18).count()*2<candidate.len()
+        ||cadence_quality_rejection_with_tradeoff(baseline,&candidate,quality,motion,protected,source,target,true).is_some(){return None}
+    Some((candidate,before,after))
+}
 // Low-resolution luma layout from already decoded original source frames.
 // Only explicit silent montage can exchange a low-novelty window for an
 // unused, similarly salient nearby source interval; this is not semantics.
+#[cfg(test)]
 fn visual_luma_cells(pixels:&[u8])->Vec<[f64;64]>{
     pixels.chunks_exact(PIXELS).map(|f|{
         let mut cells=[0.;64];
@@ -706,6 +748,7 @@ fn visual_luma_cells(pixels:&[u8])->Vec<[f64;64]>{
         cells
     }).collect()
 }
+#[cfg(test)]
 fn window_cells(cells:&[[f64;64]],source:u32,start:u32,len:u32)->[f64;64]{
     let lo=start as f64*cells.len()as f64/source as f64;
     let hi=(start+len)as f64*cells.len()as f64/source as f64;
@@ -716,12 +759,14 @@ fn window_cells(cells:&[[f64;64]],source:u32,start:u32,len:u32)->[f64;64]{
     }
     if weight>0.{for x in &mut a{*x/=weight;}}a
 }
+#[cfg(test)]
 fn luma_distance(a:&[f64;64],b:&[f64;64])->f64{
     // Spatial layout, not only overall brightness.
     let ma=a.iter().sum::<f64>()/64.;let mb=b.iter().sum::<f64>()/64.;
     0.75*a.iter().zip(b).map(|(x,y)|((x-ma)-(y-mb)).abs()).sum::<f64>()/64.
         +0.25*(ma-mb).abs()
 }
+#[cfg(test)]
 fn novelty_penalty(descriptors:&[[f64;64]])->f64{
     let mut p=0.;
     for i in 0..descriptors.len(){for j in i+1..descriptors.len(){
@@ -730,6 +775,7 @@ fn novelty_penalty(descriptors:&[[f64;64]])->f64{
         p+=weight*(1.-d/0.115).clamp(0.,1.);
     }}p
 }
+#[cfg(test)]
 fn diversify_windows(pixels:&[u8],values:&[f64],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],source:u32,target:u32,fps:u32,baseline:&[Shot])->(Vec<Shot>,usize){
     let cells=visual_luma_cells(pixels);
     if cells.len()!=values.len()||quality.len()!=values.len()||motion.len()+1!=quality.len()||baseline.len()<5||baseline.len()>24||source<target.saturating_mul(2){return(baseline.to_vec(),0)}
@@ -798,12 +844,12 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
     }else{Vec::new()};
     stopped(cancel)?;
     let (values,quality,motion)=signal_analysis(&pixels,&audio,duration);
-    let (values,protected,report)=if let Some(brief)=brief{
+    let (values,protected,report,subject_support)=if let Some(brief)=brief{
         match crate::semantic::infer(&path.canonicalize().map_err(|_|"Original media unavailable")?,duration,cancel).await? {
-            Ok(data)=>{let ranked=crate::semantic::rank(&values,duration,source_frames,brief,data);(ranked.values,ranked.protected,ranked.report)},
-            Err(reason)=>(values,Vec::new(),crate::semantic::Report::SignalOnly(reason)),
+            Ok(data)=>{let ranked=crate::semantic::rank(&values,duration,source_frames,brief,data);(ranked.values,ranked.protected,ranked.report,ranked.subject_support)},
+            Err(reason)=>(values,Vec::new(),crate::semantic::Report::SignalOnly(reason),Vec::new()),
         }
-    }else{(values,Vec::new(),crate::semantic::Report::SignalOnly("not requested"))};
+    }else{(values,Vec::new(),crate::semantic::Report::SignalOnly("not requested"),Vec::new())};
     stopped(cancel)?;
     let final_meta=std::fs::symlink_metadata(&path).map_err(|_|"Original media unavailable after analysis")?;
     if !final_meta.file_type().is_file()||initial.len()!=final_meta.len()||initial.modified().ok()!=final_meta.modified().ok(){return Err("Original video changed during analysis; review again".into());}
@@ -848,14 +894,30 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
             }
         }
     }
-    // Only opt-in hard-cut short-form montage, with no audio, rhythm,
-    // semantic protection, or title-prefix adjustment.
-    if !has_audio&&bonuses.is_none()&&protected.is_empty()&&rhythm_report.opening_trim_frames==0
-        &&!matches!(&report,crate::semantic::Report::Inferred{relevant,..} if *relevant>0)
-        &&cadence.is_some_and(|c|c.hook_priority&&c.fast_abrupt_target.is_some())
-        &&brief.is_some_and(crate::shortform::diverse_montage_allowed){
-        let (candidate,changed)=diversify_windows(&pixels,&values,&quality,&motion,source_frames,target,fps,&shots);
-        shots=candidate;rhythm_report.diversity_replaced=changed;
+    // Subject-first mode is explicit. The actual local color cue is a
+    // bounded supplement to any model ranking; an uncertain or weak cue
+    // must retain the normal plan. Never exchange shots for grayscale
+    // novelty alone (that demonstrably lost subjects on the v48 fixture).
+    if !has_audio&&bonuses.is_none()&&rhythm_report.opening_trim_frames==0
+        &&cadence.is_some_and(|c|c.hook_priority)
+        &&brief.is_some_and(subject_first_requested){
+        match raw_subject_cues(&path,duration,cancel).await{
+            Ok(mut cues)=>{
+                // A requested local visual hypothesis strengthens measured
+                // focal evidence; it is not a confirmed subject/action or
+                // grounds for replacing a visible cue by scenery.
+                if subject_support.len()==cues.len()&&subject_support.iter().any(|&v|v>0.){
+                    for (c,s) in cues.iter_mut().zip(&subject_support){*c=(*c*(0.75+0.25*s.clamp(0.,1.))).clamp(0.,1.);}
+                }
+                if let Some((candidate,before,after))=subject_first_candidate(&values,&cues,&quality,&motion,&protected,source_frames,target,fps,&shots,cadence){
+                    shots=candidate;rhythm_report.subject_first_applied=true;rhythm_report.subject_before=before;rhythm_report.subject_after=after;
+                }
+            }
+            Err(e) if e==CANCELLED=>return Err(e),
+            _=>{}
+        }
+        let final_meta=std::fs::symlink_metadata(&path).map_err(|_|"Original footage changed during subject cue analysis")?;
+        if !final_meta.file_type().is_file()||initial.len()!=final_meta.len()||initial.modified().ok()!=final_meta.modified().ok(){return Err("Original video changed during subject cue analysis; review again".into())}
     }
     stopped(cancel)?;
     Ok((FootagePlan{shots,source_frames,sample_count:values.len(),has_audio,duration_frames:target,display_aspect,landscape:display_aspect>1.},report,rhythm_report))
@@ -864,6 +926,21 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subject_first_needs_real_cue_gain_and_preserves_duration(){
+        let fps=30;let source=1800;let target=450;
+        let quality=vec![0.8;120];let motion=vec![crate::shot_quality::MotionMetrics::default();119];let values=vec![0.8;120];
+        let baseline=(0..10).map(|i|Shot{source_in_frames:i*180,frames:45,score:0.8}).collect::<Vec<_>>();
+        let mut cues=vec![0.;120];
+        for (i,v) in cues.iter_mut().enumerate(){if (5..13).contains(&(i%20)){*v=0.9;}}
+        let c=ReferenceCadence{target_seconds:1.,confidence:0.8,tempo_fractions:[0.,1.,0.,0.],fast_abrupt_target:Some(1.),hook_priority:true};
+        let (out,b,a)=subject_first_candidate(&values,&cues,&quality,&motion,&[],source,target,fps,&baseline,Some(c)).expect("strong cue-led alternative");
+        assert_eq!(out.iter().map(|s|s.frames).sum::<u32>(),target);
+        assert!(a>b+0.07&&out.len()<baseline.len());
+        assert!(out.windows(2).all(|w|w[0].source_in_frames+w[0].frames+15<=w[1].source_in_frames));
+        assert!(subject_first_candidate(&values,&vec![0.;120],&quality,&motion,&[],source,target,fps,&baseline,Some(c)).is_none());
+        assert!(subject_first_requested("subject first montage"));assert!(!subject_first_requested("subject first uncut"));
+    }
     #[test]
     fn visual_window_diversity_preserves_exact_disjoint_source_and_quality(){
         // Thirty 1s source cells, six selected one-second clips, repeated
@@ -930,6 +1007,12 @@ mod tests {
         println!("DIVERSE WINDOW PLAN {} changes: {:?}",changed,diverse.iter().map(|s|(s.source_in_frames,s.frames,s.score)).collect::<Vec<_>>());
         assert_eq!(diverse.iter().map(|s|s.frames).sum::<u32>(),450);
         assert_eq!(diverse.iter().map(|s|s.frames).collect::<Vec<_>>(),candidate.iter().map(|s|s.frames).collect::<Vec<_>>());
+        let cues=raw_subject_cues(&path,duration,&cancel).await.unwrap();
+        println!("RAW FOCAL CUES {} of {} >=.25",cues.iter().filter(|&&x|x>=0.25).count(),cues.len());
+        let subject=subject_first_candidate(&values,&cues,&quality,&motion,&[],source,target,30,&candidate,Some(c));
+        println!("SUBJECT CANDIDATE {:?}",subject);
+        if let Some((s,b,a))=subject{assert_eq!(s.iter().map(|x|x.frames).sum::<u32>(),450);assert!(a>b);}
+
 
     }
     #[test]

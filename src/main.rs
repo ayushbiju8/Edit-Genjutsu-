@@ -1978,6 +1978,9 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     }else if plan.duration_frames>plan.source_frames.saturating_mul(3).saturating_div(4){
         job_event(a,"Director","planning","Honoring the selected duration; limited unused original footage may require fewer genuine cuts than the reference.").await;
     }
+    if rhythm.subject_first_applied{
+        job_event(a,"Cut","planning",&format!("Subject-first: selected {} sustained original shots after measured focal-cue improvement {:.3} to {:.3}; no claim of object recognition.",plan.shots.len(),rhythm.subject_before,rhythm.subject_after)).await;
+    }
     if rhythm.diversity_replaced>0{
         job_event(a,"Cut","planning",&format!("Replaced {} low-novelty windows with distinct nearby actual source frames, preserving exact duration and source gaps",rhythm.diversity_replaced)).await;
     }
@@ -2042,7 +2045,9 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
                 let semantic_order_safe=match &report{semantic::Report::Inferred{relevant,..}=>*relevant==0,_=>true};
                 let allow_montage=!plan.has_audio&&semantic_order_safe&&shortform::montage_allowed(&g.brief);
                 let diverse=allow_montage&&shortform::diverse_montage_allowed(&g.brief);
-                (ordered_plan,framing)=shortform::apply_framing(&mut next,&plan,&focus,&crop_samples,allow_montage,diverse)?;
+                let lower=g.brief.to_lowercase();
+                let zoom_allowed=!["no zoom","keep framing","static framing","no crop zoom","no magnification"].iter().any(|x|lower.contains(x));
+                (ordered_plan,framing)=shortform::apply_framing(&mut next,&plan,&focus,&crop_samples,allow_montage,diverse,zoom_allowed)?;
             }
             let hook=shortform::hook_text(g.reference_hook.as_deref(),&g.brief);
             shortform::apply(&mut next,&ordered_plan,hook.as_deref(),accents.as_ref(),original.is_some())
