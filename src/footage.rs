@@ -305,6 +305,9 @@ fn select_protected_windows(values:&[f64],source:u32,target:u32,fps:u32,protecte
     select_with_cadence(values,source,target,fps,protected,quality,motion,None)
 }
 fn select_with_cadence(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cadence:Option<ReferenceCadence>)->Vec<Shot>{
+    select_with_rhythm(values,source,target,fps,protected,quality,motion,cadence,&[])
+}
+fn select_with_rhythm(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cadence:Option<ReferenceCadence>,rhythm:&[f64])->Vec<Shot>{
     debug_assert!(target>0&&target<=source&&!values.is_empty());
     if target==source{return vec![Shot{source_in_frames:0,frames:target,score:window_score(values,source,0,target)}];}
     let gap=source-target;
@@ -354,8 +357,15 @@ fn select_with_cadence(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(
                     if eligible>best_previous{best_previous=eligible;best_start=separated;}
                 }
                 let contiguous=v+2.*cut_penalty[start as usize];
-                if contiguous>best_previous {chosen_previous=candidate;contiguous}
-                else{chosen_previous=best_start;best_previous}
+                // Only a real separated incoming cut gets a bounded reward.
+                // A contiguous interval would merge and is never "synced".
+                let bonus=if preferred&&min_gap>0&&cut_penalty[start as usize]<=0.05
+                    &&!quality.is_empty()&&quality[((start as u64*quality.len()as u64/source as u64)as usize).min(quality.len()-1)]>=0.50{
+                    rhythm.get(start as usize).copied().unwrap_or(0.)
+                }else{0.};
+                let separated=best_previous+bonus;
+                if contiguous>separated {chosen_previous=candidate;contiguous}
+                else{chosen_previous=best_start;separated}
             };
             if !prior.is_finite(){continue;}
             let v=window_score(values,source,start,len)*if preferred{len as f64*n as f64/target as f64}else{1.};
@@ -383,18 +393,67 @@ fn select_with_cadence(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(
     result
 }
 pub async fn analyze(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,cancel:&AtomicBool)->Result<FootagePlan,String>{
-    analyze_inner(root,asset,fps,requested_frames,None,cancel,None).await.map(|(plan,_)|plan)
+    analyze_inner(root,asset,fps,requested_frames,None,cancel,None,0.).await.map(|(plan,_,_)|plan)
 }
 pub async fn analyze_with_brief(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:&str,cancel:&AtomicBool)->Result<(FootagePlan,crate::semantic::Report),String>{
-    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,None).await
+    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,None,0.).await.map(|(plan,report,_)|(plan,report))
 }
 /// Reference-inspired cadence only; raw source salience/semantic and
 /// boundary quality analysis are reused. No reference media or exact
 /// shot boundaries enter this function.
 pub async fn analyze_with_style(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:&str,cancel:&AtomicBool,target_shot_seconds:f64,confidence:f64,tempo_fractions:[f64;4])->Result<(FootagePlan,crate::semantic::Report),String>{
-    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions})).await
+    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions}),0.).await.map(|(plan,report,_)|(plan,report))
 }
-async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:Option<&str>,cancel:&AtomicBool,cadence:Option<ReferenceCadence>)->Result<(FootagePlan,crate::semantic::Report),String>{
+/// Counts compare against the unchanged native cadence result; these are
+/// measured proximity hints, not beat detection or a guarantee of musicality.
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize}
+fn raw_rhythm(audio:&[u8],duration:f64,source:u32,fps:u32,strength:f64)->Option<Vec<f64>>{
+    if !strength.is_finite()||!(0.35..=0.85).contains(&strength)||!crate::reference_style::full_audio_span(audio,duration){return None;}
+    let (style,onsets)=crate::reference_style::energy_transients(audio,duration)?;
+    if style.onset_events<6||style.regularity<0.55||!style.median_interval_seconds.is_some_and(|v|(0.22..=2.).contains(&v)){return None;}
+    let mut k=0;let mut bonuses=vec![0.;source as usize+1];
+    for frame in 0..=source{
+        let t=frame as f64/fps as f64;
+        while k<onsets.len()&&onsets[k]<t{k+=1;}
+        if k<onsets.len(){
+            let dt=onsets[k]-t;
+            if dt<=0.085 {
+                // Incoming audio has an existing <=18ms click-prevention
+                // fade. Prefer an onset just after the cut, not one erased
+                // by trimming the raw signal or landing beneath the fade.
+                let proximity=1.-((dt-0.025).abs()/0.085).min(1.);
+                bonuses[frame as usize]=0.075*strength/0.85*proximity;
+            }
+        }
+    }
+    Some(bonuses)
+}
+fn rhythm_matches(shots:&[Shot],bonuses:&[f64])->usize{
+    shots.iter().skip(1).filter(|s|bonuses.get(s.source_in_frames as usize).is_some_and(|b|*b>0.)).count()
+}
+fn average_quality(shots:&[Shot],target:u32)->f64{
+    shots.iter().map(|s|s.score*s.frames as f64).sum::<f64>()/target.max(1)as f64
+}
+fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cadence:Option<ReferenceCadence>,bonuses:Option<&[f64]>)->(Vec<Shot>,RhythmReport){
+    let baseline=select_with_cadence(values,source,target,fps,protected,quality,motion,cadence);
+    let Some(bonuses)=bonuses else{return (baseline,RhythmReport::default())};
+    if baseline.len()<2{return (baseline,RhythmReport::default());}
+    let before=rhythm_matches(&baseline,bonuses);
+    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before};
+    let candidate=select_with_rhythm(values,source,target,fps,protected,quality,motion,cadence,bonuses);
+    let after=rhythm_matches(&candidate,bonuses);
+    if candidate.len()==baseline.len()&&after>before
+        &&average_quality(&candidate,target)+0.02>=average_quality(&baseline,target)
+        &&candidate.iter().map(|s|s.frames).sum::<u32>()==target
+        &&candidate.windows(2).all(|w|w[0].source_in_frames+w[0].frames<w[1].source_in_frames){
+        report.applied=true;report.selected_matches=after;(candidate,report)
+    }else{(baseline,report)}
+}
+pub async fn analyze_with_style_and_rhythm(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:&str,cancel:&AtomicBool,target_shot_seconds:f64,confidence:f64,tempo_fractions:[f64;4],rhythm_strength:f64)->Result<(FootagePlan,crate::semantic::Report,RhythmReport),String>{
+    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions}),rhythm_strength).await
+}
+async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:Option<&str>,cancel:&AtomicBool,cadence:Option<ReferenceCadence>,rhythm_strength:f64)->Result<(FootagePlan,crate::semantic::Report,RhythmReport),String>{
     stopped(cancel)?;
     if ![24,25,30].contains(&fps)||requested_frames==0||requested_frames>120*fps{
         return Err("Choose a valid footage duration and project frame rate".into());
@@ -428,9 +487,12 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
     stopped(cancel)?;
     let final_meta=std::fs::symlink_metadata(&path).map_err(|_|"Original media unavailable after analysis")?;
     if !final_meta.file_type().is_file()||initial.len()!=final_meta.len()||initial.modified().ok()!=final_meta.modified().ok(){return Err("Original video changed during analysis; review again".into());}
-    let shots=select_with_cadence(&values,source_frames,target,fps,&protected,&quality,&motion,cadence);
+    let bonuses=if cadence.is_some_and(|c|c.confidence>=REFERENCE_MIN_CONFIDENCE){
+        raw_rhythm(&audio,duration,source_frames,fps,rhythm_strength)
+    }else{None};
+    let (shots,rhythm_report)=choose_rhythm_plan(&values,source_frames,target,fps,&protected,&quality,&motion,cadence,bonuses.as_deref());
     stopped(cancel)?;
-    Ok((FootagePlan{shots,source_frames,sample_count:values.len(),has_audio,duration_frames:target,display_aspect,landscape:display_aspect>1.},report))
+    Ok((FootagePlan{shots,source_frames,sample_count:values.len(),has_audio,duration_frames:target,display_aspect,landscape:display_aspect>1.},report,rhythm_report))
 }
 
 #[cfg(test)]
@@ -508,6 +570,34 @@ mod tests {
         // while equal short/long weights never impose the reference order.
         let (lengths,_)=reference_lengths(360,540,30,pace(1.6,0.85,[0.25,0.25,0.25,0.25])).unwrap();
         assert!(lengths.windows(2).any(|p|p[0]!=p[1]));
+    }
+
+    #[test]
+    fn raw_rhythm_incoming_cuts_only_and_stable_opt_out(){
+        let fps=30;let source=900;let target=360;let values=vec![0.8;60];let quality=vec![0.9;60];
+        let c=Some(pace(1.2,0.85,[0.,1.,0.,0.]));
+        let baseline=select_with_cadence(&values,source,target,fps,&[],&quality,&[],c);
+        let mut bytes=Vec::new();
+        for i in 0..30*AUDIO_RATE{
+            let t=i as f64/AUDIO_RATE as f64;
+            let sample=if (t-0.173).rem_euclid(0.7)<0.045{if i%2==0{12000_i16}else{-12000_i16}}else{0};
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let bonuses=raw_rhythm(&bytes,30.,source,fps,0.65).expect("regular independent raw pulses");
+        let (chosen,report)=choose_rhythm_plan(&values,source,target,fps,&[],&quality,&[],c,Some(&bonuses));
+        println!("raw incoming cut alignment: {:?}",report);
+        assert!(report.applied&&report.selected_matches>report.baseline_matches);
+        assert_eq!(chosen.len(),baseline.len());valid_plan(&chosen,source,target,15);
+        assert_eq!(chosen,choose_rhythm_plan(&values,source,target,fps,&[],&quality,&[],c,Some(&bonuses)).0);
+        assert_eq!(baseline,choose_rhythm_plan(&values,source,target,fps,&[],&quality,&[],c,None).0);
+        assert!(raw_rhythm(&bytes,30.,source,fps,0.2).is_none());
+        assert!(raw_rhythm(&bytes[..bytes.len()/2],30.,source,fps,0.65).is_none());
+        assert!(raw_rhythm(&vec![0;30*AUDIO_RATE*2],30.,source,fps,0.65).is_none());
+        let dark=vec![0.2;60];
+        let b=select_with_cadence(&values,source,target,fps,&[],&dark,&[],c);
+        assert_eq!(b,choose_rhythm_plan(&values,source,target,fps,&[],&dark,&[],c,Some(&bonuses)).0);
+        let full=choose_rhythm_plan(&values,source,source,fps,&[],&quality,&[],c,Some(&bonuses));
+        assert_eq!(full.0.len(),1);assert!(!full.1.applied);
     }
     #[tokio::test]
     async fn actual_synthetic_raw_video_reference_cadence(){

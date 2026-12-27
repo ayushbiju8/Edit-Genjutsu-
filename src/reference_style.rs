@@ -89,6 +89,31 @@ impl TransitionCharacter{
         self.fractions.iter().zip(counts).all(|(&v,c)|v.is_finite()&&(0.0..=1.0).contains(&v)&&(v-c as f64/total as f64).abs()<1e-6)
     }
 }
+/// Aggregate association only; neither the cut nor onset sequence persists.
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RhythmCoupling{
+    pub cut_count:u32,
+    pub matched_cuts:u32,
+    pub chance_fraction:f64,
+    pub confidence:f64,
+}
+const COUPLING_TOLERANCE:f64=0.085;
+impl RhythmCoupling{
+    fn valid(&self,p:&ReferenceStyle)->bool{
+        let Some(audio)=p.audio.as_ref()else{return false};
+        let Some(transitions)=p.transitions.as_ref()else{return false};
+        self.cut_count>=4&&self.cut_count==p.cadence.cut_candidates&&self.cut_count==transitions.abrupt_candidates
+            &&transitions.fade_dip_candidates==0&&transitions.dissolve_candidates==0&&transitions.confidence>=0.45
+            &&audio.onset_events>=6&&audio.regularity>=0.55&&p.sampling_fps>=6.
+            &&self.matched_cuts<=self.cut_count
+            &&self.chance_fraction.is_finite()&&(0. ..=1.).contains(&self.chance_fraction)
+            &&self.confidence.is_finite()&&(0.35..=0.85).contains(&self.confidence)
+            &&(self.matched_cuts as f64/self.cut_count as f64)>=0.75
+            &&self.matched_cuts as f64/self.cut_count as f64-self.chance_fraction>=0.35
+            &&(self.confidence-(self.matched_cuts as f64/self.cut_count as f64-self.chance_fraction).min(0.85)).abs()<1e-6
+    }
+}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ReferenceStyle{
@@ -107,8 +132,11 @@ pub struct ReferenceStyle{
     pub raw_look_sample_count:usize,
     pub raw_look_sampled_seconds:Option<f64>,
     pub audio:Option<AudioStyle>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub rhythm:Option<RhythmCoupling>,
 }
 impl ReferenceStyle{
+    pub fn rhythm_strength(&self)->Option<f64>{self.rhythm.as_ref().filter(|r|r.valid(self)).map(|r|r.confidence)}
     /// Useful approximate pacing target only when enough cut evidence was
     /// found; callers should use their existing source planner otherwise.
     pub fn target_shot_seconds(&self)->Option<f64>{
@@ -158,6 +186,7 @@ impl ReferenceStyle{
                 return Err("Invalid reference energy-transient aggregate".into());
             }
         }
+        if self.rhythm.as_ref().is_some_and(|r|!r.valid(self)){return Err("Invalid reference rhythm aggregate".into());}
         Ok(())
     }
 }
@@ -709,8 +738,10 @@ fn look(stats:&[FrameStats],cuts:&[(usize,f64)],cancel:&AtomicBool)->Result<Look
         saturation:quantile(&stats.iter().map(|s|s.saturation).collect::<Vec<_>>(),0.5),
         global_motion:(global.iter().sum::<f64>()/global.len().max(1)as f64).clamp(0.,1.),motion_samples:global.len()as u32})
 }
-fn audio_style(bytes:&[u8],duration:f64)->Option<AudioStyle>{
-    if bytes.len()%2!=0||bytes.len()<AUDIO_RATE*2||duration<=0.{return None;}
+/// Shared local energy detector. Times live only in this analysis/planning
+/// stack and are never returned or serialized as reference evidence.
+pub(crate) fn energy_transients(bytes:&[u8],duration:f64)->Option<(AudioStyle,Vec<f64>)>{
+    if bytes.len()%2!=0||bytes.len()<AUDIO_RATE*2||!duration.is_finite()||!(1. ..=300.).contains(&duration)||bytes.len()>2*(AUDIO_RATE*300+1024){return None;}
     let samples=bytes.chunks_exact(2).map(|p|i16::from_le_bytes([p[0],p[1]])as f64/32768.).collect::<Vec<_>>();
     let step=AUDIO_RATE/50;let window=step*2;
     let energy=(0..samples.len().saturating_sub(window)).step_by(step).map(|i|
@@ -736,10 +767,40 @@ fn audio_style(bytes:&[u8],duration:f64)->Option<AudioStyle>{
     });
     // Only unordered energy-transient rate and interval statistics escape.
     // No PCM, exact onset schedule, tonal/chord/melodic analysis or audio asset.
-    Some(AudioStyle{onset_events:indices.len()as u32,onsets_per_second:indices.len()as f64/duration.max(0.1),
-        median_interval_seconds:median,regularity})
+    let transients=indices.iter().map(|i|(*i as f64+2.)/50.).filter(|t|*t<duration).collect::<Vec<_>>();
+    // The cap and refractory period bound the returned vector. Clip tail
+    // padding can be present, and must not create a synthetic onset.
+    if transients.len()!=indices.len(){return None;}
+    Some((AudioStyle{onset_events:indices.len()as u32,onsets_per_second:indices.len()as f64/duration.max(0.1),
+        median_interval_seconds:median,regularity},transients))
 }
-fn analyze_pixels(data:&[u8],duration:f64,rate:f64,display_aspect:f64,audio:Option<AudioStyle>,cancel:&AtomicBool)->Result<ReferenceStyle,String>{
+#[cfg(test)]
+fn audio_style(bytes:&[u8],duration:f64)->Option<AudioStyle>{energy_transients(bytes,duration).map(|(a,_)|a)}
+pub(crate) fn full_audio_span(bytes:&[u8],duration:f64)->bool{
+    bytes.len()%2==0&&(bytes.len() as f64/(2.*AUDIO_RATE as f64)-duration).abs()<=0.20
+}
+fn coupling(cuts:&[(usize,f64)],rate:f64,duration:f64,audio:&AudioStyle,onsets:&[f64])->Option<RhythmCoupling>{
+    if cuts.len()<4||rate<6.||audio.onset_events<6||audio.regularity<0.55||onsets.len()!=audio.onset_events as usize{return None;}
+    let period=audio.median_interval_seconds?;
+    if !period.is_finite()||!(0.22..=2.).contains(&period){return None;}
+    let cut_times=cuts.iter().map(|(i,_)|((*i as f64-0.5)/rate).clamp(0.,duration)).collect::<Vec<_>>();
+    let matched=|offset:f64|cut_times.iter().filter(|&&cut|{
+        onsets.iter().any(|&onset|{
+            let shifted=(onset+offset).rem_euclid(duration);
+            (cut-shifted).abs()<=COUPLING_TOLERANCE
+        })
+    }).count();
+    let count=matched(0.);
+    // Deterministic null phases across one measured broad interval, not
+    // shuffled onsets, to prevent a merely dense train appearing coupled.
+    let phase_null=(1..16).map(|i|matched(period*i as f64/16.)as f64/cuts.len()as f64).sum::<f64>()/15.;
+    let coverage=(2.*COUPLING_TOLERANCE*onsets.len()as f64/duration).min(1.);
+    let chance=phase_null.max(coverage);
+    let fraction=count as f64/cuts.len()as f64;let excess=fraction-chance;
+    if fraction<0.75||excess<0.35{return None;}
+    Some(RhythmCoupling{cut_count:cuts.len()as u32,matched_cuts:count as u32,chance_fraction:chance,confidence:excess.min(0.85)})
+}
+fn analyze_pixels(data:&[u8],duration:f64,rate:f64,display_aspect:f64,audio:Option<(AudioStyle,Vec<f64>)>,cancel:&AtomicBool)->Result<ReferenceStyle,String>{
     stopped(cancel)?;
     let frames=data.chunks_exact(RGB).collect::<Vec<_>>();
     if frames.len()<8||frames.len()>MAX_SAMPLES||data.len()%RGB!=0{return Err("Invalid reference sample count".into());}
@@ -753,9 +814,16 @@ fn analyze_pixels(data:&[u8],duration:f64,rate:f64,display_aspect:f64,audio:Opti
     // A fade-in/out-only reference estimates one uninterrupted scene;
     // don't assign confidence to a nonexistent interior boundary.
     if cadence.cut_candidates==0{cadence.confidence=0.;}
+    let rhythm=audio.as_ref().and_then(|(a,onsets)|{
+        let t=analysis.character.as_ref()?;
+        // Only genuinely abrupt, unambiguous boundaries participate.
+        if t.abrupt_candidates as usize!=cuts.len()||t.fade_dip_candidates!=0||t.dissolve_candidates!=0||t.confidence<0.45
+            ||cadence.cut_candidates as usize!=cuts.len(){return None;}
+        coupling(&cuts,rate,duration,a,onsets)
+    });
     let look=look(&stats,&cuts,cancel)?;
     Ok(ReferenceStyle{duration_seconds:duration,display_aspect,landscape:display_aspect>1.,sampling_fps:rate,
-        sample_count:frames.len(),cadence,transitions:analysis.character,look,raw_look:None,raw_look_sample_count:0,raw_look_sampled_seconds:None,audio})
+        sample_count:frames.len(),cadence,transitions:analysis.character,look,raw_look:None,raw_look_sample_count:0,raw_look_sampled_seconds:None,audio:audio.map(|(a,_)|a),rhythm})
 }
 /// Both IDs must be explicitly selected original local assets. Only reference
 /// is decoded here; the separate raw source is validated for later editing.
@@ -773,7 +841,7 @@ pub async fn analyze(root:&Path,reference:&Asset,raw:&Asset,cancel:&AtomicBool)-
     let data=pixels(&r,measured,rate,MAX_SAMPLES,Duration::from_secs(45),cancel,"Reference video samples").await?;
     let audio=if info["streams"].as_array().is_some_and(|s|s.iter().any(|v|v["codec_type"]=="audio")){
         match audio_pcm(&r,measured,cancel).await{
-            Ok(bytes)=>audio_style(&bytes,measured),Err(e)if e==CANCELLED=>return Err(e),Err(_)=>None,
+            Ok(bytes)=>{let complete=full_audio_span(&bytes,measured);energy_transients(&bytes,measured).map(|(a,onsets)|(a,if complete{onsets}else{Vec::new()}))},Err(e)if e==CANCELLED=>return Err(e),Err(_)=>None,
         }
     }else{None};
     stopped(cancel)?;
@@ -877,6 +945,39 @@ mod tests{
         assert!(a.regularity>0.7);
         assert!(audio_style(&vec![0;AUDIO_RATE*6],3.).is_none());
         let serialized=serde_json::to_string(&a).unwrap();assert!(!serialized.contains("onset_times")&&!serialized.contains("pcm"));
+    }
+
+    fn calibration_pulses(duration:usize,phase:f64)->Vec<u8>{
+        let mut bytes=Vec::new();
+        for i in 0..AUDIO_RATE*duration{
+            let t=i as f64/AUDIO_RATE as f64;
+            let amp=if (t-phase).rem_euclid(0.5)<0.045{if i%2==0{12000_i16}else{-12000_i16}}else{0};
+            bytes.extend_from_slice(&amp.to_le_bytes());
+        }bytes
+    }
+    #[test]
+    fn actual_synthetic_cuts_on_vs_off_regular_transients(){
+        let mut frames=Vec::new();
+        let colors=[[255,0,0],[0,255,0],[0,0,255],[255,255,0],[0,255,255],[255,0,255]];
+        for i in 0..48{frames.extend(solid(colors[i/8]));}
+        let cancel=AtomicBool::new(false);
+        let aligned=analyze_pixels(&frames,6.,8.,1.,energy_transients(&calibration_pulses(6,0.),6.),&cancel).unwrap();
+        let shifted=analyze_pixels(&frames,6.,8.,1.,energy_transients(&calibration_pulses(6,0.25),6.),&cancel).unwrap();
+        println!("aligned {:?}; shifted {:?}",aligned.rhythm,shifted.rhythm);
+        assert_eq!(aligned.cadence.cut_candidates,5);
+        let r=aligned.rhythm.as_ref().expect("repeated coincident hard cuts");
+        assert_eq!(r.cut_count,5);assert!(r.matched_cuts>=4);assert!(aligned.rhythm_strength().is_some());
+        assert!(shifted.rhythm.is_none());aligned.validate_profile().unwrap();
+        let mut wrong=aligned.clone();wrong.rhythm.as_mut().unwrap().matched_cuts=6;assert!(wrong.validate_profile().is_err());
+        let mut json=serde_json::to_value(&aligned).unwrap();
+        let aggregate=json["rhythm"].as_object().unwrap();assert_eq!(aggregate.len(),4);
+        assert!(!aggregate.contains_key("onsets")&&!aggregate.contains_key("timestamps"));
+        json.as_object_mut().unwrap().remove("rhythm");
+        let legacy:ReferenceStyle=serde_json::from_value(json).unwrap();legacy.validate_profile().unwrap();assert!(legacy.rhythm.is_none());
+        assert!(analyze_pixels(&frames,6.,8.,1.,None,&cancel).unwrap().rhythm.is_none());
+        // A regular signal alone does not imply visual coupling.
+        let still=solid([255,0,0]).repeat(48);
+        assert!(analyze_pixels(&still,6.,8.,1.,energy_transients(&calibration_pulses(6,0.),6.),&cancel).unwrap().rhythm.is_none());
     }
     fn encode_fixture(path:&Path,kind:&str){
         let mut cmd=std::process::Command::new("ffmpeg");
