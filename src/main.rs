@@ -25,6 +25,7 @@ mod presentation;
 mod projects;
 mod provider;
 mod proxy;
+mod native_original;
 mod quality;
 mod revision;
 mod sources;
@@ -116,6 +117,8 @@ struct Export {
     status: String,
     encoder: Arc<Mutex<Encoder>>,
     cancel: watch::Sender<bool>,
+    ack_cursor:Arc<AtomicUsize>,
+    original:Arc<native_original::Context>,
 }
 struct Encoder {
     child: Child,
@@ -3106,7 +3109,10 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
 struct StartExport {
     revision: u64,
     quality: String,
+    #[serde(default="default_original_mode")]
+    original_decoder:String,
 }
+fn default_original_mode()->String{"auto".into()}
 fn spawn_encoder(
     root: &FsPath,
     out: &FsPath,
@@ -3207,6 +3213,7 @@ fn spawn_encoder(
 }
 
 async fn start_export(State(a): State<App>, headers:HeaderMap, Json(x): Json<StartExport>) -> Api<Value> {
+    if !["auto","browser","native"].contains(&x.original_decoder.as_str()){return Err(err("Unknown original decoder mode"))}
     let i = a.inner.lock().await;
     require_context(&i,&headers)?;
     if a.proxies.is_busy() || a.visual_inspector.is_busy() {
@@ -3235,7 +3242,7 @@ async fn start_export(State(a): State<App>, headers:HeaderMap, Json(x): Json<Sta
     a.uploads.fetch_add(1,Ordering::SeqCst);
     let timing_guard=UploadGuard(a.uploads.clone());
     drop(i);
-    let video_timing=tokio::time::timeout(Duration::from_secs(45),proxy::export_video_timing(&a.root,&p)).await
+    let video_timing=tokio::time::timeout(Duration::from_secs(45),proxy::export_video_timing(&a.root,&p,&x.original_decoder)).await
         .map_err(|_|err("Original video timing inspection exceeded 45 seconds"))?.map_err(err)?;
     let mut i=a.inner.lock().await;
     require_context(&i,&headers)?;
@@ -3268,6 +3275,8 @@ async fn start_export(State(a): State<App>, headers:HeaderMap, Json(x): Json<Sta
             status: "frames".into(),
             encoder: Arc::new(Mutex::new(encoder)),
             cancel,
+            ack_cursor:Arc::new(AtomicUsize::new(0)),
+            original:Arc::new(native_original::Context{project_id,project:p.clone(),sources:video_timing.clone(),cache:Arc::new(Mutex::new(native_original::Cache::default())),response_permit:Arc::new(tokio::sync::Semaphore::new(1))}),
         },
     );
     event(
@@ -3326,6 +3335,43 @@ async fn export_job(a: &App, id: &str) -> Result<Export, ErrApi> {
         .cloned()
         .ok_or_else(|| err("Unknown export"))
 }
+fn validate_original_job(i:&Inner,headers:&HeaderMap,id:&str,r:&native_original::FrameRequest)->Result<Export,ErrApi>{
+    let exp=i.exports.get(id).ok_or_else(||err("Unknown export"))?;
+    let requested=headers.get("x-eg-project").and_then(|v|v.to_str().ok());
+    if requested!=Some(exp.original.project_id.as_str())||i.active_id!=exp.original.project_id||i.p.revision!=exp.original.project.revision{
+        return Err(conflict("Native source export project changed or missing"))
+    }
+    let next=exp.ack_cursor.load(Ordering::SeqCst);
+    let output=r.output_frame as usize;
+    if exp.status!="frames"||*exp.cancel.borrow()||r.output_frame>=exp.expected||output<next||output>next.saturating_add(1){
+        return Err(conflict("Native frame is outside the active export window"))
+    }
+    Ok(exp.clone())
+}
+async fn original_frame(State(a):State<App>,Path(id):Path<String>,headers:HeaderMap,Json(r):Json<native_original::FrameRequest>)->Result<Response,ErrApi>{
+    let exp={let i=a.inner.lock().await;validate_original_job(&i,&headers,&id,&r)?};
+    let (asset_id,time)=native_original::clip_for_frame(&exp.original.project,&r).map_err(err)?;
+    let timing=exp.original.sources.get(asset_id).ok_or_else(||err("Native source timing is unavailable"))?;
+    let source=timing.native_source.as_ref().ok_or_else(||err("Original asset is not eligible for the native decoder"))?;
+    let index=source.expected_index(time,&timing.pts).ok_or_else(||err("Native original presentation index is unavailable"))?;
+    if r.expected_index!=index{return Err(err("Native original presentation index does not match the requested composition"))}
+    let permit=exp.original.response_permit.clone().try_acquire_owned().map_err(|_|conflict("Native original frame response is already active"))?;
+    let mut cache=exp.original.cache.try_lock().map_err(|_|conflict("Native original decoder is already active"))?;
+    // Verify again before decode (a concurrent abort or submitted encoder frame
+    // must not authorize a stale request), and before serving original pixels.
+    {let i=a.inner.lock().await;validate_original_job(&i,&headers,&id,&r)?;}
+    cache.reserve_request(&r,exp.ack_cursor.load(Ordering::SeqCst) as u32).map_err(err)?;
+    let bytes=cache.frame(asset_id,source,index,exp.cancel.subscribe()).await.map_err(err)?;
+    {let i=a.inner.lock().await;validate_original_job(&i,&headers,&id,&r)?;}
+    let mut response=Response::new(Body::from(Bytes::from_owner(native_original::ResponseBytes{bytes,_permit:permit})));
+    let h=response.headers_mut();
+    h.insert(axum::http::header::CONTENT_TYPE,axum::http::HeaderValue::from_static("image/png"));
+    h.insert(axum::http::header::CACHE_CONTROL,axum::http::HeaderValue::from_static("no-store"));
+    for (key,value) in [("x-eg-source-index",index.to_string()),("x-eg-source-pts",timing.pts[index].to_string()),("x-eg-source-width",source.info.width.to_string()),("x-eg-source-height",source.info.height.to_string())]{
+        h.insert(key,axum::http::HeaderValue::from_str(&value).map_err(err)?);
+    }
+    Ok(response)
+}
 async fn frame(
     State(a): State<App>,
     Path((id, n)): Path<(String, u32)>,
@@ -3357,6 +3403,7 @@ async fn frame(
         // A partial write cannot be retried safely; abort the whole stream.
         exp.cancel.send_replace(true);
         encoder.stop().await;
+        exp.original.cache.lock().await.clear();
         let _ = std::fs::remove_dir_all(a.root.join("frames").join(&id));
         if let Some(job) = a.inner.lock().await.exports.get_mut(&id) {
             job.status = "failed".into();
@@ -3364,6 +3411,7 @@ async fn frame(
         return Err(e);
     }
     encoder.next += 1;
+    exp.ack_cursor.store(encoder.next as usize,Ordering::SeqCst);
     Ok(Json(json!({"next":encoder.next})))
 }
 async fn abort_export(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
@@ -3382,6 +3430,7 @@ async fn abort_export(State(a): State<App>, Path(id): Path<String>) -> Api<Value
     };
     let mut encoder = exp.encoder.lock().await;
     encoder.stop().await;
+    exp.original.cache.lock().await.clear();
     let _ = std::fs::remove_dir_all(a.root.join("frames").join(&id));
     let mut i = a.inner.lock().await;
     if let Some(job) = i.exports.get_mut(&id) {
@@ -3410,6 +3459,7 @@ async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
         }
         job.status = "encoding".into();
     }
+    exp.original.cache.lock().await.clear();
     // EOF completes image2pipe. The encoder has already processed frames during capture.
     encoder.stdin.take();
     let mut rx = exp.cancel.subscribe();
@@ -3935,6 +3985,7 @@ async fn main() {
             "/api/export/{id}/frame/{n}",
             post(frame).layer(DefaultBodyLimit::max(3_000_000)),
         )
+        .route("/api/export/{id}/original-frame", post(original_frame).layer(DefaultBodyLimit::max(4096)))
         .route("/api/export/{id}/finish", post(finish))
         .route("/api/export/{id}/abort", post(abort_export))
         .nest_service("/media", ServeDir::new(root.join("media")))

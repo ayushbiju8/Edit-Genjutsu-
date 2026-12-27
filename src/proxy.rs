@@ -100,6 +100,10 @@ pub struct VideoTiming {
     /// increasing display order (packet decode order may contain B frames).
     pub pts:Vec<f64>,
     pub origin:f64,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub native_original:Option<crate::native_original::NativeInfo>,
+    #[serde(skip)]
+    pub native_source:Option<Arc<crate::native_original::NativeSource>>,
 }
 fn parse_video_timing(data:&Value)->Result<VideoTiming,String>{
     let stream=data["streams"].as_array().and_then(|a|a.first()).ok_or("Original video timing stream is unavailable")?;
@@ -127,15 +131,16 @@ fn parse_video_timing(data:&Value)->Result<VideoTiming,String>{
     }
     pts.sort_by(f64::total_cmp);
     if pts.is_empty()||pts.windows(2).any(|w|w[1]-w[0]<0.000_5){return Err("Original video has duplicate or ambiguous presentation timestamps; re-encode to a supported MP4/WebM".into());}
-    Ok(VideoTiming{pts,origin})
+    Ok(VideoTiming{pts,origin,native_original:None,native_source:None})
 }
-async fn probe_video_timing(root:&Path,asset:&Asset)->Result<VideoTiming,String>{
+async fn probe_video_timing(root:&Path,asset:&Asset,native_mode:&str)->Result<VideoTiming,String>{
     let path=source_path(root,asset)?;
     let dir=root.join("media");
     if !fs::symlink_metadata(&dir).is_ok_and(|m|m.file_type().is_dir())
         ||!fs::symlink_metadata(&path).is_ok_and(|m|m.file_type().is_file()){
         return Err("Original video is not a regular local source".into());
     }
+    let original_path=path.clone();
     let path=path.canonicalize().map_err(|_|"Original video is unavailable")?;
     if path.parent()!=Some(dir.canonicalize().map_err(|_|"Original media directory unavailable")?.as_path()){
         return Err("Original video leaves its private workspace".into());
@@ -143,8 +148,9 @@ async fn probe_video_timing(root:&Path,asset:&Asset)->Result<VideoTiming,String>
     let ext=path.extension().and_then(|s|s.to_str()).unwrap_or("");
     let before=fs::metadata(&path).map_err(|_|"Original video unavailable")?;
     if before.len()==0{return Err("Original video is empty".into());}
+    let pinned=native_mode!="browser"&&matches!(ext,"webm"|"mkv");
     let mut cmd=Command::new("ffprobe");
-    cmd.args(["-v","error","-protocol_whitelist","file","-select_streams","V:0"]);
+    cmd.args(["-v","error","-protocol_whitelist",if pinned{"fd"}else{"file"},"-select_streams","V:0"]);
     // Force the actual supported local container; do not allow a playlist
     // disguised as a video filename or external MOV data references.
     match ext {
@@ -152,8 +158,12 @@ async fn probe_video_timing(root:&Path,asset:&Asset)->Result<VideoTiming,String>
         "webm"|"mkv" => {cmd.args(["-f","matroska"]);},
         _=>return Err("Strict video export supports original MP4/MOV/WebM/MKV timing".into()),
     }
-    cmd.args(["-show_entries","packet=pts_time,flags:stream=start_time:format=start_time","-of","json"])
-        .arg(&path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    cmd.args(["-show_entries","packet=pts,pts_time,flags:stream=start_time,codec_name,width,height,pix_fmt,time_base,sample_aspect_ratio,color_space,color_range,color_transfer,color_primaries,field_order:stream_side_data:stream_tags=rotate:format=start_time,duration","-of","json"]);
+    if pinned{
+        let file=crate::native_original::open_pinned_file(&original_path,&before)?;
+        cmd.args(["-fd","0","fd:"]).stdin(Stdio::from(file));
+    }else{cmd.arg(&path).stdin(Stdio::null());}
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
     let mut child=cmd.spawn().map_err(|_|"Could not start FFprobe for strict video timing")?;
     let stdout=child.stdout.take().ok_or("Could not read original video timing")?;
     let task=async {
@@ -163,23 +173,37 @@ async fn probe_video_timing(root:&Path,asset:&Asset)->Result<VideoTiming,String>
         let status=child.wait().await.map_err(|_|"Original video timing probe failed")?;
         if !status.success(){return Err("Original video timing could not be verified; use a compatible local MP4/WebM".into());}
         let data:Value=serde_json::from_slice(&bytes).map_err(|_|"Original video returned invalid timing metadata")?;
-        parse_video_timing(&data)
+        let mut timing=parse_video_timing(&data)?;
+        if native_mode!="browser"{
+            if let Some(source)=crate::native_original::NativeSource::qualify(&data,timing.origin,&timing.pts,&path,&original_path,&dir,&before){
+                if native_mode=="native"||source.info.width as u64*source.info.height as u64>=1280*720{
+                    timing.native_original=Some(source.info.clone());
+                    timing.native_source=Some(Arc::new(source));
+                }
+            }
+        }
+        Ok(timing)
     };
     let timing=timeout(Duration::from_secs(20),task).await.map_err(|_|"Original video timing probe exceeded its 20-second limit")??;
     let after=fs::metadata(&path).map_err(|_|"Original video changed during timing inspection")?;
-    if before.len()!=after.len()||before.modified().ok()!=after.modified().ok(){
+    if before.len()!=after.len()||before.modified().ok()!=after.modified().ok()||(pinned&&!crate::native_original::same_identity(&before,&after)){
         return Err("Original video changed during timing inspection; reimport it".into());
     }
     Ok(timing)
 }
 /// Only videos actually used by the exact native export snapshot are read.
-pub async fn export_video_timing(root:&Path,p:&crate::model::Project)->Result<BTreeMap<String,VideoTiming>,String>{
+pub async fn export_video_timing(root:&Path,p:&crate::model::Project,native_mode:&str)->Result<BTreeMap<String,VideoTiming>,String>{
     let used=p.clips.iter().filter(|c|c.track=="Media"&&!c.asset_id.is_empty()).map(|c|c.asset_id.as_str()).collect::<HashSet<_>>();
     let videos=p.assets.iter().filter(|a|a.kind=="video"&&used.contains(a.id.as_str())).collect::<Vec<_>>();
     if videos.len()>MAX_TIMING_ASSETS{return Err("An export supports up to 16 original video timing indexes; split the project".into());}
+    if videos.is_empty(){return Ok(BTreeMap::new())}
+    let available=native_mode!="browser"&&crate::native_original::available().await;
+    if native_mode=="native"&&!available{return Err("Native original frame decoding requires Linux FFmpeg with the seekable fd protocol".into())}
+    let mode=if available{native_mode}else{"browser"};
     let mut out=BTreeMap::new();let mut count=0usize;
     for a in videos{
-        let timing=probe_video_timing(root,a).await?;
+        let timing=probe_video_timing(root,a,mode).await?;
+        if native_mode=="native"&&timing.native_source.is_none(){return Err("Native original mode currently supports square-pixel, progressive SDR VP8 WebM/MKV sources".into())}
         count=count.saturating_add(timing.pts.len());
         if count>MAX_TIMING_FRAMES{return Err("Combined original video timing index exceeds the bounded export size; trim the source videos".into());}
         out.insert(a.id.clone(),timing);

@@ -217,12 +217,44 @@ function compositorTurns(){
   raf=requestAnimationFrame(tick);
  });
 }
-async function strictSeekOnce(video,target,expected){
+function strictPresentationError(message,stalled=false,observedPts=null){
+ const error=Error(message);
+ error.strictPresentationFailure=true;error.stalledDecoder=stalled;error.observedPts=observedPts;
+ return error;
+}
+// This wrapper never accepts a presentation on its own. A second decoder
+// must pass the same strict seek as the first. Only a presentation failure
+// (not invalid timing, unsupported sources or other errors) permits one
+// new original decoder for this frame; cancellation forbids recovery.
+export async function strictFrameWithFreshDecoder({load,seek,discard,isCancelled=()=>false}){
+ const check=()=>{if(isCancelled())throw Error('Export cancelled')};
+ check();let element=await load();check();
+ try{await seek(element);check();return element}
+ catch(error){
+  check();if(!error?.strictPresentationFailure)throw error;
+  discard(element);check();
+  element=await load();check();
+  try{await seek(element);check();return element}
+  catch(recovery){check();throw Error('Fresh original decoder could not confirm the requested frame: '+recovery.message)}
+ }
+}
+export async function loadStrictVideoFrame(asset,t,timing,cache,isCancelled){
+ if(!timing)throw Error('Original video presentation index missing; start a new export');
+ if(!cache||asset.kind!=='video')throw Error('Strict original video export cache is unavailable');
+ return strictFrameWithFreshDecoder({
+  load:()=>loadVisualAsset(asset,true,cache),
+  seek:video=>strictSeekVideo(video,t,timing,isCancelled),
+  discard:video=>{for(const [key,current] of cache)if(current===video){cache.delete(key);dispose(video);break}},
+  isCancelled
+ });
+}
+async function strictSeekOnce(video,target,expected,isCancelled=()=>false){
+ if(isCancelled())throw Error("Export cancelled");
  strictConfirmed.delete(video);
  await new Promise((resolve,reject)=>{
-  let handle=null,raf=null,settled=false,matched=false,turns=0,finished=false,timer=null,lastObserved=null,matchedAt=null;
+  let handle=null,raf=null,settled=false,matched=false,turns=0,finished=false,timer=null,cancelTimer=null,lastObserved=null,matchedAt=null;
   const issued=performance.now();
-  const cleanup=()=>{if(finished)return;finished=true;clearTimeout(timer);if(raf!==null)cancelAnimationFrame(raf);if(handle!==null)video.cancelVideoFrameCallback(handle);for(const n of ['seeked','loadeddata','canplay'])video.removeEventListener(n,ready);for(const n of ['error','abort','emptied'])video.removeEventListener(n,bad)};
+  const cleanup=()=>{if(finished)return;finished=true;clearTimeout(timer);clearInterval(cancelTimer);if(raf!==null)cancelAnimationFrame(raf);if(handle!==null)video.cancelVideoFrameCallback(handle);for(const n of ['seeked','loadeddata','canplay'])video.removeEventListener(n,ready);for(const n of ['error','abort','emptied'])video.removeEventListener(n,bad)};
   const precise=()=>!video.seeking&&video.readyState>=2&&Math.abs(video.currentTime-target)<.002;
   const barrier=()=>{
    raf=null;if(finished||!settled||!matched||!precise())return;
@@ -244,7 +276,8 @@ async function strictSeekOnce(video,target,expected){
    }
    next();
   };
-  const bad=()=>{cleanup();reject(Error('Original video seek failed during strict export'))};
+  const bad=()=>{const error=video.error?.code===4?Error('Original video codec unsupported for strict export'):strictPresentationError('Original video seek failed during strict export',video.seeking||video.readyState<2);cleanup();reject(error)};
+  cancelTimer=setInterval(()=>{if(isCancelled()){cleanup();reject(Error('Export cancelled'))}},100);
   const deadline=()=>{
    if(finished)return;
    const now=performance.now(),elapsed=now-issued;
@@ -260,8 +293,7 @@ async function strictSeekOnce(video,target,expected){
    // allows a real pending decode to finish; only rVFC plus the existing
    // precise readiness and compositor barriers can actually confirm it.
    if(left>0){timer=setTimeout(deadline,Math.max(1,left));return}
-   const error=Error('Could not confirm original video presentation at '+expected.pts.toFixed(6)+' seconds (seeking '+video.seeking+', ready '+video.readyState+')');
-   error.observedPts=lastObserved;
+   const error=strictPresentationError('Could not confirm original video presentation at '+expected.pts.toFixed(6)+' seconds (seeking '+video.seeking+', ready '+video.readyState+')',video.seeking||video.readyState<2,lastObserved);
    cleanup();reject(error);
   };
   timer=setTimeout(deadline,STRICT_SEEK_INITIAL_MS);
@@ -270,7 +302,8 @@ async function strictSeekOnce(video,target,expected){
   try{next();video.currentTime=target;queueMicrotask(ready)}catch(e){cleanup();reject(e)}
  });
 }
-async function strictSeekVideo(video,t,timing){
+async function strictSeekVideo(video,t,timing,isCancelled=()=>false){
+ const check=()=>{if(isCancelled())throw Error("Export cancelled")};check();
  if(typeof video.requestVideoFrameCallback!=='function'||typeof video.cancelVideoFrameCallback!=='function')throw Error('Strict video export requires browser frame-presentation callbacks');
  const target=seekTarget(video.duration,t),expected=expectedVideoFrame(timing,target);
  const confirmed=strictConfirmed.get(video);
@@ -282,7 +315,7 @@ async function strictSeekVideo(video,t,timing){
   if(!ptsMatches(strictInitial.get(video),expected)||video.seeking||video.readyState<2)return false;
   clearInitial(video);strictConfirmed.set(video,expected.pts);return true;
  };
- if(await useInitial())return;
+ if(await useInitial()){check();return;}check();
  // On a freshly loaded video, seeking inside its already displayed first
  // interval may emit no new callback. Confirm a different known PTS then
  // return, or wait for the pre-load callback on a one-frame source.
@@ -291,23 +324,27 @@ async function strictSeekVideo(video,t,timing){
   const alt=alternate();
   if(!alt){
    const deadline=performance.now()+2500;
-   while(performance.now()<deadline){if(await useInitial())return;await new Promise(r=>setTimeout(r,25))}
-   throw Error('Could not confirm the original single-frame video presentation');
+   while(performance.now()<deadline){check();if(await useInitial()){check();return;}await new Promise(r=>setTimeout(r,25))}
+   throw strictPresentationError('Could not confirm the original single-frame video presentation');
   }
-  clearInitial(video);await strictSeekOnce(video,alt.target,alt.expected);
+  clearInitial(video);check();await strictSeekOnce(video,alt.target,alt.expected,isCancelled);
  }else clearInitial(video);
- try{await strictSeekOnce(video,target,expected)}
+ try{check();await strictSeekOnce(video,target,expected,isCancelled);check()}
  catch(e){
+  // A decoder still busy at its hard deadline must not be interrupted
+  // with another seek on the same element. Outer strict frame recovery
+  // can open one fresh original decoder before giving up.
+  check();if(!e?.strictPresentationFailure||e.stalledDecoder)throw e;
   // At most one bounded re-seek from a distinct verified interval; if
   // evidence is still missing, abort rather than draw an old frame.
   const alt=alternate(e.observedPts);if(!alt)throw e;
-  try{await strictSeekOnce(video,alt.target,alt.expected);await strictSeekOnce(video,target,expected)}
-  catch(recovery){throw Error('Could not confirm original video presentation at '+expected.pts.toFixed(6)+' seconds after bounded recovery: '+recovery.message)}
+  try{check();await strictSeekOnce(video,alt.target,alt.expected,isCancelled);check();await strictSeekOnce(video,target,expected,isCancelled);check()}
+  catch(recovery){if(!recovery?.strictPresentationFailure)throw recovery;throw strictPresentationError('Could not confirm original video presentation at '+expected.pts.toFixed(6)+' seconds after bounded recovery: '+recovery.message,recovery.stalledDecoder,recovery.observedPts)}
  }
 }
 const presentedPts=new WeakMap();
-export async function seekVideo(video,t,timing=null){
- if(timing!==null){await strictSeekVideo(video,t,timing);return;}
+export async function seekVideo(video,t,timing=null,isCancelled=()=>false){
+ if(timing!==null){await strictSeekVideo(video,t,timing,isCancelled);return;}
  clearInitial(video);strictConfirmed.delete(video);
  const target=seekTarget(video.duration,t);
  if(Math.abs(video.currentTime-target)<.0001&&!video.seeking&&video.readyState>=2)return;

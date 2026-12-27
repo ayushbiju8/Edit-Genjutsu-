@@ -65,7 +65,7 @@ function videoAmbientMatte(video,width,height){
  sourceCtx.save();
  try{
   sourceCtx.translate(w/2,h/2);sourceCtx.imageSmoothingEnabled=true;sourceCtx.imageSmoothingQuality='high';
-  sourceCtx.drawImage(video,...fitRect(video.videoWidth,video.videoHeight,'cover',w,h));
+  sourceCtx.drawImage(video,...fitRect(video.videoWidth||video.naturalWidth,video.videoHeight||video.naturalHeight,'cover',w,h));
  }finally{sourceCtx.restore()}
  matteCtx.fillStyle='#151820';matteCtx.fillRect(0,0,w,h);
  matteCtx.save();
@@ -88,7 +88,7 @@ function drawAmbientBars(ctx,image,g,foreground){
   ctx.beginPath();ctx.rect(-g.width/2,-g.height/2,g.width,g.height);
   ctx.rect(x,y,w,h);ctx.clip('evenodd');
   ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality='high';
-  const matte=image.videoWidth?videoAmbientMatte(image,g.width,g.height):ambientMatte(image,g.width,g.height);
+  const matte=(image.videoWidth||image.nativeOriginalVideo)?videoAmbientMatte(image,g.width,g.height):ambientMatte(image,g.width,g.height);
   ctx.drawImage(matte,-g.width/2,-g.height/2,g.width,g.height);
  }finally{ctx.restore()}
 }

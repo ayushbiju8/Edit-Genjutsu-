@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {chooseSource,seekTarget,expectedVideoFrame,strictSeekWaitRemaining,strictSeekRecoveryTarget,seekVideo} from '../web/proxy.mjs';
+import {chooseSource,seekTarget,expectedVideoFrame,strictSeekWaitRemaining,strictSeekRecoveryTarget,seekVideo,strictFrameWithFreshDecoder} from '../web/proxy.mjs';
 test('proxy is preview-only, original stays authoritative for export',()=>{
  const asset={kind:'video',url:'/media/original.webm'},ready={status:'ready',url:'/proxies/preview.webm'};
  assert.deepEqual(chooseSource(asset,false,ready),{url:ready.url,proxy:true});
@@ -102,4 +102,32 @@ test('missing exact PTS remains fail-closed and cancels pending callback',async(
  // A callback queued before cancellation must not resurrect a failed seek.
  cancelled(performance.now(),{mediaTime:.04,presentationTime:performance.now()});
  assert.equal(v.callbacks.size,0);
+});
+
+test('strict fresh decoder recovery requires a new exact seek and discards only failed source',async()=>{
+ const calls=[];let n=0;const bad=Object.assign(new Error('stalled'),{strictPresentationFailure:true});
+ const result=await strictFrameWithFreshDecoder({load:async()=>{calls.push(['load',++n]);return n},seek:async e=>{calls.push(['seek',e]);if(e===1)throw bad},discard:e=>calls.push(['discard',e])});
+ assert.equal(result,2);assert.deepEqual(calls,[['load',1],['seek',1],['discard',1],['load',2],['seek',2]]);
+});
+test('strict fresh recovery is bounded and never retries malformed or cancelled requests',async()=>{
+ const bad=Object.assign(new Error('stalled'),{strictPresentationFailure:true});
+ let loads=0,discards=0;
+ await assert.rejects(strictFrameWithFreshDecoder({load:async()=>++loads,seek:async()=>{throw bad},discard:()=>discards++}),/Fresh original decoder could not confirm/);
+ assert.equal(loads,2);assert.equal(discards,1);
+ loads=0;discards=0;
+ await assert.rejects(strictFrameWithFreshDecoder({load:async()=>++loads,seek:async()=>{throw Error('malformed timing')},discard:()=>discards++}),/malformed timing/);
+ assert.equal(loads,1);assert.equal(discards,0);
+ loads=0;let cancelled=false;
+ await assert.rejects(strictFrameWithFreshDecoder({load:async()=>++loads,seek:async()=>{cancelled=true;throw bad},discard:()=>discards++,isCancelled:()=>cancelled}),/Export cancelled/);
+ assert.equal(loads,1);assert.equal(discards,0);
+});
+
+test('cancellation interrupts an active strict seek before any recovery',async()=>{
+ const timing={origin:0,pts:[0,.04,.08,.12]};
+ const v=new SimulatedOriginalVideo(()=>({pts:.08,ms:700}));v.duration=.16;
+ let cancelled=false;const start=performance.now();const timer=setTimeout(()=>{cancelled=true},30);
+ try{await assert.rejects(seekVideo(v,.08,timing,()=>cancelled),/Export cancelled/);
+  assert.equal(v.sets.length,1);assert.equal(v.callbacks.size,0);
+  assert.ok(performance.now()-start<600,'pending decode cancellation should not wait for its deadline');
+ }finally{clearTimeout(timer)}
 });

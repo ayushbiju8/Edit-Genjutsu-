@@ -361,3 +361,49 @@ seek at four seconds. When a recovery is needed, it chooses a distinct
 known interval excluding the current and last observed presentation,
 then confirms the intended original frame again. Missing confirmation
 still aborts the export; no timer-only or proxy fallback is allowed.
+
+
+## v0.34 — bounded fresh original decoder recovery
+
+If a strict original video presentation is still actively seeking at its
+hard deadline, issuing another seek on the same stalled element can
+interrupt decoding again. A strict presentation failure can discard that
+one failed decoder from the export-only cache and load the same original
+asset once more. The fresh element must independently verify the intended
+original PTS, precise readiness and the existing compositor barrier.
+No retry is granted for missing or malformed timing, unsupported codecs,
+or a cancelled job. A second failed presentation aborts the export.
+Preview sources and the strict frame encoder are unchanged.
+
+
+## v0.35 — export-only native original VP8 path
+
+A qualifying high-resolution progressive SDR VP8 WebM/MKV asset uses a
+single native decoder policy from the first export frame in Auto mode,
+avoiding an intermittent browser long-GOP seek stall and any mid-asset
+decoder/color switch. Browser mode retains strict rVFC original seeking.
+Native VP8 mode requests the pilot explicitly for compatible sources.
+A Linux FFmpeg and FFprobe seekable fd protocol are required.
+
+The immutable export snapshot carries original packet PTS, rational time
+base and validated native stream geometry. For each eligible active media
+clip, an authenticated export-only frame request is bounded to the current
+encoder ACK or its single permitted lookahead composition. An opposing
+boundary frame is allowed only for the actual active composite transition.
+The server independently derives the desired presentation index from the
+clip/source timing; client index is a consistency check. File identity,
+including device/inode/size/mtime/ctime, is checked before/after decode and
+cache hits. A pinned regular-file descriptor, forced Matroska demuxer and
+fd-only protocol avoid arbitrary file paths or external references.
+
+A small bounded batch of original frames is decoded using exact integer PTS
+selection; actual showinfo integer PTS/time-base equality, frame count,
+SDR geometry, and lossless RGB8 PNG stream structure are checked. No
+wrong/missing presentation is returned. One response permit spans the
+image body lifetime; duplicate composition requests are refused, one
+bounded in-memory batch is retained, and cancellation kills the decoder.
+The browser draws that decoded original image with the normal original
+video effects and matte, verifies dimensions, then revokes the Blob URL.
+Preview proxy assets are never consulted. Output audio and timeline
+timing are unchanged. Native and browser RGB conversion may differ; this
+pilot deliberately avoids switching an eligible asset's decoder mid-export.

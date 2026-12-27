@@ -9,7 +9,7 @@ import bisect,hashlib,json,os,pathlib,shutil,subprocess,tempfile,time,urllib.req
 import numpy as np
 from playwright.sync_api import sync_playwright
 REPO=pathlib.Path(__file__).resolve().parents[1];BIN=os.environ["EG_TEST_BINARY"];CHROME=os.environ["EG_CHROMIUM"]
-MODE=os.environ.get("EG_STRICT_FIXTURE","cfr");GUARD=os.environ.get("EG_STRICT_GUARD","");PORT=int(os.environ.get("EG_TEST_PORT","17996"));BASE=f"http://127.0.0.1:{PORT}"
+MODE=os.environ.get("EG_STRICT_FIXTURE","cfr");GUARD=os.environ.get("EG_STRICT_GUARD","");FRESH=os.environ.get("EG_STRICT_FRESH_RECOVERY","");NATIVE=os.environ.get("EG_STRICT_NATIVE_ORIGINAL","");PORT=int(os.environ.get("EG_TEST_PORT","17996"));BASE=f"http://127.0.0.1:{PORT}"
 REPEAT=int(os.environ.get("EG_STRICT_REPEATS","2"));ROOT=pathlib.Path(tempfile.mkdtemp(prefix=f"eg-strict-{MODE}-"))
 FPS=30;ID="ce00112233445566778899aabbccddee";W,H=320,180;DATA=ROOT/"data";DATA.mkdir();(DATA/"media").mkdir()
 SRC=DATA/"media"/(ID+(".webm" if MODE in ("webm","webm25") else ".mp4"))
@@ -132,7 +132,30 @@ def run():
             # must not accidentally inherit this preview presentation.
             page.locator("#scrub").evaluate("(el,t)=>{el.value=t;el.dispatchEvent(new Event('input'))}",3.25)
             page.wait_for_timeout(900)
-            page.locator("#exportQuality").select_option("720p");results=[]
+            if FRESH:
+                # Fault injection only: suppress fresh presentation evidence
+                # on original strict decoder 1 (or both). Any successful
+                # export must come from actual native original decoder 2
+                # and pass independent barcode/frame-index validation.
+                page.evaluate("""(mode)=>{
+                    const original=HTMLVideoElement.prototype.requestVideoFrameCallback;
+                    const elements=new WeakSet();const state=window.__freshRecoveryTest={count:0,suppressed:0};
+                    HTMLVideoElement.prototype.requestVideoFrameCallback=function(cb){
+                        if(!this.getAttribute('src')&&!elements.has(this)){
+                            elements.add(this);state.count++;this.__freshRecoveryNumber=state.count;
+                        }
+                        if(this.__freshRecoveryNumber&&(mode==='both'||this.__freshRecoveryNumber===1))
+                            return original.call(this,()=>{state.suppressed++});
+                        return original.call(this,cb);
+                    };
+                }""",FRESH)
+            page.locator("#exportQuality").select_option("720p")
+            if NATIVE:page.locator("#originalDecoder").select_option("native")
+            elif FRESH or GUARD:page.locator("#originalDecoder").select_option("browser")
+            native_acks=[]
+            if NATIVE:
+                page.on("response",lambda r:native_acks.append((r.status,r.headers.get("x-eg-source-index"))) if r.url.endswith("/original-frame") else None)
+            results=[]
             if MODE=="origin":
                 with page.expect_response(lambda r:r.url==BASE+"/api/export",timeout=60000) as response:page.locator("#export").click()
                 r=response.value;assert r.status==400,(r.status,r.text())
@@ -142,6 +165,17 @@ def run():
                 assert not errors and not outside
                 (ROOT/"origin-rejection.json").write_text(json.dumps(dict(origin=origin,error=r.json(),no_encoder_side_effect=True),indent=2))
                 print("PASS unsupported nonzero origin refused before encoder",ROOT,flush=True);b.close();return
+            if FRESH=="both":
+                page.locator("#export").click()
+                page.wait_for_function("!document.querySelector('#exportBox').hidden&&document.querySelector('#cancelExport').disabled",timeout=120000)
+                msg=page.locator("#exportProgress").text_content()
+                stat=page.evaluate("window.__freshRecoveryTest")
+                assert "Fresh original decoder could not confirm" in msg,(msg,stat)
+                assert stat["count"]==2 and stat["suppressed"]>0,stat
+                assert page.locator("#resultLink").is_hidden() and not list((DATA/"exports").glob("*.mp4"))
+                assert not errors and not outside
+                (ROOT/"fresh-failure.json").write_text(json.dumps(dict(stat=stat,error=msg,no_committed_export=True),indent=2))
+                print("PASS fresh decoder bounded failure",stat,ROOT,flush=True);b.close();return
             if GUARD:
                 page.locator("#export").click()
                 page.wait_for_function("!document.querySelector('#exportBox').hidden&&document.querySelector('#cancelExport').disabled",timeout=60000)
@@ -160,6 +194,7 @@ def run():
                 result=r.json();timing=result["video_timing"][ID]
                 assert abs(timing["origin"]-origin)<1e-6 and len(timing["pts"])==len(pts),(timing["origin"],origin,len(timing["pts"]),len(pts))
                 assert max(abs(a-b) for a,b in zip(timing["pts"],pts))<1e-6
+                if NATIVE:assert timing["native_original"]["width"]==W and timing["native_original"]["height"]==H
                 page.wait_for_function("!document.querySelector('#exportBox').hidden&&document.querySelector('#cancelExport').disabled",timeout=300000)
                 href=page.locator("#resultLink").get_attribute("href") or ""
                 assert href!=old and not page.locator("#resultLink").is_hidden(),page.locator("#exportProgress").text_content()
@@ -169,6 +204,13 @@ def run():
                 # Exercise backward preview seek before next strict export.
                 page.locator("#scrub").evaluate("(el,t)=>{el.value=t;el.dispatchEvent(new Event('input'))}",.35)
                 page.wait_for_timeout(300)
+            if NATIVE:
+                assert len(native_acks)>=120 and all(status==200 and idx is not None for status,idx in native_acks),native_acks
+                (ROOT/"native-original.json").write_text(json.dumps(dict(responses=native_acks),indent=2))
+                print("PASS authenticated native original PNG frame responses",len(native_acks),flush=True)
+            if FRESH:
+                stat=page.evaluate("window.__freshRecoveryTest");assert stat["count"]==2 and stat["suppressed"]>0,stat
+                (ROOT/"fresh-recovery.json").write_text(json.dumps(stat,indent=2));print("PASS actual fresh original decoder recovered",stat,flush=True)
             assert not errors and not outside,(errors,outside);b.close()
         (ROOT/"result.json").write_text(json.dumps(dict(mode=MODE,origin=origin,source_pts=pts,results=results),indent=2))
         print("PASS actual strict original video timing",MODE,ROOT,flush=True)
