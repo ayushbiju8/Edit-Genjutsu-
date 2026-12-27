@@ -19,7 +19,7 @@ export function referencePayload(project){
  const selection=referenceSelection(project,$('referenceAsset').value,$('referenceRaw').value,$('referencePreserveAudio').checked,$('referenceAuthorized').checked,$('referenceSoftBackdrop').checked);
  if($('referenceShortForm').checked){
   selection.reference_short_form=true;
-  if($('referenceFillCrop').checked){selection.reference_fill_crop=true;delete selection.reference_soft_backdrop;}
+  if($('referenceFillCrop').checked){selection.reference_fill_crop=true;delete selection.reference_soft_backdrop;if($('referenceSmartFit').checked&&!$('referenceSoftBackdrop').checked)selection.reference_smart_fit=true;}
   const hook=$('referenceHook').value.trim();
   if(hook)selection.reference_hook=hook;
  }
@@ -106,16 +106,23 @@ function renderProfile(){
   box.append(label,v);
  }
 }
+function syncSmartFit(blocked=false){
+ const smart=$('referenceSmartFit');
+ const compatible=$('referenceShortForm').checked&&$('referenceFillCrop').checked&&!$('referenceSoftBackdrop').checked;
+ if(!compatible)smart.checked=false;
+ smart.disabled=!!blocked||busy||!active()||!compatible;
+}
 export function syncReferenceEdit(reset=false){
  if(!hooks)return;
  const {project,projectId,blocked}=hooks.getContext();
  const panel=$('referenceEditPanel'),ref=$('referenceAsset'),raw=$('referenceRaw');
  if(reset||projectKey!==projectId){
-  projectKey=projectId;ref.value=raw.value='';$('referencePreserveAudio').checked=true;$('referenceSoftBackdrop').checked=false;$('referenceShortForm').checked=false;$('referenceFillCrop').checked=false;$('referenceFillCrop').disabled=true;$('referenceHook').value='';$('referenceHook').disabled=true;$('referenceAuthorized').checked=false;result=null;renderProfile();
+  projectKey=projectId;ref.value=raw.value='';$('referencePreserveAudio').checked=true;$('referenceSoftBackdrop').checked=false;$('referenceShortForm').checked=false;$('referenceFillCrop').checked=false;$('referenceFillCrop').disabled=true;$('referenceSmartFit').checked=false;$('referenceSmartFit').disabled=true;$('referenceHook').value='';$('referenceHook').disabled=true;$('referenceAuthorized').checked=false;result=null;renderProfile();
  }
  if(revisionKey!==project?.revision){revisionKey=project?.revision;result=null;renderProfile()}
  const clips=referenceCandidates(project);
  panel.hidden=!active();
+ syncSmartFit(blocked);
  if(!active())return;
  updateOptions(ref,clips,raw.value);
  updateOptions(raw,clips,ref.value);
@@ -138,9 +145,10 @@ export function initReferenceEdit(options){
  $('referenceRaw').onchange=changed;
  $('referenceAuthorized').onchange=()=>hooks.changed();
  $('referencePreserveAudio').onchange=()=>hooks.changed();
- $('referenceSoftBackdrop').onchange=()=>{if($('referenceSoftBackdrop').checked)$('referenceFillCrop').checked=false;hooks.changed()};
- $('referenceShortForm').onchange=()=>{$('referenceHook').disabled=busy||!$('referenceShortForm').checked;$('referenceFillCrop').disabled=busy||!$('referenceShortForm').checked;if(!$('referenceShortForm').checked)$('referenceFillCrop').checked=false;hooks.changed()};
- $('referenceFillCrop').onchange=()=>{if($('referenceFillCrop').checked)$('referenceSoftBackdrop').checked=false;hooks.changed()};
+ $('referenceSoftBackdrop').onchange=()=>{if($('referenceSoftBackdrop').checked)$('referenceFillCrop').checked=false;syncSmartFit(hooks.getContext().blocked);hooks.changed()};
+ $('referenceShortForm').onchange=()=>{$('referenceHook').disabled=busy||!$('referenceShortForm').checked;$('referenceFillCrop').disabled=busy||!$('referenceShortForm').checked;if(!$('referenceShortForm').checked)$('referenceFillCrop').checked=false;syncSmartFit(hooks.getContext().blocked);hooks.changed()};
+ $('referenceFillCrop').onchange=()=>{if($('referenceFillCrop').checked)$('referenceSoftBackdrop').checked=false;syncSmartFit(hooks.getContext().blocked);hooks.changed()};
+ $('referenceSmartFit').onchange=()=>{syncSmartFit(hooks.getContext().blocked);hooks.changed()};
  $('referenceHook').oninput=()=>hooks.changed();
  $('referenceAnalyze').onclick=async()=>{
   const {projectId,project,blocked}=hooks.getContext(),id=$('referenceAsset').value,raw=$('referenceRaw').value,revision=project?.revision;

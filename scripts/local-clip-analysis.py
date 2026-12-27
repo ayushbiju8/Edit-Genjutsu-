@@ -104,6 +104,14 @@ CROP_PROMPTS={
   "distant":("a tiny faraway person barely visible on water","a very wide coastal view with a tiny indistinct person"),
   "idle":("a person holding a surfboard standing on shore","a surfboard on beach sand with a person not riding it"),
  },
+ "cycling":{
+  "activity":("a cyclist riding a mountain bicycle along a dirt trail","a person actively riding a bicycle over an outdoor trail or dirt jump"),
+  "spectator":("a person standing beside a dirt track watching cyclists","a spectator standing by a bicycle trail without riding"),
+  "empty":("an empty woodland dirt trail with no cyclist","a dirt jump and forest scenery without a visible rider"),
+  "obstructed":("a view of the trail blocked by foreground foliage or motion blur","an outdoor scene with the bicycle rider hidden by an obstruction"),
+  "distant":("a tiny distant bicyclist barely visible in the landscape","a very wide woodland view with an indistinct small rider"),
+  "idle":("a parked bicycle or person standing beside a bicycle","a cyclist standing still with a bicycle"),
+ },
  "ice climbing":{
   "activity":("a clearly visible ice climber with ice axes and crampons climbing a frozen waterfall","a person climbing a vertical icy wall using ice tools"),
   "spectator":("a person standing at the base of a frozen cliff watching a climber","an idle person standing beside a frozen waterfall"),

@@ -30,17 +30,24 @@ export function focusedFitRect(w,h,fit,width,height,focusX,focusY,cropZoom){
          -height/2-clamp(sh*y-height/2,0,Math.max(0,sh-height)),sw,sh];
 }
 export function cropRectAtTime(w,h,clip,t,fps,width,height){
- const e=effectsOf(clip);
- if(e.fit!=='cover'||e.inset||!(clip.keyframes||[]).some(k=>isCropProperty(k.property))) return focusedFitRect(w,h,e.fit,width,height,e.crop_focus_x,e.crop_focus_y,e.crop_zoom);
+ const e=effectsOf(clip),active=e.active_picture;
+ const animated=e.fit==='cover'&&!e.inset&&(clip.keyframes||[]).some(k=>isCropProperty(k.property));
  const f=localFrame(clip,t,fps);
- const values=CROP_PROPERTIES.map(prop=>sampleProperty(clip,prop,f));
- return focusedFitRect(w,h,e.fit,width,height,...values);
+ const [x,y,z]=animated?CROP_PROPERTIES.map(prop=>sampleProperty(clip,prop,f)):[e.crop_focus_x,e.crop_focus_y,e.crop_zoom];
+ if(active){
+  const src=activePictureSourceRect(w,h,active);
+  // All editable focus coordinates remain relative to the ORIGINAL source.
+  // Convert vertical focus into the measured active aperture only here.
+  const localY=clamp(((y??.5)-active.top)/(active.bottom-active.top),0,1);
+  return focusedFitRect(src[2],src[3],'cover',width,height,x,localY,1);
+ }
+ return focusedFitRect(w,h,e.fit,width,height,x,y,z);
 }
 export function reconcileCropKeyframes(previous,next,asset){
  const valid=next.track==='Media'&&next.effects?.fit==='cover'&&!next.effects?.inset&&asset?.id===next.asset_id&&['image','video'].includes(asset?.kind)&&!asset.efhub_capture;
  const original=previous.keyframes||[];
  const sourceChanged=next.asset_id!==previous.asset_id||next.source_in!==previous.source_in;
- return original.filter(k=>!isCropProperty(k.property)||(valid&&!sourceChanged&&baseValue(previous,k.property)===baseValue(next,k.property)));
+ return original.filter(k=>!isCropProperty(k.property)||(valid&&!sourceChanged&&(!next.effects?.active_picture||k.property!=='crop_zoom')&&baseValue(previous,k.property)===baseValue(next,k.property)));
 }
 export function filterString(e,canvasWidth=1080,logicalWidth=1080){
  const filters=[];
@@ -117,6 +124,10 @@ function drawAmbientBars(ctx,image,g,foreground){
   ctx.drawImage(matte,-g.width/2,-g.height/2,g.width,g.height);
  }finally{ctx.restore()}
 }
+export function activePictureSourceRect(w,h,picture){
+ if(!picture||![w,h,picture.top,picture.bottom].every(Number.isFinite)||w<=0||h<=0||picture.top<0.03125||picture.top>0.203125||picture.bottom<0.796875||picture.bottom>0.96875||Math.abs(picture.top-(1-picture.bottom))>0.016)throw Error('Invalid sampled active picture');
+ return [0,h*picture.top,w,h*(picture.bottom-picture.top)];
+}
 export function drawSource(ctx,loaded,clip,t,fps,spec,accent,canvasWidth){
  const m=motion(clip,t,fps),e=effectsOf(clip),g=mediaGeometry(spec,clip);
  ctx.save();
@@ -134,6 +145,8 @@ export function drawSource(ctx,loaded,clip,t,fps,spec,accent,canvasWidth){
   const w=loaded.videoWidth||loaded.naturalWidth,h=loaded.videoHeight||loaded.naturalHeight;
   if(!w||!h)return;
   ctx.beginPath();ctx.rect(-g.width/2,-g.height/2,g.width,g.height);ctx.clip();
+  const active=e.active_picture;
+  const sourceRect=active?activePictureSourceRect(w,h,active):null;
   const foreground=cropRectAtTime(w,h,clip,t,fps,g.width,g.height);
   if(e.ambient&&e.fit==='contain'&&spec.fullBleed&&!e.inset&&(loaded.naturalWidth||(loaded.videoWidth&&loaded.readyState>=2)))
    drawAmbientBars(ctx,loaded,g,foreground);
@@ -142,7 +155,8 @@ export function drawSource(ctx,loaded,clip,t,fps,spec,accent,canvasWidth){
    if(!('filter' in ctx))throw Error('This browser does not support Canvas media filters');
    ctx.filter=filter;
   }
-  ctx.drawImage(loaded,...foreground);
+  if(sourceRect)ctx.drawImage(loaded,...sourceRect,...foreground);
+  else ctx.drawImage(loaded,...foreground);
  }finally{ctx.restore()}
 }
 export function fadeKeys(clip,kind,frames,fps){
@@ -184,11 +198,14 @@ export function installMediaEffectsInspector(onFade,onSelect){
   const el=document.createElement('input');Object.assign(el,{id,type:'number',min:0,max:1,step:.01,value:.5});labeled(panel,name,el);
  }
  const zoom=document.createElement('input');Object.assign(zoom,{id:'effectCropZoom',type:'number',min:1,max:1.18,step:.01,value:1});labeled(panel,'Crop magnification',zoom);
+ const barCleanup=document.createElement('input');Object.assign(barCleanup,{id:'effectActivePicture',type:'checkbox'});labeled(panel,'Keep measured black-bar cleanup',barCleanup);
  zoom.title='Magnify covered source inside the fixed aperture. No effect on contained or full-source inset media.';
  const frame=document.createElement('input');frame.type='checkbox';frame.id='effectFrame';labeled(panel,'Accent border',frame);
  const ambient=document.createElement('input');ambient.type='checkbox';ambient.id='effectAmbient';labeled(panel,'Soft source backdrop',ambient);
  ambient.title='Fill empty bars with a dim, softly blurred sample of the same photo or video frame (full-bleed contain only).';
- fit.addEventListener('change',()=>{ambient.disabled=ambient.dataset.available!=='true'||fit.value!=='contain';if(fit.value!=='contain')ambient.checked=false;for(const id of ['effectFocusX','effectFocusY','effectCropZoom'])$(id).disabled=fit.value!=='cover'||ambient.dataset.available!=='true';});
+ fit.addEventListener('change',()=>{ambient.disabled=ambient.dataset.available!=='true'||fit.value!=='contain';if(fit.value!=='contain')ambient.checked=false;for(const id of ['effectFocusX','effectFocusY'])$(id).disabled=fit.value!=='cover'||ambient.dataset.available!=='true';barCleanup.disabled=barCleanup.parentElement.hidden||fit.value!=='cover'||ambient.dataset.available!=='true';syncZoomAvailability();});
+ const syncZoomAvailability=()=>{zoom.disabled=fit.value!=='cover'||ambient.dataset.available!=='true'||barCleanup.checked;};
+ barCleanup.addEventListener('change',()=>{if(barCleanup.checked)zoom.value=1;syncZoomAvailability()});
  const help=document.createElement('small');help.textContent='Higher layers draw above lower ones. Fit and colour affect media; accent border is legacy/framed only.';help.className='effect-help';help.id='effectHelp';panel.append(help);
  const fade=document.createElement('details');fade.id='fadeEffects';fade.hidden=true;const ftitle=document.createElement('summary');ftitle.textContent='Opacity fade preset';fade.append(ftitle);
  const mode=document.createElement('select');mode.id='effectFade';for(const [v,name]of [['in','Fade in'],['out','Fade out'],['both','Fade in + out']])mode.append(new Option(name,v));labeled(fade,'Preset',mode);
@@ -213,12 +230,13 @@ export function syncMediaEffectsInspector(c,locked,project){
  const fields=[['effectLayer','layer'],['effectBrightness','brightness'],['effectContrast','contrast'],['effectSaturation','saturation'],['effectBlur','blur'],['effectFit','fit']];
  for(const [id,key]of fields){$(id).value=e[key];$(id).disabled=locked||!media||(key!=='layer'&&!c?.asset_id)||(inset&&key!=='layer')}
  const ambient=$('effectAmbient'),asset=media?project?.assets.find(a=>a.id===c.asset_id):null,source=!!asset&&['image','video'].includes(asset.kind)&&!inset&&!asset.efhub_capture;
- const keyPicker=$('kfProperty'); if(keyPicker){const cropAvailable=source&&e.fit==='cover';for(const opt of keyPicker.options)if(isCropProperty(opt.value))opt.disabled=!cropAvailable;if(!cropAvailable&&isCropProperty(keyPicker.value))keyPicker.value='x';}
+ const keyPicker=$('kfProperty'); if(keyPicker){const cropAvailable=source&&e.fit==='cover';for(const opt of keyPicker.options)if(isCropProperty(opt.value))opt.disabled=!cropAvailable||(!!e.active_picture&&opt.value==='crop_zoom');if(isCropProperty(keyPicker.value)&&(!cropAvailable||(e.active_picture&&keyPicker.value==='crop_zoom')))keyPicker.value='x';}
  ambient.parentElement.hidden=!source;
  ambient.dataset.available=String(source&&!locked);
  ambient.checked=!!e.ambient&&e.fit==='contain';ambient.disabled=!source||locked||e.fit!=='contain';
  for(const [id,key]of [['effectFocusX','crop_focus_x'],['effectFocusY','crop_focus_y']]){$(id).value=e[key]??.5;$(id).disabled=locked||!source||inset||e.fit!=='cover';}
- $('effectCropZoom').value=e.crop_zoom??1;$('effectCropZoom').disabled=locked||!source||inset||e.fit!=='cover';
+ $('effectCropZoom').value=e.crop_zoom??1;$('effectCropZoom').disabled=locked||!source||inset||e.fit!=='cover'||!!e.active_picture;
+ const activePicture=$('effectActivePicture');activePicture.checked=!!e.active_picture;activePicture.disabled=locked||!source||!e.active_picture||e.fit!=='cover';activePicture.parentElement.hidden=!e.active_picture;
  $('effectFrame').checked=e.frame;$('effectFrame').disabled=locked||!media||!c?.asset_id||inset;
  for(const id of ['effectFade','effectFadeFrames','effectFadeApply'])$(id).disabled=locked||!visual;
 }
@@ -239,10 +257,11 @@ export function readMediaEffects(c){
   if(e.fit==='cover'){
    const x=number('effectFocusX',0,1),y=number('effectFocusY',0,1);
    const z=number('effectCropZoom',1,1.18);
+   if(e.active_picture&&(z!==1||!$('effectActivePicture')?.checked))delete e.active_picture;
    if(x===.5)delete e.crop_focus_x;else e.crop_focus_x=x;
    if(y===.5)delete e.crop_focus_y;else e.crop_focus_y=y;
    if(z===1)delete e.crop_zoom;else e.crop_zoom=z;
-  }else{delete e.crop_focus_x;delete e.crop_focus_y;delete e.crop_zoom;}
+  }else{delete e.crop_focus_x;delete e.crop_focus_y;delete e.crop_zoom;delete e.active_picture;}
  }
  return e;
 }

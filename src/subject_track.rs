@@ -9,13 +9,22 @@ struct Track{samples:Vec<FocalSample>}
 // Geometry-supported person/board proximity is a positive hint, not
 // evidence of identity, sport participation, or a complete board detection.
 fn foot_companion(p:&ObservationBox,b:&ObservationBox,aspect:f64)->Option<f64>{
-    if p.class_id!=0||p.score<0.42||b.class_id!=37||b.score<0.38||!aspect.is_finite()||aspect<=0.{return None}
+    if p.class_id!=0||p.score<0.42||!matches!(b.class_id,37|1)||b.score<0.38||!aspect.is_finite()||aspect<=0.{return None}
     let p0=p.rect();let q=b.rect();let w=p0.w();let h=p0.h();let bw=q.w();let bh=q.h();
     if w<=0.||h<=0.||bw<=0.||bh<=0.{return None}
     let horizontal=(p0.r.min(q.r)-p0.l.max(q.l)).max(0.)/w.min(bw);
     let foot=(q.center().1-p0.b)/h;
-    if bw*aspect/bh<1.25||horizontal<0.25||!(-0.25..=0.30).contains(&foot)||bh>h*0.7||bw>w*4.{return None;}
-    Some(p.score.min(b.score)*(0.6+0.4*horizontal)*(1.-0.5*foot.abs()))
+    if b.class_id==37{
+        if bw*aspect/bh<1.25||horizontal<0.25||!(-0.25..=0.30).contains(&foot)||bh>h*0.7||bw>w*4.{return None;}
+        return Some(p.score.min(b.score)*(0.6+0.4*horizontal)*(1.-0.5*foot.abs()))
+    }else{
+        // A bike can be tall and foreshortened, but plausibly belongs
+        // under/around the lower rider. Reject distant and carried objects.
+        let relative=(q.center().1-p0.t)/h;
+        if horizontal<0.25||!(0.48..=1.60).contains(&relative)||q.b<p0.b-0.25*h||q.t>p0.b+0.32*h
+            ||!(0.30..=2.).contains(&(bh/h))||!(0.65..=4.5).contains(&(bw/w))||!(0.45..=5.5).contains(&(bw*aspect/bh)){return None;}
+    }
+    Some(p.score.min(b.score)*(0.6+0.4*horizontal)*(1.-0.25*((q.center().1-p0.t)/h-0.85).abs().min(1.)))
 }
 fn paired_board(person:&ObservationBox,boxes:&[ObservationBox],aspect:f64)->Option<(Box2,f64)>{
     boxes.iter().filter_map(|b|{
@@ -65,7 +74,7 @@ fn associate_tracks(o:&Observations,target_aspect:f64,dense:bool)->Vec<Track>{
     let max_gap=if dense{(interval*2.05).clamp(0.18,0.50)}else{(interval*1.65).clamp(0.15,2.8)};
     for f in &o.frames{
         let mut used=vec![false;tracks.len()];
-        let mut candidates=f.boxes.iter().filter_map(|b|viable(b,source,target_aspect).map(|s|(b,s))).collect::<Vec<_>>();
+        let mut candidates=f.boxes.iter().filter(|b|o.primary.is_none_or(|class|b.class_id==class.id())).filter_map(|b|viable(b,source,target_aspect).map(|s|(b,s))).collect::<Vec<_>>();
         candidates.sort_by(|a,b|b.1.total_cmp(&a.1));
         for (b,score) in candidates{
             let p=b.rect();let (x,y)=p.center();
@@ -118,27 +127,25 @@ pub fn support_grid(o:&Observations,target_aspect:f64,duration:f64,n:usize)->Vec
         }}0.
     }).collect()
 }
-fn center_for_box(p:Box2,source:f64,target:f64,prior:(f64,f64))->Option<(f64,f64)>{
-    let w=(target/source).min(1.);let h=(source/target).min(1.);
-    let axis=|l:f64,r:f64,size:f64,old:f64|->Option<f64>{
-        let lo=(r+0.04*size-size*0.5).max(size*0.5);
-        let hi=(l-0.04*size+size*0.5).min(1.-size*0.5);
-        if lo<=hi{
-            let subject=(l+r)*0.5;
-            let desired=if (subject-old).abs()<size*0.10{old}else{0.82*subject+0.18*old};
-            Some(desired.clamp(lo,hi))
-        }else{
-            let x=((l+r)*0.5).clamp(size*0.5,1.-size*0.5);
-            let visible=(r.min(x+size*0.5)-l.max(x-size*0.5)).max(0.)/(r-l).max(1e-9);
-            (visible>=0.90).then_some(x)
-        }
-    };
-    Some((axis(p.l,p.r,w,prior.0)?,axis(p.t,p.b,h,prior.1)?))
+fn picture_geometry(source:f64,target:f64,active:Option<&crate::effects::ActivePicture>)->(f64,f64,f64,f64){
+    let (top,bottom)=active.map_or((0.,1.),|a|(a.top,a.bottom));
+    let ar=source/(bottom-top);
+    ((target/ar).min(1.),(bottom-top)*(ar/target).min(1.),top,bottom)
+}
+fn center_for_box(p:Box2,source:f64,target:f64,prior:(f64,f64))->Option<(f64,f64)>{center_for_box_in(p,source,target,prior,None)}
+fn center_for_box_in(p:Box2,source:f64,target:f64,prior:(f64,f64),active:Option<&crate::effects::ActivePicture>)->Option<(f64,f64)>{
+    let (w,h,top,bottom)=picture_geometry(source,target,active);
+    let axis=|l:f64,r:f64,size:f64,old:f64,begin:f64,end:f64|->Option<f64>{
+        let lower=begin+size*0.5;let upper=(end-size*0.5).max(lower);
+        let lo=(r+0.04*size-size*0.5).max(lower);let hi=(l-0.04*size+size*0.5).min(upper);
+        if lo<=hi{let subject=(l+r)*0.5;let desired=if (subject-old).abs()<size*0.10{old}else{0.82*subject+0.18*old};Some(desired.clamp(lo,hi))}
+        else{let x=((l+r)*0.5).clamp(lower,upper);let visible=(r.min(x+size*0.5)-l.max(x-size*0.5)).max(0.)/(r-l).max(1e-9);(visible>=0.90).then_some(x)}
+    };Some((axis(p.l,p.r,w,prior.0,0.,1.)?,axis(p.t,p.b,h,prior.1,top,bottom)?))
 }
 #[derive(Clone,Debug,PartialEq)]
 pub enum VerifiedCrop{Static{x:f64,y:f64},Dynamic{points:Vec<(u32,f64,f64)>}}
 #[derive(Clone,Debug,PartialEq)]
-pub struct VerifiedShot{pub crop:VerifiedCrop,pub total:usize,pub tracked:usize,pub visible:usize,pub minimum:f64,pub mean_score:f64,pub companion_visible:usize,pub median_height:f64,pub opening_height:f64,pub closing_height:f64,pub probe_times:[f64;3]}
+pub struct VerifiedShot{pub crop:VerifiedCrop,pub total:usize,pub tracked:usize,pub visible:usize,pub minimum:f64,pub mean_score:f64,pub companion_visible:usize,pub median_height:f64,pub opening_height:f64,pub closing_height:f64,pub probe_times:[f64;3],pub samples:Vec<FocalSample>,pub active_picture:Option<crate::effects::ActivePicture>}
 impl VerifiedShot{
     /// Readability evidence, not a claim of activity. A continuous scale
     /// reveal can be editorially strong even when the closing box is small.
@@ -150,6 +157,7 @@ impl VerifiedShot{
     }
     pub fn crop_probes(&self,source_aspect:f64,target_aspect:f64,source_in:f64,duration:f64,fps:u32,id_start:u16)->Option<Vec<crate::semantic::CropProbe>>{
         if !source_aspect.is_finite()||!target_aspect.is_finite()||source_aspect<=0.||target_aspect<=0.||!duration.is_finite()||duration<0.5||fps==0{return None}
+        if let Some(a)=&self.active_picture{a.validate().ok()?;}
         let last_frame=((duration*fps as f64).round()as u32).saturating_sub(1);
         let mut probes=Vec::new();
         for (i,&time) in self.probe_times.iter().enumerate(){
@@ -158,7 +166,7 @@ impl VerifiedShot{
             if !time.is_finite()||time<source_in+0.125||time>source_in+duration-0.125{return None}
             let frame=(((time-source_in)*fps as f64).round()as u32).min(last_frame);
             let (x,y)=match &self.crop{VerifiedCrop::Static{x,y}=>(*x,*y),VerifiedCrop::Dynamic{points}=>at_frame(points,frame)?};
-            let r=aperture(source_aspect,target_aspect,x,y);
+            let r=aperture_in(source_aspect,target_aspect,x,y,self.active_picture.as_ref());
             probes.push(crate::semantic::CropProbe{id:id_start.checked_add(i as u16)?,time,rect:[r.l,r.t,r.r,r.b].map(|v|v.clamp(0.,1.))});
         }
         Some(probes)
@@ -169,16 +177,98 @@ impl VerifiedShot{
         0.45*height+0.20*tail+0.25*self.visible as f64/self.total.max(1)as f64+0.10*(self.companion_visible as f64/3.).clamp(0.,1.)
     }
 }
-fn aperture(source:f64,target:f64,x:f64,y:f64)->Box2{
-    let w=(target/source).min(1.);let h=(source/target).min(1.);
-    let l=(x-w/2.).clamp(0.,1.-w);let t=(y-h/2.).clamp(0.,1.-h);
-    Box2{l,t,r:l+w,b:t+h}
+fn aperture(source:f64,target:f64,x:f64,y:f64)->Box2{aperture_in(source,target,x,y,None)}
+fn aperture_in(source:f64,target:f64,x:f64,y:f64,active:Option<&crate::effects::ActivePicture>)->Box2{
+    let(w,h,top,bottom)=picture_geometry(source,target,active);let l=(x-w/2.).clamp(0.,(1.-w).max(0.));let t=(y-h/2.).clamp(top,(bottom-h).max(top));Box2{l,t,r:l+w,b:t+h}
 }
 fn at_frame(points:&[(u32,f64,f64)],frame:u32)->Option<(f64,f64)>{
     let a=points.iter().rev().find(|p|p.0<=frame).or(points.first())?;
     let b=points.iter().find(|p|p.0>=frame).or(points.last())?;
     let f=if b.0>a.0{(frame-a.0)as f64/(b.0-a.0)as f64}else{0.};
     Some((a.1+(b.1-a.1)*f,a.2+(b.2-a.2)*f))
+}
+/// Narrow an existing measured aperture only if the same observed track
+/// retains its sampled coverage. No new track association or inferred samples.
+pub fn reframe_verified_active(base:&VerifiedShot,active:&crate::effects::ActivePicture,source:f64,target:f64,source_in:f64,duration:f64,fps:u32)->Option<VerifiedShot>{
+    active.validate().ok()?;
+    if base.active_picture.is_some()||!source.is_finite()||source<=0.||!target.is_finite()||target<=0.||!source_in.is_finite()||source_in<0.||!duration.is_finite()||duration<0.5||!matches!(fps,24|25|30){return None}
+    let s=&base.samples;let n=s.len();let total=base.total;
+    if n!=base.tracked||n<4||n>total||total>256||n*5<total*4||!base.minimum.is_finite()||base.minimum<0.70{return None}
+    if s.iter().any(|v|!v.time.is_finite()||v.time<source_in-1e-6||v.time>=source_in+duration)||s[0].time-source_in>0.40||source_in+duration-s[n-1].time>0.45||s.windows(2).any(|q|q[1].time<=q[0].time||q[1].time-q[0].time>0.50){return None}
+    let last=((duration*fps as f64).round()as u32).saturating_sub(1);
+    let frame_at=|t:f64|(((t-source_in).max(0.)*fps as f64).round()as u32).min(last);
+    let center=|crop:&VerifiedCrop,f:u32|match crop{VerifiedCrop::Static{x,y}=>Some((*x,*y)),VerifiedCrop::Dynamic{points}=>at_frame(points,f)};
+    let median=|mut values:Vec<f64>|{values.sort_by(f64::total_cmp);values[values.len()/2]};
+    let old_apertures=s.iter().map(|v|{let(x,y)=center(&base.crop,frame_at(v.time))?;Some(aperture(source,target,x,y))}).collect::<Option<Vec<_>>>()?;
+    let assess=|crop:VerifiedCrop|->Option<VerifiedShot>{
+        let mut good=0usize;let mut minimum=1_f64;let mut companion_visible=0usize;let mut heights=Vec::with_capacity(n);
+        for (v,old_rect) in s.iter().zip(&old_apertures){
+            let(x,y)=center(&crop,frame_at(v.time))?;let r=aperture_in(source,target,x,y,Some(active));
+            let before=v.rect.visible_in(*old_rect);let after=v.rect.visible_in(r);
+            if before>=0.90&&after+1e-9<0.90{return None}
+            if let Some((companion,_))=v.companion{
+                let old_comp=companion.visible_in(*old_rect);let new_comp=companion.visible_in(r);
+                if old_comp>=0.70&&new_comp+1e-9<0.70{return None}
+                if after>=0.90&&new_comp>=0.70{companion_visible+=1;}
+            }
+            let height=((v.rect.b.min(r.b)-v.rect.t.max(r.t)).max(0.)/r.h().max(1e-9)).clamp(0.,1.);
+            heights.push(height);minimum=minimum.min(after);good+=usize::from(after>=0.90&&height>=0.055);
+        }
+        if good<base.visible||good*5<total*4||minimum<0.70||minimum+0.01+1e-9<base.minimum||companion_visible<base.companion_visible{return None}
+        let third=(n/3).max(1);let mut out=base.clone();out.crop=crop;out.active_picture=Some(active.clone());out.visible=good;out.minimum=minimum;out.companion_visible=companion_visible;out.median_height=median(heights.clone());out.opening_height=median(heights[..third].to_vec());out.closing_height=median(heights[n-third..].to_vec());Some(out)
+    };
+    if let Some(v)=assess(base.crop.clone()){return Some(v)}
+    let intended=s.iter().zip(&old_apertures).map(|(v,r)|{
+        if let Some((other,_))=v.companion.filter(|(b,_)|b.visible_in(*r)>=0.70){Box2{l:v.rect.l.min(other.l),t:v.rect.t.min(other.t),r:v.rect.r.max(other.r),b:v.rect.b.max(other.b)}}else{v.rect}
+    }).collect::<Vec<_>>();
+    for desired in [s.iter().map(|v|v.rect).collect::<Vec<_>>(),intended.clone()]{
+        let x=median(desired.iter().map(|r|r.center().0).collect());let y=median(desired.iter().map(|r|r.center().1).collect());if let Some(v)=assess(VerifiedCrop::Static{x,y}){return Some(v)}
+    }
+    for desired in [intended,s.iter().map(|v|v.rect).collect::<Vec<_>>()]{
+        let mut points=Vec::<(u32,f64,f64)>::new();let mut prior=desired[0].center();let mut valid=true;
+        for(i,(v,b))in s.iter().zip(&desired).enumerate(){
+            let Some(c)=center_for_box_in(*b,source,target,prior,Some(active))else{valid=false;break;};
+            if i>0&&((c.0-prior.0).powi(2)+(c.1-prior.1).powi(2)).sqrt()>0.42*(v.time-s[i-1].time)+0.025{valid=false;break;}
+            let f=frame_at(v.time);if points.last().is_none_or(|q|q.0!=f){points.push((f,c.0,c.1));}prior=c;
+        }
+        if valid&&points.len()>=2&&points.len()<=38{let first=points[0];let tail=*points.last()?;if first.0>0{points.insert(0,(0,first.1,first.2));}if tail.0<last{points.push((last,tail.1,tail.2));}if let Some(v)=assess(VerifiedCrop::Dynamic{points}){return Some(v)}}
+    }
+    None
+}
+/// First-second readable coverage from one measured, selected track, with
+/// missing detector samples counted as failures. Not an action label.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct HookEvidence{pub total:usize,pub readable:usize,pub first_readable:bool,pub mean_height:f64,pub paired_visible:usize}
+impl HookEvidence{
+    pub fn readable(self)->bool{self.first_readable&&self.total>=4&&self.readable*5>=self.total*4}
+    pub fn score(self)->f64{
+        if self.total==0{return 0.}
+        0.55*self.readable as f64/self.total as f64+0.45*(self.mean_height/0.20).clamp(0.,1.)+0.08*self.paired_visible as f64/self.total as f64
+    }
+}
+pub fn first_second_hook(v:&VerifiedShot,o:&Observations,target:f64,source_in:f64,duration:f64,fps:u32)->Option<HookEvidence>{
+    if !source_in.is_finite()||source_in<0.||!duration.is_finite()||duration<0.85||!target.is_finite()||target<=0.||fps==0{return None}
+    let source=o.aspect();if !source.is_finite()||source<=0.{return None}
+    if let Some(active)=&v.active_picture{active.validate().ok()?;}
+    let end=source_in+duration.min(1.);
+    let frames=o.frames.iter().filter(|f|f.time>=source_in-1e-6&&f.time<end).collect::<Vec<_>>();
+    let total=frames.len();
+    if total<4||frames[0].time-source_in>0.25||end-frames[total-1].time>0.35||frames.windows(2).any(|q|q[1].time-q[0].time>0.36){return None}
+    let mut readable=0usize;let mut first_readable=false;let mut sum_height=0.;let mut paired_visible=0usize;
+    let last=((duration*fps as f64).round()as u32).saturating_sub(1);
+    for (i,f) in frames.iter().enumerate(){
+        let Some(sample)=v.samples.iter().find(|s|(s.time-f.time).abs()<=1e-6)else{continue};
+        let frame=(((f.time-source_in).max(0.)*fps as f64).round()as u32).min(last);
+        let (x,y)=match &v.crop{VerifiedCrop::Static{x,y}=>(*x,*y),VerifiedCrop::Dynamic{points}=>at_frame(points,frame)?};
+        let r=aperture_in(source,target,x,y,v.active_picture.as_ref());
+        let coverage=sample.rect.visible_in(r);
+        let height=((sample.rect.b.min(r.b)-sample.rect.t.max(r.t)).max(0.)/r.h().max(1e-9)).clamp(0.,1.);
+        // Credit size only when the focal body is substantially on screen.
+        if coverage>=0.90{sum_height+=height;}
+        let good=coverage>=0.90&&height>=0.12;
+        if good{readable+=1;if i==0{first_readable=true;}if sample.companion.is_some_and(|(b,_)|b.visible_in(r)>=0.70){paired_visible+=1;}}
+    }
+    Some(HookEvidence{total,readable,first_readable,mean_height:sum_height/total as f64,paired_visible})
 }
 /// One contiguous spatial track, never best-person-per-frame. Missing
 /// observations count against acceptance. This is sampled box visibility,
@@ -188,7 +278,7 @@ pub fn verify_shot(o:&Observations,target:f64,source_in:f64,duration:f64,fps:u32
     if !source.is_finite()||source<=0.||!target.is_finite()||target<=0.||!source_in.is_finite()||source_in<0.||!duration.is_finite()||duration<0.5||fps==0{return None}
     let local_frames=o.frames.iter().filter(|f|f.time>=source_in-1e-6&&f.time<source_in+duration).cloned().collect::<Vec<_>>();
     let total=local_frames.len();if total<4{return None}
-    let local=Observations{model:o.model.clone(),sample_count:total as u32,display_width:o.display_width,display_height:o.display_height,frames:local_frames};
+    let local=Observations{model:o.model.clone(),sample_count:total as u32,display_width:o.display_width,display_height:o.display_height,frames:local_frames,primary:o.primary};
     let step=median_interval(&local);if step>0.50{return None;}
     if local.frames.first()?.time-source_in>0.40||source_in+duration-local.frames.last()?.time>0.45{return None}
     let last_frame=((duration*fps as f64).round()as u32).saturating_sub(1);
@@ -217,7 +307,7 @@ pub fn verify_shot(o:&Observations,target:f64,source_in:f64,duration:f64,fps:u32
                 minimum=minimum.min(visible);good+=usize::from(visible>=0.90&&v.rect.h()/h>=0.055);
             }
             if good*5<total*4||minimum<0.70{return None}
-            Some(VerifiedShot{crop,total,tracked:n,visible:good,minimum,mean_score:score,companion_visible,median_height,opening_height,closing_height,probe_times})
+            Some(VerifiedShot{crop,total,tracked:n,visible:good,minimum,mean_score:score,companion_visible,median_height,opening_height,closing_height,probe_times,samples:s.to_vec(),active_picture:None})
         };
         let med=|mut a:Vec<f64>|{a.sort_by(f64::total_cmp);a[a.len()/2]};
         let center=VerifiedCrop::Static{x:0.5,y:0.5};
@@ -264,7 +354,7 @@ pub fn crop_path(o:&Observations,target:f64,source_in:f64,duration:f64,fps:u32)-
     // Associate within this shot only, never across selected source cuts.
     let local_frames=o.frames.iter().filter(|f|f.time>=source_in-1e-6&&f.time<source_in+duration).cloned().collect::<Vec<_>>();
     if local_frames.len()<2{return None}
-    let local=Observations{model:o.model.clone(),sample_count:local_frames.len()as u32,display_width:o.display_width,display_height:o.display_height,frames:local_frames};
+    let local=Observations{model:o.model.clone(),sample_count:local_frames.len()as u32,display_width:o.display_width,display_height:o.display_height,frames:local_frames,primary:o.primary};
     let step=median_interval(&local);
     let mut samples=focal_samples(&local,target).into_iter().flatten().collect::<Vec<_>>();
     samples.sort_by(|a,b|a.time.total_cmp(&b.time));
@@ -313,13 +403,47 @@ pub fn crop_path(o:&Observations,target:f64,source_in:f64,duration:f64,fps:u32)-
 #[cfg(test)]mod tests{
  use super::*;use crate::detection::{FrameObservation,ObservationBox};
  fn obs()->Observations{
-  Observations{model:"test".into(),sample_count:4,display_width:1920,display_height:1080,frames:(0..4).map(|i|FrameObservation{time:i as f64*0.5,boxes:vec![ObservationBox{class_id:0,label:"person".into(),score:0.75,x1:0.64+i as f64*0.025,y1:0.25,x2:0.74+i as f64*0.025,y2:0.65}]}).collect()}
+  Observations{model:"test".into(),sample_count:4,display_width:1920,display_height:1080,primary:Some(crate::detection::SubjectClass::Person),frames:(0..4).map(|i|FrameObservation{time:i as f64*0.5,boxes:vec![ObservationBox{class_id:0,label:"person".into(),score:0.75,x1:0.64+i as f64*0.025,y1:0.25,x2:0.74+i as f64*0.025,y2:0.65}]}).collect()}
  }
  fn dense_fixture(xs:&[Option<f64>])->Observations{
-   Observations{model:"test".into(),sample_count:xs.len()as u32,display_width:1920,display_height:1080,frames:xs.iter().enumerate().map(|(i,x)|FrameObservation{time:i as f64*0.2,boxes:x.map_or_else(Vec::new,|x|vec![ObservationBox{class_id:0,label:"person".into(),score:0.8,x1:x-0.04,y1:0.30,x2:x+0.04,y2:0.55}])}).collect()}
+   Observations{model:"test".into(),sample_count:xs.len()as u32,display_width:1920,display_height:1080,primary:Some(crate::detection::SubjectClass::Person),frames:xs.iter().enumerate().map(|(i,x)|FrameObservation{time:i as f64*0.2,boxes:x.map_or_else(Vec::new,|x|vec![ObservationBox{class_id:0,label:"person".into(),score:0.8,x1:x-0.04,y1:0.30,x2:x+0.04,y2:0.55}])}).collect()}
+ }
+ #[test]fn active_picture_reframes_same_track_and_actual_probe_geometry(){
+    let mut o=dense_fixture(&[Some(0.5);10]);o.display_width=960;o.display_height=720;
+    let base=verify_shot(&o,9./16.,0.,2.,30,true).unwrap();let a=crate::effects::ActivePicture{top:0.125,bottom:0.875};
+    let v=reframe_verified_active(&base,&a,o.aspect(),9./16.,0.,2.,30).unwrap();
+    assert_eq!(v.samples,base.samples);assert_eq!(v.probe_times,base.probe_times);assert_eq!((v.total,v.tracked,v.visible),(10,10,10));assert_eq!(v.active_picture,Some(a.clone()));
+    assert!(v.minimum>=base.minimum-1e-9);assert!((v.median_height-0.25/0.75).abs()<1e-8);
+    let probes=v.crop_probes(o.aspect(),9./16.,0.,2.,30,0).unwrap();
+    assert_eq!(probes.len(),3);for p in probes{assert!((p.rect[1]-0.125).abs()<1e-9&&(p.rect[3]-0.875).abs()<1e-9);assert!((p.rect[2]-p.rect[0]-0.31640625).abs()<1e-9);}
+    let edge=aperture_in(o.aspect(),9./16.,1.,0.,Some(&a));assert!((edge.r-1.).abs()<1e-9&&(edge.t-0.125).abs()<1e-9);
+ }
+ #[test]fn active_picture_rejects_lost_companion_or_original_subject(){
+    let mut o=dense_fixture(&[Some(0.5);10]);o.display_width=960;o.display_height=720;
+    let base=verify_shot(&o,9./16.,0.,2.,30,true).unwrap();let a=crate::effects::ActivePicture{top:0.125,bottom:0.875};
+    let mut wide=base.clone();wide.companion_visible=wide.tracked;for v in &mut wide.samples{v.companion=Some((Box2{l:0.26,t:0.40,r:0.74,b:0.68},0.8));}
+    assert!(reframe_verified_active(&wide,&a,o.aspect(),9./16.,0.,2.,30).is_none());
+    let mut high=base.clone();for v in &mut high.samples{v.rect.t=0.03;v.rect.b=0.19;}
+    assert!(reframe_verified_active(&high,&a,o.aspect(),9./16.,0.,2.,30).is_none());
+    let mut missing=base.clone();missing.samples.truncate(6);assert!(reframe_verified_active(&missing,&a,o.aspect(),9./16.,0.,2.,30).is_none());
+ }
+ #[test]fn active_picture_preserves_moving_track_without_new_source_samples(){
+    let xs=(0..10).map(|i|Some(0.24+i as f64*0.05)).collect::<Vec<_>>();let mut o=dense_fixture(&xs);o.display_width=960;o.display_height=720;
+    let base=verify_shot(&o,9./16.,0.,2.,30,true).unwrap();let a=crate::effects::ActivePicture{top:0.125,bottom:0.875};
+    let v=reframe_verified_active(&base,&a,o.aspect(),9./16.,0.,2.,30).unwrap();assert_eq!(v.samples,base.samples);assert!(v.visible>=base.visible&&v.minimum+0.01>=base.minimum);
+    assert!(matches!(v.crop,VerifiedCrop::Dynamic{..}));
+ }
+ #[test]fn first_second_hook_requires_readable_entry_and_counts_missing_frames(){
+    let o=dense_fixture(&[Some(0.5);10]);
+    let v=verify_shot(&o,9./16.,0.,2.,30,true).unwrap();
+    let good=first_second_hook(&v,&o,9./16.,0.,2.,30).unwrap();assert!(good.readable());assert_eq!(good.readable,5);
+    let mut tiny=v.clone();tiny.samples[0].rect.b=tiny.samples[0].rect.t+0.06;
+    let weak=first_second_hook(&tiny,&o,9./16.,0.,2.,30).unwrap();assert!(!weak.readable());assert_eq!(weak.readable,4);
+    let mut missing=v.clone();missing.samples.remove(0);
+    let weak=first_second_hook(&missing,&o,9./16.,0.,2.,30).unwrap();assert_eq!(weak.total,5);assert!(!weak.first_readable);
  }
  #[test]fn closing_requires_visible_scale_or_coherent_reveal(){
-   let make=|median,opening,closing|VerifiedShot{crop:VerifiedCrop::Static{x:0.5,y:0.5},total:10,tracked:10,visible:10,minimum:1.,mean_score:0.8,companion_visible:0,median_height:median,opening_height:opening,closing_height:closing,probe_times:[0.2,0.5,0.8]};
+   let make=|median,opening,closing|VerifiedShot{crop:VerifiedCrop::Static{x:0.5,y:0.5},total:10,tracked:10,visible:10,minimum:1.,mean_score:0.8,companion_visible:0,median_height:median,opening_height:opening,closing_height:closing,probe_times:[0.2,0.5,0.8],samples:vec![],active_picture:None};
    let clear=make(0.2,0.18,0.16);let reveal=make(0.14,0.18,0.06);
    let tiny=make(0.06,0.06,0.06);let lost=make(0.18,0.18,0.02);
    assert!(clear.readable_payoff()&&!clear.scale_reveal());
@@ -332,6 +456,23 @@ pub fn crop_path(o:&Observations,target:f64,source_in:f64,duration:f64,fps:u32)-
    assert_eq!(probes[0].rect[1],0.);assert_eq!(probes[0].rect[3],1.);
    let mut boundary=clear.clone();boundary.probe_times=[0.02,0.5,0.98];
    assert!(boundary.crop_probes(16./9.,9./16.,0.,1.,30,7).is_none());
+ }
+ #[test]fn bicycle_companion_and_primary_are_independent(){
+   use crate::detection::SubjectClass;
+   let p=ObservationBox{class_id:0,label:"person".into(),score:0.8,x1:0.4,y1:0.2,x2:0.5,y2:0.52};
+   let b=ObservationBox{class_id:1,label:"bicycle".into(),score:0.55,x1:0.35,y1:0.38,x2:0.57,y2:0.65};
+   assert!(paired_board(&p,&[p.clone(),b.clone()],16./9.).is_some());
+   let mut far=b.clone();far.x1=0.65;far.x2=0.83;
+   assert!(paired_board(&p,&[p.clone(),far],16./9.).is_none());
+   let mut overhead=b.clone();overhead.y1=0.02;overhead.y2=0.19;
+   assert!(paired_board(&p,&[p.clone(),overhead],16./9.).is_none());
+   assert!(paired_board(&p,&[p.clone(),p.clone(),b.clone()],16./9.).is_none());
+   let mut fixture=dense_fixture(&[Some(0.5);10]);
+   for f in &mut fixture.frames{f.boxes=vec![b.clone()];}
+   fixture.primary=Some(SubjectClass::Person);
+   assert!(focal_samples(&fixture,9./16.).iter().all(|v|v.is_none()));
+   fixture.primary=Some(SubjectClass::Bicycle);
+   assert!(focal_samples(&fixture,9./16.).iter().any(|v|v.is_some()));
  }
  #[test]fn companion_pairing_is_positive_only_and_ambiguous_pairs_are_rejected(){
    let p=ObservationBox{class_id:0,label:"person".into(),score:0.8,x1:0.4,y1:0.3,x2:0.5,y2:0.65};

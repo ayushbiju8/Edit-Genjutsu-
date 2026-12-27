@@ -209,7 +209,7 @@ pub fn crop_probe_available()->bool{
 }
 pub fn crop_activity(brief:&str)->Option<&'static str>{
     let labels=outdoor_activities(&normalized(brief));
-    if labels.len()==1&&matches!(labels[0],"surfing"|"ice climbing"){Some(labels[0])}else{None}
+    if labels.len()==1&&matches!(labels[0],"surfing"|"ice climbing"){Some(labels[0])}else if !labels.is_empty()&&labels.iter().all(|l|matches!(*l,"cycling"|"mountain biking")){Some("cycling")}else{None}
 }
 fn valid_crop_probes(frames:&[CropProbe],duration:f64)->bool{
     let mut ids=std::collections::HashSet::new();
@@ -237,7 +237,7 @@ fn decode_crop_response(bytes:&[u8],activity:&str,frames:&[CropProbe],aspect:f64
 }
 pub async fn infer_crop_probes(path:&Path,duration:f64,activity:&str,aspect:f64,frames:&[CropProbe],cancel:&AtomicBool)->Result<Result<Vec<f64>,&'static str>,String>{
     if cancel.load(Ordering::Relaxed){return Err(CANCELLED.into())}
-    if !matches!(activity,"surfing"|"ice climbing")||!valid_crop_probes(frames,duration){return Ok(Err("invalid crop activity probes"))}
+    if !matches!(activity,"surfing"|"ice climbing"|"cycling")||!valid_crop_probes(frames,duration){return Ok(Err("invalid crop activity probes"))}
     let config=match Config::load(){Ok(Some(c)) if c.backend==Backend::Clip=>c,_=>return Ok(Err("local crop visual model unavailable"))};
     if !aspect.is_finite()||aspect<=0.{return Ok(Err("invalid crop display aspect"))}
     let original=path.to_owned();
@@ -322,6 +322,8 @@ fn brief_terms(brief:&str)->(String,Vec<String>,bool){
 fn affinity(label:&str,brief:&str,specific:&[String],birthday:bool)->f64{
     let label=normalized(label);
     if phrase(brief,&label){return 1.;}
+    // The generic visual animal cue is context only, not species identity.
+    if label=="animal"&&["animals","wildlife","bison","wisent","cattle","cows","elephant","elephants","zebra","zebras","giraffe","giraffes"].iter().any(|word|phrase(brief,word)){return 0.82;}
     if birthday {
         let best=BIRTHDAY_CUES.iter().filter(|(cue,_)|phrase(&label,cue)).map(|(_,w)|*w).fold(0.,f64::max);
         if best>0.{return best;}

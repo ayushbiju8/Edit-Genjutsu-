@@ -430,6 +430,9 @@ impl Project {
                 return Err("Keyframes require a visual clip".into());
             }
             let crop_keys=c.keyframes.iter().any(|k|k.property.is_crop());
+            if c.effects.active_picture.is_some()&&(c.track!="Media"||c.asset_id.is_empty()||c.keyframes.iter().any(|k|k.property==Property::CropZoom)){
+                return Err("Sampled active picture requires actual Media without crop magnification keyframes".into())
+            }
             if crop_keys && (c.track!="Media"||c.asset_id.is_empty()||c.effects.fit!="cover"||c.effects.inset.is_some()) {
                 return Err("Crop keyframes require source-backed cover Media without a full-source inset".into());
             }
@@ -443,6 +446,9 @@ impl Project {
                     .iter()
                     .find(|a| a.id == c.asset_id)
                     .ok_or("Unknown asset")?;
+                if c.effects.active_picture.is_some()&&(a.kind!="video"||a.efhub_capture.is_some()){
+                    return Err("Sampled active picture requires original video Media".into())
+                }
                 if crop_keys && (!matches!(a.kind.as_str(),"image"|"video")||a.efhub_capture.is_some()) {
                     return Err("Crop keyframes require actual image/video Media without a protected EFHub capture".into());
                 }
@@ -460,16 +466,34 @@ impl Project {
         }
         Ok(())
     }
+    fn contains_matte_evidence(old:&Clip,new:&Clip)->bool{
+        old.asset_id==new.asset_id&&old.effects.active_picture.is_some()
+            &&old.effects.active_picture==new.effects.active_picture
+            &&new.source_in.is_finite()&&new.duration.is_finite()&&new.duration>0.
+            &&new.source_in>=old.source_in-1e-6
+            &&new.source_in+new.duration<=old.source_in+old.duration+1e-6
+    }
     pub fn apply(&self, cmd: Command) -> Result<Self, String> {
         let mut p = self.clone();
         match cmd {
-            Command::Add { clip } => p.clips.push(clip),
-            Command::Update { clip } => {
+            Command::Add { clip } => {
+                if clip.effects.active_picture.is_some()&&!p.clips.iter().any(|old|Self::contains_matte_evidence(old,&clip)){
+                    return Err("Sampled matte evidence requires an already measured original interval".into());
+                }
+                p.clips.push(clip)
+            }
+            Command::Update { mut clip } => {
                 let old = p
                     .clips
                     .iter_mut()
                     .find(|x| x.id == clip.id)
                     .ok_or("Clip missing")?;
+                if clip.effects.active_picture.is_some(){
+                    if old.effects.active_picture!=clip.effects.active_picture{
+                        return Err("Sampled matte evidence cannot be manually invented".into());
+                    }
+                    if !Self::contains_matte_evidence(old,&clip){clip.effects.active_picture=None;}
+                }
                 *old = clip;
             }
             Command::Remove { id } => {
@@ -1005,6 +1029,37 @@ mod tests {
         assert_eq!(p.scenes[0].detail, "Fixture A is 35.5%");
         assert_eq!(p.scenes[1].detail, "Fixture B is 75%");
         assert!(p.scenes[0].headline.contains("35.5%"));
+    }
+    #[test]
+    fn measured_matte_is_inherited_only_within_original_source_interval(){
+        let id="a".repeat(32);
+        let asset=Asset{id:id.clone(),name:"original.webm".into(),kind:"video".into(),url:format!("/media/{id}.webm"),duration:10.,source:None,voiceover:None,efhub_capture:None};
+        let mut clip=Clip::new("Media",0.,2.,"");clip.asset_id=id;clip.source_in=1.;
+        clip.effects.active_picture=Some(crate::effects::ActivePicture{top:0.125,bottom:0.875});
+        let mut project=Project::default();project.assets.push(asset);project.clips.push(clip.clone());
+        assert!(project.validate().is_ok());
+        let mut focused=clip.clone();
+        focused.effects.crop_focus_x=Some(0.1);focused.effects.crop_focus_y=Some(0.9);
+        focused.effects.crop_zoom=Some(1.);
+        focused.keyframes=vec![Keyframe::new(Property::CropFocusX,0,0.1,keyframes::LINEAR),
+                               Keyframe::new(Property::CropFocusY,30,0.8,keyframes::LINEAR)];
+        let focused_project=project.apply(Command::Update{clip:focused.clone()}).unwrap();
+        assert!(focused_project.clips[0].effects.active_picture.is_some());
+        assert!(focused_project.apply(Command::Split{id:focused.id.clone(),at:1.}).unwrap().clips.iter().all(|c|c.effects.active_picture.is_some()));
+        focused.keyframes.push(Keyframe::new(Property::CropZoom,0,1.,keyframes::LINEAR));
+        assert!(project.apply(Command::Update{clip:focused}).is_err());
+        let split=project.apply(Command::Split{id:clip.id.clone(),at:1.}).unwrap();
+        assert!(split.clips.iter().all(|c|c.effects.active_picture.is_some()));
+        let mut subset=clip.clone();subset.source_in=1.25;subset.duration=1.;
+        assert!(project.apply(Command::Update{clip:subset}).unwrap().clips[0].effects.active_picture.is_some());
+        let mut shifted=clip.clone();shifted.start=1.;
+        assert!(project.apply(Command::Update{clip:shifted}).unwrap().clips[0].effects.active_picture.is_some());
+        let mut extended=clip.clone();extended.duration=3.;
+        assert!(project.apply(Command::Update{clip:extended}).unwrap().clips[0].effects.active_picture.is_none());
+        let mut moved=clip.clone();moved.source_in=3.;
+        assert!(project.apply(Command::Update{clip:moved}).unwrap().clips[0].effects.active_picture.is_none());
+        let mut invented=clip.clone();invented.effects.active_picture=Some(crate::effects::ActivePicture{top:0.09,bottom:0.91});
+        assert!(project.apply(Command::Update{clip:invented}).is_err());
     }
     #[test]
     fn media_effects_are_validated_and_survive_split() {

@@ -297,7 +297,7 @@ class Detector:
         import onnxruntime as ort
         ort.disable_telemetry_events()
         self.np=np;self.classes=set(classes);self.tiled=tiled;self.tile_frames=0
-        self.primary_tiling=0 if tuple(classes)==(0,37) else None
+        self.primary_tiling=0 if tuple(classes) in ((0,37),(0,1)) else None
         opt=ort.SessionOptions();opt.intra_op_num_threads=2;opt.inter_op_num_threads=1;opt.log_severity_level=3
         self.session=ort.InferenceSession(model,sess_options=opt,providers=["CPUExecutionProvider"])
         ins={x.name:(x.shape,x.type) for x in self.session.get_inputs()}

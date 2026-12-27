@@ -114,3 +114,66 @@ mod tests{
   let mut full=vec![];for _ in 0..PIXELS{full.extend([10,120,250]);}assert!(stable_focus(&full.repeat(4)).is_none());
  }
 }
+
+
+// Conservative per-core encoded matte analysis on actual evenly spaced
+// 64x64 original luminance samples. No positive result for uncertain,
+// varying, asymmetrical or merely dark edges.
+pub fn encoded_horizontal_matte(data:&[u8])->Option<crate::effects::ActivePicture>{
+    const N:usize=64;const FRAMES:usize=8;
+    if data.len()!=N*N*FRAMES{return None}
+    let dark=|r:&[u8]|{
+        let mut sorted=r.to_vec();sorted.sort_unstable();
+        r.iter().filter(|&&v|v<=18).count()>=63&&r.iter().copied().max().unwrap_or(255)<=28
+            &&r.iter().map(|&v|v as u32).sum::<u32>()<=16*N as u32&&sorted[60].saturating_sub(sorted[3])<=4
+    };
+    let boundary=|f:&[u8],r:usize,step:isize|{
+        let rows=[r,(r as isize+step)as usize];
+        rows.into_iter().any(|i|f[i*N..(i+1)*N].iter().filter(|&&x|x>32).count()>=13
+            &&f[i*N..(i+1)*N].iter().map(|&x|x as u32).sum::<u32>()>=28*N as u32)
+    };
+    let mut measured=Vec::new();let mut all=Vec::new();let mut diverse=0;
+    let mut previous:Option<Vec<u8>>=None;
+    for f in data.chunks_exact(N*N){
+        let top=f.chunks_exact(N).take_while(|r|dark(r)).count();
+        let bottom=f.chunks_exact(N).rev().take_while(|r|dark(r)).count();
+        all.push((top,bottom));
+        let interior=(16..48).flat_map(|y|f[y*N+16..y*N+48].iter().copied()).collect::<Vec<_>>();
+        let mut sorted=interior.clone();sorted.sort_unstable();
+        if sorted[921]<55||sorted[921].saturating_sub(sorted[102])<25{continue}
+        if previous.as_ref().is_none_or(|v|v.iter().zip(&interior).map(|(&a,&b)|a.abs_diff(b)as u32).sum::<u32>()>=8*1024){diverse+=1;previous=Some(interior);}
+        if !(2..=13).contains(&top)||!(2..=13).contains(&bottom)||top.abs_diff(bottom)>1{return None}
+        measured.push((top,bottom,boundary(f,top,1)&&boundary(f,N-bottom-1,-1)));
+    }
+    if measured.len()<6||diverse<2||measured.iter().filter(|r|r.2).count()*5<measured.len()*4{return None}
+    let mt=measured.iter().map(|r|r.0).min()?;let mb=measured.iter().map(|r|r.1).min()?;
+    if measured.iter().any(|r|r.0>mt+1||r.1>mb+1){return None}
+    let top=all.iter().map(|r|r.0).min()?.min(mt);let bottom=all.iter().map(|r|r.1).min()?.min(mb);
+    if top<2||bottom<2||top+1<mt||bottom+1<mb||top.abs_diff(bottom)>1{return None}
+    let active=crate::effects::ActivePicture{top:top as f64/N as f64,bottom:1.-bottom as f64/N as f64};
+    active.validate().ok()?;Some(active)
+}
+
+#[cfg(test)]
+mod matte_tests{
+ use super::*;
+ fn samples(top:usize,bottom:usize)->Vec<u8>{
+    let mut v=vec![0;8*64*64];
+    for f in 0..8{for y in top..64-bottom{for x in 0..64{
+        v[(f*64+y)*64+x]=if (x/8+f)%2==0{72}else{178};
+    }}}
+    v
+ }
+ #[test]
+ fn encoded_matte_requires_persistent_symmetric_active_picture(){
+    let a=samples(8,8);
+    let m=encoded_horizontal_matte(&a).unwrap();
+    assert_eq!(m.top,0.125);assert_eq!(m.bottom,0.875);
+    assert!(encoded_horizontal_matte(&samples(8,3)).is_none());
+    assert!(encoded_horizontal_matte(&vec![0;8*64*64]).is_none());
+    let mut mixed=a.clone();mixed[3*64*64..4*64*64].copy_from_slice(&samples(0,0)[..64*64]);
+    assert!(encoded_horizontal_matte(&mixed).is_none());
+    let mut title=a.clone();title[2*64*64+2*64+20]=235;
+    assert!(encoded_horizontal_matte(&title).is_none());
+ }
+}

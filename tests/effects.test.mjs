@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {DEFAULT_EFFECTS,effectsOf,mediaLayers,fitRect,focusedFitRect,filterString,fadeKeys} from '../web/effects.mjs';
+import {DEFAULT_EFFECTS,effectsOf,mediaLayers,fitRect,focusedFitRect,activePictureSourceRect,filterString,fadeKeys} from '../web/effects.mjs';
 import {sampleProperty} from '../web/motion.mjs';
 test('default, cover/contain rectangles and scaled blur',()=>{
  assert.deepEqual(effectsOf({}),DEFAULT_EFFECTS);
@@ -77,4 +77,36 @@ test('animated crop stays in fixed aperture and manual edits reconcile only crop
  }
  assert.equal(reconcileCropKeyframes(c,{...c,effects:{...c.effects,crop_focus_x:.7}},a).filter(k=>k.property==='crop_focus_x').length,0);
  assert.deepEqual(reconcileCropKeyframes(c,c,{...a,efhub_capture:{}}).map(k=>k.property),['x']);
+});
+
+test('measured matte removes encoded horizontal bars without enlarging zoom',()=>{
+ const src=activePictureSourceRect(960,720,{top:.125,bottom:.875});
+ assert.deepEqual(src,[0,90,960,540]);
+ const r=fitRect(src[2],src[3],'cover',720,1280);
+ assert.equal(r[3],1280);assert.ok(r[2]>720);
+ assert.throws(()=>activePictureSourceRect(960,720,{top:.4,bottom:.6}));
+ assert.throws(()=>activePictureSourceRect(960,720,{top:.125,bottom:.96}));
+});
+
+test('measured matte uses full-source animated focus and nine-argument source draw',async()=>{
+ const {cropRectAtTime,reconcileCropKeyframes,drawSource}=await import('../web/effects.mjs');
+ const active={top:.125,bottom:.875},asset={id:'a',kind:'video'};
+ const c={track:'Media',asset_id:'a',source_in:0,start:2,duration:1,motion:'none',effects:{fit:'cover',active_picture:active,crop_focus_x:.2,crop_focus_y:.3125},keyframes:[
+ {property:'crop_focus_x',frame:30,value:.8},{property:'crop_focus_y',frame:30,value:.6875},{property:'x',frame:0,value:0}]};
+ // Portrait source to landscape canvas: vertical focus must convert from full
+ // source .3125/.6875 to active-aperture .25/.75 (rather than .3125/.6875).
+ const y0=cropRectAtTime(360,960,c,2,30,800,450);
+ const y1=cropRectAtTime(360,960,c,3,30,800,450);
+ assert.deepEqual(y0,focusedFitRect(360,720,'cover',800,450,.2,.25,1));
+ assert.deepEqual(y1,focusedFitRect(360,720,'cover',800,450,.8,.75,1));
+ const x0=cropRectAtTime(960,720,c,2,30,720,1280),x1=cropRectAtTime(960,720,c,3,30,720,1280);
+ assert.ok(x1[0]<x0[0]);assert.equal(x0[2],x1[2]);assert.equal(x0[3],1280);
+ const calls=[],ctx={save(){},restore(){},translate(){},scale(){},rotate(){},beginPath(){},rect(){},clip(){},drawImage(...args){calls.push(args)}};
+ const loaded={videoWidth:960,videoHeight:720},spec={fullBleed:true,canvasW:720,canvasH:1280};
+ drawSource(ctx,loaded,c,2,30,spec,'#fff',720);
+ assert.deepEqual(calls,[[loaded,0,90,960,540,...x0]]);
+ assert.equal(reconcileCropKeyframes(c,c,asset).length,3);
+ const withZoom={...c,keyframes:[...c.keyframes,{property:'crop_zoom',frame:0,value:1}]};
+ assert.deepEqual(reconcileCropKeyframes(withZoom,withZoom,asset).map(k=>k.property),['crop_focus_x','crop_focus_y','x']);
+ assert.deepEqual(reconcileCropKeyframes(c,{...c,effects:{...c.effects,crop_focus_x:.5}},asset).map(k=>k.property),['crop_focus_y','x']);
 });

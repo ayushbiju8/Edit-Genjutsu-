@@ -734,6 +734,8 @@ struct Generate {
     reference_hook: Option<String>,
     #[serde(default)]
     reference_fill_crop: bool,
+    #[serde(default)]
+    reference_smart_fit: bool,
 }
 fn preserve_audio_default()->bool{true}
 
@@ -832,6 +834,7 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
             return Err(err("Reference Edit is local-only. Confirm reference permission, choose distinct original videos, and do not use external or separate audio/visual scope."));
         }
         if g.reference_fill_crop&&(!g.reference_short_form||g.reference_soft_backdrop){return Err(err("Full-frame crop is optional short-form polish, not a soft backdrop."));}
+        if g.reference_smart_fit&&(!g.reference_short_form||!g.reference_fill_crop){return Err(err("Smart subject-safe framing requires the optional short-form fill mode."));}
         if g.reference_hook.as_ref().is_some_and(|t|!g.reference_short_form||t.chars().count()>48||t.chars().any(char::is_control)){
             return Err(err("Short-form hook requires the optional polish mode and up to 48 characters."));
         }
@@ -842,7 +845,7 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
         reference_style::validate_assets(&a.root,&reference,&raw).map_err(err)?;
         Some((reference,raw))
     }else{
-        if g.reference_asset_id.is_some()||g.reference_authorized||g.reference_soft_backdrop||g.reference_short_form||g.reference_hook.is_some()||g.reference_fill_crop{return Err(err("Reference options require Reference Edit theme"));}
+        if g.reference_asset_id.is_some()||g.reference_authorized||g.reference_soft_backdrop||g.reference_short_form||g.reference_hook.is_some()||g.reference_fill_crop||g.reference_smart_fit{return Err(err("Reference options require Reference Edit theme"));}
         None
     };
     let footage = if reference_pair.is_some()||data_plan.is_some()||comparison_plan.is_some(){None}else{highlight_source(&i.p.assets, &g).map_err(err)?};
@@ -1973,6 +1976,9 @@ fn reference_rhythm_strength(profile:&reference_style::ReferenceStyle,brief:&str
 fn reference_duration_target(requested:u32,source_frames:u32)->u32{
     requested.min(source_frames)
 }
+fn smart_cover_verified(context_only:bool,requires_companion:bool,verified:Option<&subject_track::VerifiedShot>)->bool{
+    !context_only&&verified.is_some_and(|v|v.total>=4&&v.tracked==v.total&&v.visible==v.total&&v.minimum>=0.90&&(!requires_companion||v.companion_visible==v.total))
+}
 async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Result<(),String>{
     let snapshot=a.inner.lock().await.p.clone();let fps=snapshot.fps;
     job_event(a,"Assets","editing","Measuring local reference cadence, color, motion and broad audio-energy rhythm; no reference media copied").await;
@@ -1990,7 +1996,7 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     let rhythm_strength=reference_rhythm_strength(&profile,&g.brief,g.preserve_original_audio);
     let fast_abrupt_target=if rhythm_strength==0.&&!reference_edit::fast_cadence_opt_out(&g.brief){reference_edit::corroborated_fast_cadence(&profile)}else{None};
     let (plan,report,rhythm)=footage::analyze_with_style_and_rhythm(&a.root,&raw,fps,want,&g.brief,&a.cancel,
-        target,profile.cadence.confidence,profile.cadence.duration_fractions,rhythm_strength,fast_abrupt_target,g.reference_short_form,if g.reference_short_form&&g.reference_fill_crop{Some(if profile.landscape{16./9.}else{9./16.})}else{None}).await?;
+        target,profile.cadence.confidence,profile.cadence.duration_fractions,rhythm_strength,fast_abrupt_target,g.reference_short_form,if g.reference_short_form&&g.reference_fill_crop{Some(if profile.landscape{16./9.}else{9./16.})}else{None},g.reference_smart_fit).await?;
     if plan.duration_frames<requested{
         job_event(a,"Director","planning",&format!("Requested {:.2}s; verified original footage supplies {:.2}s. Keeping available frames without repetition or retiming.",requested as f64/fps as f64,plan.duration_frames as f64/fps as f64)).await;
     }else if plan.duration_frames>plan.source_frames.saturating_mul(3).saturating_div(4){
@@ -1998,7 +2004,7 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     }
     if let Some(obs)=rhythm.detector.as_ref(){
         job_event(a,"Assets","editing",&format!("Local NanoDet visual hypotheses: {} original source samples, {} with requested-class boxes. No identity or action claim.",obs.sample_count,obs.frames.iter().filter(|f|!f.boxes.is_empty()).count())).await;
-        if rhythm.detector_applied{job_event(a,"Cut","planning",&format!("Crop-aware focal selection: bounded observed support {:.3} to {:.3}, {} genuine shots.",rhythm.detector_before,rhythm.detector_after,plan.shots.len())).await;}
+        if rhythm.detector_applied{let mode=if rhythm.detector_context_only{"Whole-scene bovine proxy selection"}else{"Crop-aware focal selection"};job_event(a,"Cut","planning",&format!("{mode}: bounded observed support {:.3} to {:.3}, {} genuine shots.",rhythm.detector_before,rhythm.detector_after,plan.shots.len())).await;}
         if let Some(dense)=rhythm.detector_dense.as_ref(){job_event(a,"Motion","editing",&format!("Refined actual selected shot cores at {} source timestamps for local crop tracking.",dense.sample_count)).await;}
         if rhythm.dense_opener_refined{job_event(a,"Cut","editing","Refined the opening interval using additional actual detected focal coverage; source duration and remaining sequence preserved.").await;}
 
@@ -2007,6 +2013,15 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     if let Some(reason)=rhythm.detector_dense_error{job_event(a,"Motion","editing",&format!("Dense crop refinement unavailable ({reason}); retained coarse focal observations.")).await;}
     if rhythm.subject_first_applied{
         job_event(a,"Cut","planning",&format!("Subject-first: selected {} sustained original shots after measured focal-cue improvement {:.3} to {:.3}; no claim of object recognition.",plan.shots.len(),rhythm.subject_before,rhythm.subject_after)).await;
+    }
+    if rhythm.hook_checked{
+        let note=if rhythm.hook_improved{"Selected bounded chronological opener and adjoining shot with readable entry coverage"}else if rhythm.hook_new.is_some_and(|e|e.readable()){"Retained measured readable opening"}else{"No stronger verified first-second hook established; review opening"};
+        let counts=rhythm.hook_new.map_or_else(||"no sufficient single-track entry samples".into(),|e|format!("{}/{} readable actual entry samples",e.readable,e.total));
+        job_event(a,"Cut","planning",&format!("{note}; {counts}, {} extra original observations. Not action recognition.",rhythm.hook_retry_samples)).await;
+    }
+    if rhythm.dense_fallback_samples>0{
+        let note=if rhythm.dense_fallback_used{"adopted a supported alternate cadence"}else{"no stronger exact-duration cadence established"};
+        job_event(a,"Cut","planning",&format!("An additional bounded original-source scan measured {} focal-box observations after the initial plan failed; {note}.",rhythm.dense_fallback_samples)).await;
     }
     if rhythm.companion_pair_samples>0{
         job_event(a,"Assets","planning",&format!("{} original observations show plausible person/equipment proximity; optional positive ranking evidence, not action recognition.",rhythm.companion_pair_samples)).await;
@@ -2064,6 +2079,12 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
         reference_style::raw_crop_samples(&a.root,&raw,&plan,fps,&a.cancel).await?
     }else{vec![]};
     let focus=crop_samples.iter().map(|d|d.as_deref().and_then(reframe::stable_focus)).collect::<Vec<_>>();
+    // Measure encoded matte independently of source selection. A tracked crop
+    // can use the new active picture only after same-track re-verification.
+    let framing_optout=reference_motion_disabled(&g.brief)||reference_phrase(&g.brief,&["keep original framing","preserve original framing","keep black bars","preserve black bars","full source","no crop"]);
+    let mattes=if g.reference_short_form&&g.reference_fill_crop&&!framing_optout{
+        reference_style::raw_encoded_mattes(&a.root,&raw,&plan,fps,&a.cancel).await?
+    }else{vec![]};
     // Validate native clip coverage and aggregate grade BEFORE deriving audio.
     compose_reference_with_analysis(&snapshot,&g,&raw,&reference,&plan,&profile,None,&raw_motion,grade_override.as_deref())?;
     let original=if g.preserve_original_audio&&plan.has_audio{
@@ -2080,22 +2101,34 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
         let mut next=compose_reference_with_analysis(&snapshot,&g,&raw,&reference,&plan,&profile,original.as_ref(),&raw_motion,grade_override.as_deref())?;
         let mut framing=shortform::FramingReport::default();
         let mut ordered_plan=plan.clone();
+        let mut smart_contained=0usize;
         let polish=if g.reference_short_form{
             if g.reference_fill_crop{
                 let semantic_order_safe=match &report{semantic::Report::Inferred{relevant,..}=>*relevant==0,_=>true};
-                let allow_montage=rhythm.detector.is_none()&&!plan.has_audio&&semantic_order_safe&&shortform::montage_allowed(&g.brief);
+                let allow_montage=!g.reference_smart_fit&&rhythm.detector.is_none()&&!plan.has_audio&&semantic_order_safe&&shortform::montage_allowed(&g.brief);
                 let diverse=allow_montage&&shortform::diverse_montage_allowed(&g.brief);
                 let lower=g.brief.to_lowercase();
                 let zoom_allowed=!["no zoom","keep framing","static framing","no crop zoom","no magnification"].iter().any(|x|lower.contains(x));
                 (ordered_plan,framing)=shortform::apply_framing(&mut next,&plan,&focus,&crop_samples,allow_montage,diverse,zoom_allowed)?;
-                if let Some(obs)=rhythm.detector.as_ref(){
+                if let Some(obs)=rhythm.detector.as_ref().filter(|_|!rhythm.detector_context_only){
                     let target_aspect=next.width as f64/next.height as f64;
                     let mut tracked=0;
                     let mut static_verified=0;
+                    let mut verified_matte_count=0;
                     for c in next.clips.iter_mut().filter(|c|c.track=="Media"&&c.asset_id==raw.id&&c.effects.fit=="cover"&&c.effects.inset.is_none()){
-                        let verified=plan.shots.iter().position(|s|(s.source_in_frames as f64/fps as f64-c.source_in).abs()<1e-6&&(s.frames as f64/fps as f64-c.duration).abs()<1e-6)
-                            .and_then(|i|rhythm.verified_framing.get(i)).and_then(|v|v.as_ref());
-                        if let Some(v)=verified{
+                        let core=plan.shots.iter().position(|s|(s.source_in_frames as f64/fps as f64-c.source_in).abs()<1e-6&&(s.frames as f64/fps as f64-c.duration).abs()<1e-6);
+                        let verified=core.and_then(|i|rhythm.verified_framing.get(i)).and_then(|v|v.as_ref());
+                        if let Some(original)=verified{
+                            // A visual hypothesis belongs to an exact aperture. Do
+                            // not silently carry it over to the narrowed crop.
+                            let safe_matte=core.filter(|&i|!(i+1==plan.shots.len()&&rhythm.payoff_visual_probes>0)
+                                &&!(i>0&&i+1<plan.shots.len()&&rhythm.middle_visual_probes>0))
+                                .and_then(|i|mattes.get(i)).and_then(|m|m.as_ref())
+                                .and_then(|m|subject_track::reframe_verified_active(original,m,obs.aspect(),target_aspect,c.source_in,c.duration,fps));
+                            let v=safe_matte.as_ref().unwrap_or(original);
+                            if let Some(active)=v.active_picture.as_ref(){
+                                c.effects.active_picture=Some(active.clone());verified_matte_count+=1;
+                            }
                             c.effects.crop_zoom=None;c.effects.crop_focus_x=None;c.effects.crop_focus_y=None;c.keyframes.retain(|k|!k.property.is_crop());
                             match &v.crop{
                                 subject_track::VerifiedCrop::Static{x,y}=>{c.effects.crop_focus_x=Some(*x);c.effects.crop_focus_y=Some(*y);static_verified+=1;}
@@ -2138,7 +2171,41 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
                         let verified=rhythm.verified_framing.iter().filter(|v|v.is_some()).count();
                         job_event(a,"Motion","editing",&format!("Dense focal-box verification: {}/{} cores with one sampled spatial track; {} static apertures, {} rejected-window replacements using {} extra observations. No action or identity claim; remaining cores are unverified.",verified,plan.shots.len(),static_verified,rhythm.dense_replaced,rhythm.dense_retry_samples)).await;
                     }
+                    if verified_matte_count>0{
+                        job_event(a,"Motion","editing",&format!("Removed measured encoded matte in {verified_matte_count} original cores after preserving the same sampled track and companion visibility. Between-sample coverage unverified.")).await;
+                    }
                     if tracked>0{job_event(a,"Motion","editing",&format!("Added editable crop trajectories for {} shots with measured focal-box visibility evidence; no identity claim.",tracked)).await;}
+                }
+                let mut removed=0;
+                if !g.reference_smart_fit&&!rhythm.detector_applied&&!mattes.is_empty(){
+                    for c in next.clips.iter_mut().filter(|c|c.track=="Media"&&c.asset_id==raw.id&&c.effects.fit=="cover"&&c.effects.inset.is_none()&&c.effects.crop_focus_x.is_none()&&c.effects.crop_focus_y.is_none()&&c.effects.crop_zoom.is_none()&&!c.keyframes.iter().any(|k|k.property.is_crop())){
+                        let matte=plan.shots.iter().position(|s|(s.source_in_frames as f64/fps as f64-c.source_in).abs()<1e-6&&(s.frames as f64/fps as f64-c.duration).abs()<1e-6)
+                            .filter(|&i|rhythm.verified_framing.get(i).is_none_or(|v|v.is_none())).and_then(|i|mattes.get(i)).and_then(|v|v.clone());
+                        if let Some(matte)=matte {
+                            c.effects.active_picture=Some(matte);removed+=1;
+                        }
+                    }
+                }
+                if g.reference_smart_fit{
+                    let preserve=reference_phrase(&g.brief,&["keep original framing","preserve original framing","keep black bars","preserve black bars","full source"])||(reference_phrase(&g.brief,&["no crop"])&&!reference_phrase(&g.brief,&["no crop zoom"]));
+                    let companion=detection::companion_for_brief(&g.brief).is_some();
+                    for c in next.clips.iter_mut().filter(|c|c.track=="Media"&&c.asset_id==raw.id){
+                        let verified=plan.shots.iter().position(|s|(s.source_in_frames as f64/fps as f64-c.source_in).abs()<1e-6&&(s.frames as f64/fps as f64-c.duration).abs()<1e-6)
+                            .and_then(|i|rhythm.verified_framing.get(i)).and_then(|v|v.as_ref());
+                        if preserve||!smart_cover_verified(rhythm.detector_context_only,companion,verified){
+                            c.effects.fit="contain".into();c.effects.ambient=true;c.effects.active_picture=None;
+                            c.effects.crop_focus_x=None;c.effects.crop_focus_y=None;c.effects.crop_zoom=None;c.keyframes.retain(|k|!k.property.is_crop());
+                            smart_contained+=1;
+                        }
+                    }
+                    framing.focused=next.clips.iter().filter(|c|c.track=="Media"&&(c.effects.crop_focus_x.is_some()||c.effects.crop_focus_y.is_some())).count();
+                    framing.zoomed=next.clips.iter().filter(|c|c.track=="Media"&&c.effects.crop_zoom.is_some_and(|z|z>1.)).count();
+                    job_event(a,"Motion","editing",&format!("Smart subject-safe framing retained the full original foreground with a soft backdrop on {smart_contained} shots. Other shots have sampled focal-box coverage only; no anatomy or identity claim.")).await;
+                }
+                if removed>0{
+                    framing.focused=next.clips.iter().filter(|c|c.track=="Media"&&(c.effects.crop_focus_x.is_some()||c.effects.crop_focus_y.is_some())).count();
+                    framing.zoomed=next.clips.iter().filter(|c|c.track=="Media"&&c.effects.crop_zoom.is_some_and(|z|z>1.)).count();
+                    job_event(a,"Motion","editing",&format!("Removed measured encoded horizontal matte on {removed} original cores; centered active-picture framing, subject coverage unverified.")).await;
                 }
 
             }
@@ -2190,7 +2257,8 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
         event(&mut i,"Motion","done",&format!("Native direct cuts and moving-frame handles follow broad style; {animated} raw shots received evidence-gated contained scale motion (no copied path)."),None);
         if g.reference_soft_backdrop {event(&mut i,"Colour","done","User-enabled soft raw-frame backdrop fills aspect-ratio bars where present; full foreground stays contained",None);}
         if g.reference_fill_crop{
-            event(&mut i,"Motion","done",&format!("User-enabled full-frame crop; {} shots use shifted focus, {} use modest subject-cue magnification. Crop remains editable.",framing.focused,framing.zoomed),None);
+            let note=if g.reference_smart_fit{format!("User-enabled fill framing; {} shots use shifted focus, {} use modest subject-cue magnification, {smart_contained} preserve the full foreground by smart fit. Framing remains editable.",framing.focused,framing.zoomed)}else{format!("User-enabled full-frame crop; {} shots use shifted focus, {} use modest subject-cue magnification. Crop remains editable.",framing.focused,framing.zoomed)};
+            event(&mut i,"Motion","done",&note,None);
             if framing.diverse_order{event(&mut i,"Cut","done",&format!("Explicit montage: reduced visually near-repeated cut neighbors from {} to {} using actual sampled apertures; all selected intervals preserved.",framing.near_before,framing.near_after),None);}
             else if framing.reordered{event(&mut i,"Cut","done","Opened on an existing strong measured visual beat; other original montage intervals keep their relative order.",None);}
         }
@@ -2317,6 +2385,14 @@ mod footage_workflow_tests {
     fn asset(id: &str, kind: &str) -> Asset {
         Asset { id:id.into(), name:format!("{kind} fixture"), kind:kind.into(),
             url:format!("/media/{id}.mp4"), duration:12., source:None, voiceover:None, efhub_capture:None }
+    }
+    #[test]
+    fn smart_fit_rejects_uncertain_or_context_only_aperture(){
+        let mut v=subject_track::VerifiedShot{crop:subject_track::VerifiedCrop::Static{x:0.5,y:0.5},total:5,tracked:5,visible:5,minimum:0.95,mean_score:0.8,companion_visible:0,median_height:0.3,opening_height:0.3,closing_height:0.3,probe_times:[0.2,0.5,0.8],samples:vec![],active_picture:None};
+        assert!(smart_cover_verified(false,false,Some(&v)));assert!(!smart_cover_verified(true,false,Some(&v)));assert!(!smart_cover_verified(false,false,None));
+        assert!(!smart_cover_verified(false,true,Some(&v)));v.companion_visible=5;assert!(smart_cover_verified(false,true,Some(&v)));
+        v.tracked=4;assert!(!smart_cover_verified(false,false,Some(&v)));v.tracked=5;v.minimum=0.89;assert!(!smart_cover_verified(false,false,Some(&v)));
+        assert!(!request("legacy").reference_smart_fit);
     }
     #[test]
     fn reference_duration_honors_preset_when_source_is_long_enough(){

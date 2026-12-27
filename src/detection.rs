@@ -11,10 +11,16 @@ const MODEL_BYTES:u64=3_800_954;
 const CANCELLED:&str="Footage analysis cancelled";
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum SubjectClass{Person,Bicycle,Car,Motorcycle,Surfboard}
+pub enum SubjectClass{Person,Bicycle,Car,Motorcycle,Surfboard,Bovine}
 impl SubjectClass{
-    pub fn id(self)->u32{match self{Self::Person=>0,Self::Bicycle=>1,Self::Car=>2,Self::Motorcycle=>3,Self::Surfboard=>37}}
-    pub fn label(self)->&'static str{match self{Self::Person=>"person",Self::Bicycle=>"bicycle",Self::Car=>"car",Self::Motorcycle=>"motorcycle",Self::Surfboard=>"surfboard"}}
+    pub fn id(self)->u32{match self{Self::Person=>0,Self::Bicycle=>1,Self::Car=>2,Self::Motorcycle=>3,Self::Surfboard=>37,Self::Bovine=>19}}
+    pub fn label(self)->&'static str{match self{Self::Person=>"person",Self::Bicycle=>"bicycle",Self::Car=>"car",Self::Motorcycle=>"motorcycle",Self::Surfboard=>"surfboard",Self::Bovine=>"cow"}}
+}
+fn bicycle_activity(t:&str)->bool{
+    let has=|xs:&[&str]|xs.iter().any(|x|t.contains(&format!(" {x} ")));
+    let object_only=has(&["no rider","without rider","bicycle showroom","bike showroom","bicycle product","bike product","bicycle only","bike only","product showcase","bicycle review","bike review","parked bicycle","parked bike"]);
+    !object_only&&(has(&["cycling","cyclist","cyclists","bicycle riding","riding a bicycle","riding bicycle","mountain biking","mountain biker","mountain bikers","bmx riding","bmx rider","bmx riders"])
+        ||has(&["rider","riders","riding"])&&has(&["bicycle","bicycles","mountain bike","mountain bikes","bmx"]))
 }
 /// Only known explicit topics select a detector class. A generic graphic or
 /// abstract product brief does not imply a detectable person or vehicle.
@@ -22,15 +28,19 @@ pub fn class_for_brief(brief:&str)->Option<SubjectClass>{
     let t=format!(" {} ",brief.to_ascii_lowercase().split(|c:char|!c.is_alphanumeric()).filter(|x|!x.is_empty()).collect::<Vec<_>>().join(" "));
     let has=|xs:&[&str]|xs.iter().any(|x|t.contains(&format!(" {x} ")));
     if has(&["motorcycle","motorbike","motorcycles","motorbikes","rx100"]){Some(SubjectClass::Motorcycle)}
-    else if has(&["bicycle","bicycles","cycling","cyclist","cyclists"]){Some(SubjectClass::Bicycle)}
+    else if bicycle_activity(&t){Some(SubjectClass::Person)}
+    else if has(&["bicycle","bicycles","cycling","cyclist","cyclists","mountain bike","mountain bikes","bmx"]){Some(SubjectClass::Bicycle)}
     else if has(&["car","cars","automobile"]){Some(SubjectClass::Car)}
+    else if has(&["bison","wisent","cattle","cow","cows"]){Some(SubjectClass::Bovine)}
     else if has(&["person","people","climber","climbers","climbing","hiker","hiking","runner","running","athlete","athletes","surfing","surfer","surfers","surfboard","dancer","dancing","birthday"]){Some(SubjectClass::Person)}
     else{None}
 }
 /// Positive equipment hint only for an explicit supported topic.
 pub fn companion_for_brief(brief:&str)->Option<SubjectClass>{
     let t=format!(" {} ",brief.to_ascii_lowercase().split(|c:char|!c.is_alphanumeric()).filter(|w|!w.is_empty()).collect::<Vec<_>>().join(" "));
-    (class_for_brief(brief)==Some(SubjectClass::Person)&&[" surfing "," surfer "," surfers "," surfboard "].iter().any(|w|t.contains(w))).then_some(SubjectClass::Surfboard)
+    if class_for_brief(brief)!=Some(SubjectClass::Person){return None}
+    if bicycle_activity(&t){Some(SubjectClass::Bicycle)}
+    else{[" surfing "," surfer "," surfers "," surfboard "].iter().any(|w|t.contains(w)).then_some(SubjectClass::Surfboard)}
 }
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub struct Box2{pub l:f64,pub t:f64,pub r:f64,pub b:f64}
@@ -51,15 +61,15 @@ impl ObservationBox{pub fn rect(&self)->Box2{Box2{l:self.x1,t:self.y1,r:self.x2,
 pub struct FrameObservation{pub time:f64,pub boxes:Vec<ObservationBox>}
 #[derive(Clone,Debug,Deserialize,PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct Observations{pub model:String,pub sample_count:u32,pub display_width:u32,pub display_height:u32,pub frames:Vec<FrameObservation>}
+pub struct Observations{pub model:String,pub sample_count:u32,pub display_width:u32,pub display_height:u32,pub frames:Vec<FrameObservation>,#[serde(skip)] pub primary:Option<SubjectClass>}
 impl Observations{
     pub fn decode(bytes:&[u8],duration:f64,class:SubjectClass)->Result<Self,()>{
         Self::decode_classes(bytes,duration,&[class])
     }
     fn decode_classes(bytes:&[u8],duration:f64,classes:&[SubjectClass])->Result<Self,()>{
-        if classes.len()!=1&&classes!=[SubjectClass::Person,SubjectClass::Surfboard]{return Err(())}
+        if classes.len()!=1&&classes!=[SubjectClass::Person,SubjectClass::Surfboard]&&classes!=[SubjectClass::Person,SubjectClass::Bicycle]{return Err(())}
         if bytes.len()>MAX_OUTPUT||!duration.is_finite()||duration<=0.||duration>300.{return Err(())}
-        let o:Self=serde_json::from_slice(bytes).map_err(|_|())?;
+        let mut o:Self=serde_json::from_slice(bytes).map_err(|_|())?;o.primary=Some(classes[0]);
         if o.model!=MODEL||o.sample_count==0||o.sample_count>MAX_SAMPLES||o.frames.len()!=o.sample_count as usize||
           !(1..=32768).contains(&o.display_width)||!(1..=32768).contains(&o.display_height){return Err(())}
         let mut previous=-1.;
@@ -107,7 +117,7 @@ async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,companion:Option<
     let path=match regular(path,200*1024*1024,None){Ok(p)=>p,Err(_)=>return Ok(Err("invalid original source"))};
     // Bounded coarse source scan; exact actual source sample times go back
     // through JSON. More detailed shot-local tracking can refine separately.
-    if companion.is_some()&&(class!=SubjectClass::Person||companion!=Some(SubjectClass::Surfboard)){return Ok(Err("invalid companion detector classes"))}
+    if companion.is_some()&&(class!=SubjectClass::Person||!matches!(companion,Some(SubjectClass::Surfboard|SubjectClass::Bicycle))){return Ok(Err("invalid companion detector classes"))}
     let mut allowed=vec![class];if let Some(c)=companion{allowed.push(c);}
     let labels=allowed.iter().map(|c|c.label()).collect::<Vec<_>>().join(",");
     let samples=if ranges.is_some(){96}else{if duration<=60.{((duration/1.6).ceil()as u32).clamp(8,32)}else{((duration/2.).ceil()as u32).clamp(16,48)}};
@@ -135,7 +145,7 @@ async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,companion:Option<
  use super::*;
  #[test]fn requested_classes_and_bbox_visibility(){
   assert_eq!(class_for_brief("ice climbing in Norway"),Some(SubjectClass::Person));
-  assert_eq!(class_for_brief("RX100 cinematic"),Some(SubjectClass::Motorcycle));assert_eq!(class_for_brief("abstract title sequence"),None);
+  assert_eq!(class_for_brief("European bison in woodland"),Some(SubjectClass::Bovine));assert_eq!(SubjectClass::Bovine.label(),"cow");assert_eq!(SubjectClass::Bovine.id(),19);assert_eq!(class_for_brief("RX100 cinematic"),Some(SubjectClass::Motorcycle));assert_eq!(class_for_brief("abstract title sequence"),None);assert_eq!(class_for_brief("dirt jump cycling"),Some(SubjectClass::Person));assert_eq!(companion_for_brief("dirt jump cycling"),Some(SubjectClass::Bicycle));assert_eq!(class_for_brief("bicycle showroom"),Some(SubjectClass::Bicycle));assert_eq!(companion_for_brief("bicycle showroom no rider"),None);
   let a=Box2{l:0.1,t:0.1,r:0.3,b:0.3};let b=Box2{l:0.2,t:0.,r:0.4,b:0.4};
   assert!((a.visible_in(b)-0.5).abs()<1e-6);assert!((a.iou(a)-1.).abs()<1e-6);
  }
@@ -147,6 +157,12 @@ async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,companion:Option<
    assert!(Observations::decode_classes(j,5.,&[SubjectClass::Person,SubjectClass::Surfboard]).is_ok());
    assert!(Observations::decode(j,5.,SubjectClass::Person).is_err());
    assert!(Observations::decode_classes(j,5.,&[SubjectClass::Person,SubjectClass::Car]).is_err());
+   let bike=std::str::from_utf8(j).unwrap().replace("37,\"label\":\"surfboard\"","1,\"label\":\"bicycle\"");
+   let o=Observations::decode_classes(bike.as_bytes(),5.,&[SubjectClass::Person,SubjectClass::Bicycle]).unwrap();
+   assert_eq!(o.primary,Some(SubjectClass::Person));
+   assert!(Observations::decode_classes(bike.as_bytes(),5.,&[SubjectClass::Bicycle,SubjectClass::Person]).is_err());
+   assert_eq!(class_for_brief("cycling bicycle review"),Some(SubjectClass::Bicycle));
+   assert_eq!(companion_for_brief("cycling bicycle review"),None);
  }
  #[test]fn strict_observations(){
   let j=br#"{"model":"opencv-nanodet-2022nov-fp32-v1","sample_count":1,"display_width":1920,"display_height":1012,"frames":[{"time":0,"boxes":[{"class_id":0,"label":"person","score":0.6,"x1":0.4,"y1":0.3,"x2":0.6,"y2":0.9}]}]}"#;

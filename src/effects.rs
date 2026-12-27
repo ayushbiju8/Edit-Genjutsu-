@@ -28,6 +28,20 @@ impl MediaInset {
         Ok(())
     }
 }
+/// Sampled horizontal encoded matte removal, not layer zoom or a claim
+/// that a subject remains inside the tighter source aperture.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ActivePicture{pub top:f64,pub bottom:f64}
+impl ActivePicture{
+    pub fn validate(&self)->Result<(),String>{
+        if !self.top.is_finite()||!self.bottom.is_finite()||!(0.03125..=0.203125).contains(&self.top)
+            ||!(0.796875..=0.96875).contains(&self.bottom)||(self.top-(1.-self.bottom)).abs()>0.016{
+            return Err("Invalid sampled horizontal active picture".into());
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct MediaEffects {
@@ -57,6 +71,8 @@ pub struct MediaEffects {
     /// aperture. Defaults to 1; this never moves or resizes the media layer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop_zoom: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_picture:Option<ActivePicture>,
 }
 fn is_false(v: &bool) -> bool { !*v }
 impl Default for MediaEffects {
@@ -74,6 +90,7 @@ impl Default for MediaEffects {
             crop_focus_x: None,
             crop_focus_y: None,
             crop_zoom: None,
+            active_picture:None,
         }
     }
 }
@@ -100,6 +117,12 @@ impl MediaEffects {
         if let Some(v) = self.crop_zoom {
             if self.fit != "cover" || !v.is_finite() || !(1.0..=1.18).contains(&v) {
                 return Err("Crop zoom must be within 1.0–1.18 and cover fit".into());
+            }
+        }
+        if let Some(active)=&self.active_picture{
+            active.validate()?;
+            if self.fit!="cover"||self.inset.is_some()||self.crop_zoom.is_some_and(|zoom|zoom!=1.){
+                return Err("Sampled active picture requires cover without inset or additional crop magnification".into())
             }
         }
         if let Some(inset) = &self.inset {
@@ -159,6 +182,17 @@ mod tests {
         e.crop_zoom = Some(1.0);
         e.fit = "contain".into();
         assert!(e.validate().is_err());
+    }
+    #[test]
+    fn measured_matte_accepts_full_source_focus_not_extra_magnification() {
+        let mut e=MediaEffects::default();
+        e.active_picture=Some(ActivePicture{top:0.125,bottom:0.875});
+        e.crop_focus_x=Some(0.1);e.crop_focus_y=Some(0.9);
+        assert!(e.validate().is_ok());
+        e.crop_zoom=Some(1.);assert!(e.validate().is_ok());
+        e.crop_zoom=Some(1.01);assert!(e.validate().is_err());
+        e.crop_zoom=None;e.crop_focus_y=Some(1.01);assert!(e.validate().is_err());
+        e.crop_focus_y=Some(0.5);e.fit="contain".into();assert!(e.validate().is_err());
     }
     #[test]
     fn range_validation() {

@@ -1078,6 +1078,42 @@ pub async fn raw_crop_samples(root:&Path,raw:&Asset,plan:&crate::footage::Footag
     Ok(result)
 }
 
+/// Optional per-core encoded horizontal matte evidence, from eight actual
+/// original samples across each selected source interval.
+pub async fn raw_encoded_mattes(root:&Path,raw:&Asset,plan:&crate::footage::FootagePlan,fps:u32,cancel:&AtomicBool)->Result<Vec<Option<crate::effects::ActivePicture>>,String>{
+    stopped(cancel)?;
+    let mut result=vec![None;plan.shots.len()];
+    if ![24,25,30].contains(&fps)||plan.shots.is_empty()||plan.shots.len()>MAX_MOTION_SHOTS{return Ok(result)}
+    let path=original_path(root,raw,MAX_ORIGINAL_SECONDS)?;
+    let before=std::fs::metadata(&path).map_err(|_|"Raw footage unavailable")?;
+    let deadline=Instant::now()+Duration::from_secs(35);
+    for (i,shot) in plan.shots.iter().enumerate(){
+        stopped(cancel)?;
+        let end=shot.source_in_frames.checked_add(shot.frames).ok_or("Invalid matte source interval")?;
+        if end>plan.source_frames||end as f64/fps as f64>raw.duration+1e-6{return Err("Invalid matte source range".into())}
+        if shot.frames<fps{continue}
+        let Some(left)=deadline.checked_duration_since(Instant::now())else{break;};
+        if left<Duration::from_millis(250){break}
+        let start=shot.source_in_frames as f64/fps as f64;
+        let span=shot.frames as f64/fps as f64;
+        let mut c=Command::new("ffmpeg");
+        c.args(["-v","error","-nostdin","-threads","2","-protocol_whitelist","file,pipe","-format_whitelist",FORMATS,
+            "-ss",&format!("{start:.8}"),"-i"]).arg(&path);
+        c.args(["-map","0:V:0","-an","-sn","-dn","-filter_threads","1","-t",&format!("{span:.8}"),
+            "-vf",&format!("fps=fps={:.8}:start_time=0,scale=64:64:flags=area,format=gray",8./span),
+            "-frames:v","8","-pix_fmt","gray","-threads:v","1","-f","rawvideo","pipe:1"]);
+        let n=8*64*64;
+        match bounded(&mut c,n,left.min(Duration::from_secs(5)),cancel,"Raw encoded matte evidence").await{
+            Ok(data) if data.len()==n=>result[i]=crate::reframe::encoded_horizontal_matte(&data),
+            Err(e) if e==CANCELLED=>return Err(e),
+            _=>{}
+        }
+    }
+    stopped(cancel)?;
+    let after=std::fs::symlink_metadata(&path).map_err(|_|"Raw footage changed during matte analysis")?;
+    if !unchanged(&before,&after){return Err("Raw footage changed during matte analysis; reimport before editing".into())}
+    Ok(result)
+}
 /// Preserve the previous stable-only sample contract for motion callers.
 pub async fn raw_shot_samples(root:&Path,raw:&Asset,plan:&crate::footage::FootagePlan,fps:u32,cancel:&AtomicBool)->Result<Vec<Option<Vec<u8>>>,String>{
     let evidence=raw_shot_evidence(root,raw,plan,fps,cancel).await?;
