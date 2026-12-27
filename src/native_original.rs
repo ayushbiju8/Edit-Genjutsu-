@@ -15,7 +15,7 @@ use std::{
 use std::os::unix::fs::MetadataExt;
 #[cfg(target_os="linux")]
 use std::os::unix::fs::OpenOptionsExt;
-use tokio::{io::AsyncReadExt,process::Command,sync::{Mutex,Semaphore,OwnedSemaphorePermit,watch},time::timeout};
+use tokio::{io::{AsyncReadExt,AsyncBufReadExt,BufReader},process::{Command,Child,ChildStdout,ChildStderr},sync::{Mutex,Semaphore,OwnedSemaphorePermit,watch},time::timeout};
 use crate::{model::Project,transitions::TransitionKind};
 const MAX_FRAME_BYTES:usize=32*1024*1024;
 const MAX_BATCH_BYTES:usize=48*1024*1024;
@@ -181,6 +181,110 @@ impl NativeSource{
         result
     }
 }
+// Long chronological Reference Edit clips can amortize seek/process startup.
+// A child emits at most 128 exact source frames, consumed one at a time;
+// stdout/stderr pipe backpressure bounds decoded data. No disk proxy.
+const STREAM_MAX_FRAMES:usize=128;
+const STREAM_MAX_SKIP:usize=4;
+const STREAM_LINE_BYTES:u64=16*1024;
+const STREAM_DIAG_BYTES:usize=2*1024*1024;
+struct NativeStream{
+    child:Child,stdout:ChildStdout,stderr:BufReader<ChildStderr>,
+    first:usize,next:usize,last:usize,tb_in:Option<(i64,i64)>,diag_bytes:usize,
+}
+impl NativeStream{
+    fn start(source:&NativeSource,first:usize,last:usize)->Result<Self,DecodeFailure>{
+        if first>last||last>=source.ticks.len()||last-first+1>STREAM_MAX_FRAMES{return Err("Invalid native stream interval".into())}
+        let t0=source.ticks[first];let t1=source.ticks[last];
+        let seek=seek_floor(t0,source.tb).ok_or("Invalid native stream seek")?;
+        let count=(last-first+1).to_string();let filter=format!("select='between(pts,{t0},{t1})',showinfo");
+        let file=source.open_pinned()?;
+        let mut cmd=Command::new("ffmpeg");
+        cmd.args(["-hide_banner","-nostdin","-nostats","-v","info","-protocol_whitelist","fd","-f","matroska","-threads","2",
+            "-ss",&seek,"-copyts","-fd","0","-i","fd:","-map","0:V:0","-an","-sn","-dn","-filter_threads","1",
+            "-vf",&filter,"-frames:v",&count,"-fps_mode","passthrough","-pix_fmt","rgb24","-threads","2",
+            "-c:v","png","-compression_level","1","-pred","up","-f","image2pipe","pipe:1"])
+            .stdin(Stdio::from(file)).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        let mut child=cmd.spawn().map_err(|_|"Could not start native original stream")?;
+        let stdout=child.stdout.take().ok_or("Native stream stdout unavailable")?;
+        let stderr=BufReader::new(child.stderr.take().ok_or("Native stream diagnostics unavailable")?);
+        Ok(Self{child,stdout,stderr,first,next:first,last,tb_in:None,diag_bytes:0})
+    }
+    async fn stop(&mut self)->Result<(),String>{
+        let _=self.child.start_kill();
+        if matches!(timeout(Duration::from_secs(2),self.child.wait()).await,Ok(Ok(_))){Ok(())}else{Err("Native original stream could not be reaped".into())}
+    }
+    async fn one(&mut self,source:&NativeSource)->Result<Bytes,String>{
+        let index=self.next;
+        if index>self.last{return Err("Native original stream exhausted".into())}
+        let (image,())=tokio::try_join!(
+            read_stream_png(&mut self.stdout,&source.info),
+            read_stream_diagnostic(&mut self.stderr,&mut self.tb_in,&mut self.diag_bytes,index-self.first,source.ticks[index],source.tb,&source.info)
+        )?;
+        self.next+=1;Ok(image)
+    }
+    async fn finish(&mut self)->Result<(),String>{
+        // Both pipes must terminate, no extra PNG or presentation frame.
+        let mut extra=[0u8;1];
+        let ((),tail)=tokio::try_join!(
+            async{
+                let n=self.stdout.read(&mut extra).await.map_err(|_|"Native stream stdout failed".to_string())?;
+                if n!=0{return Err("Extra native original stream frame".into())}
+                Ok::<(),String>(())
+            },
+            async{bounded_read(&mut self.stderr,256*1024).await.map_err(|_|"Native stream diagnostic tail exceeded bounds".to_string())}
+        )?;
+        verify_stream_tail(&tail)?;
+        if !self.child.wait().await.map_err(|_|"Native stream process failed")?.success(){return Err("Native stream process failed".into())}
+        eprintln!("Native original stream completed: {} source frames",self.last-self.first+1);
+        Ok(())
+    }
+}
+fn verify_stream_tail(tail:&[u8])->Result<(),String>{
+    let text=std::str::from_utf8(tail).map_err(|_|"Invalid native stream diagnostic tail")?;
+    if text.lines().any(|l|l.contains("Parsed_showinfo")&&(l.contains(" pts_time:")||l.contains("config in time_base: "))){
+        return Err("Extra native original stream presentation diagnostic".into())
+    }
+    Ok(())
+}
+async fn read_stream_png(stdout:&mut ChildStdout,info:&NativeInfo)->Result<Bytes,String>{
+    let mut sig=[0u8;8];stdout.read_exact(&mut sig).await.map_err(|_|"Missing native stream PNG")?;
+    if &sig!=b"\x89PNG\r\n\x1a\n"{return Err("Invalid native stream PNG signature".into())}
+    let mut data=sig.to_vec();
+    loop{
+        let mut h=[0u8;8];stdout.read_exact(&mut h).await.map_err(|_|"Truncated native stream PNG")?;
+        let len=u32::from_be_bytes(h[..4].try_into().unwrap())as usize;
+        let end=data.len().checked_add(12).and_then(|x|x.checked_add(len)).filter(|x|*x<=MAX_FRAME_BYTES).ok_or("Native stream PNG exceeds frame bounds")?;
+        data.reserve_exact(end-data.len());
+        data.extend_from_slice(&h);let at=data.len();data.resize(end,0);
+        stdout.read_exact(&mut data[at..]).await.map_err(|_|"Truncated native stream PNG payload")?;
+        if &h[4..]==b"IEND"{break}
+    }
+    split_pngs(data,1,info)?.pop().ok_or("Missing native stream frame".into())
+}
+async fn read_stream_diagnostic(stderr:&mut BufReader<ChildStderr>,tb_in:&mut Option<(i64,i64)>,bytes:&mut usize,ordinal:usize,want:i64,tb:(i64,i64),info:&NativeInfo)->Result<(),String>{
+    loop{
+        let mut line=Vec::new();
+        let n=(&mut *stderr).take(STREAM_LINE_BYTES).read_until(b'\n',&mut line).await.map_err(|_|"Native stream diagnostic read failed")?;
+        *bytes=bytes.checked_add(n).filter(|v|*v<=STREAM_DIAG_BYTES).ok_or("Native stream diagnostics exceeded bounds")?;
+        if n==0||line.last()!=Some(&b'\n'){return Err("Missing or oversized native stream diagnostic".into())}
+        let text=std::str::from_utf8(&line).map_err(|_|"Invalid native stream diagnostics")?;
+        if !text.contains("Parsed_showinfo"){continue}
+        if let Some(raw)=token_after(text,"config in time_base: "){
+            let value=rational(raw.trim_end_matches(',')).ok_or("Invalid native stream time base")?;
+            if tb_in.replace(value).is_some(){return Err("Ambiguous native stream time base".into())}continue
+        }
+        if !text.contains(" pts_time:"){continue}
+        let actual:i64=token_after(text," pts:").and_then(|x|x.parse().ok()).ok_or("Missing native stream PTS")?;
+        let n:usize=token_after(text," n:").and_then(|x|x.parse().ok()).ok_or("Missing native stream index")?;
+        let t=tb_in.ok_or("Missing native stream time base")?;
+        let matches=actual as i128*t.0 as i128*tb.1 as i128==want as i128*tb.0 as i128*t.1 as i128;
+        if !matches||n!=ordinal||token_after(text," fmt:")!=Some("yuv420p")||token_after(text," sar:")!=Some("1/1")||token_after(text," i:")!=Some("P")||token_after(text," s:")!=Some(format!("{}x{}",info.width,info.height).as_str()){
+            return Err("Native original stream PTS or dimensions did not match".into())
+        }
+        return Ok(())
+    }
+}
 async fn bounded_read<R:tokio::io::AsyncRead+Unpin>(r:R,max:usize)->io::Result<Vec<u8>>{
     let mut out=Vec::new();r.take(max as u64+1).read_to_end(&mut out).await?;
     if out.len()>max{return Err(io::Error::other("output exceeds limit"))}Ok(out)
@@ -257,9 +361,12 @@ where F:FnMut(usize,Duration,watch::Receiver<bool>)->Fut,Fut:std::future::Future
 /// Exactly one native decoder runs per export. Cache owns at most one
 /// verified bounded batch, not a persistent disk proxy. Drop on finish.
 #[derive(Default)]
-pub struct Cache{asset:String,first:usize,frames:Vec<Bytes>,requests:HashSet<(u32,u32,String)>,adaptive_limit:Option<usize>}
+pub struct Cache{asset:String,first:usize,frames:Vec<Bytes>,requests:HashSet<(u32,u32,String)>,adaptive_limit:Option<usize>,stream:Option<NativeStream>,stream_disabled:bool}
 impl Cache{
-    pub fn clear(&mut self){self.frames.clear();self.asset.clear();self.first=0;self.requests.clear();self.adaptive_limit=None;}
+    pub async fn clear(&mut self){
+        if let Some(mut stream)=self.stream.take(){if stream.stop().await.is_err(){eprintln!("Native original stream teardown did not complete within guard");}}
+        self.frames.clear();self.asset.clear();self.first=0;self.requests.clear();self.adaptive_limit=None;self.stream_disabled=false;
+    }
     pub fn reserve_request(&mut self,r:&FrameRequest,next:u32)->Result<(),String>{
         self.requests.retain(|(out,_,_)|*out>=next);
         if self.requests.len()>=512||!self.requests.insert((r.output_frame,r.composition_frame,r.clip_id.clone())){
@@ -267,10 +374,71 @@ impl Cache{
         }
         Ok(())
     }
+    /// Only called with a clip end derived by the immutable server snapshot.
+    /// Each HTTP response retains the same original source/index proof.
+    pub async fn stream_frame(&mut self,id:&str,source:&NativeSource,index:usize,end:usize,mut cancel:watch::Receiver<bool>)->Result<Bytes,String>{
+        if *cancel.borrow(){
+            if let Some(mut old)=self.stream.take(){old.stop().await?;}
+            return Err("Export cancelled".into())
+        }
+        if let Err(e)=source.check_identity(){
+            if let Some(mut old)=self.stream.take(){old.stop().await?;}
+            return Err(e)
+        }
+        if self.stream_disabled{return self.frame(id,source,index,cancel).await}
+        if self.asset==id&&index==self.first&&self.frames.len()==1{return Ok(self.frames[0].clone())}
+        let start=Instant::now();
+        let reuse=self.asset==id&&self.stream.as_ref().is_some_and(|s|index>=s.next&&index<=s.last&&index-s.next<=STREAM_MAX_SKIP);
+        if !reuse{
+            if let Some(mut old)=self.stream.take(){old.stop().await?;}
+            self.frames.clear();self.asset.clear();
+            let last=end.min(index.saturating_add(STREAM_MAX_FRAMES-1));
+            self.stream=Some(NativeStream::start(source,index,last).map_err(DecodeFailure::message)?);
+            eprintln!("Native original stream started: {} source frames",last-index+1);
+        }
+        self.frames.clear();
+        let result=tokio::select!{
+            biased;
+            _=cancel.wait_for(|x|*x)=>Err(DecodeFailure::Rejected("Export cancelled".into())),
+            r=timeout(BATCH_SOFT_BUDGET.saturating_sub(start.elapsed()),async{
+                let stream=self.stream.as_mut().ok_or("Missing native stream")?;
+                while stream.next<index{drop(stream.one(source).await?);}
+                let frame=stream.one(source).await?;
+                if stream.next>stream.last{stream.finish().await?;}
+                Ok::<Bytes,String>(frame)
+            })=>match r{Ok(v)=>v.map_err(DecodeFailure::Rejected),Err(_)=>Err(DecodeFailure::Timeout)}
+        };
+        let frame=match result{
+            Ok(v)=>{if self.stream.as_ref().is_some_and(|s|s.next>s.last){self.stream=None;}v}
+            Err(e)=>{
+                if let Some(mut stream)=self.stream.take(){stream.stop().await?;}
+                if !matches!(e,DecodeFailure::Timeout)||*cancel.borrow(){return Err(e.message())}
+                // Discard the partial stream. Try just the same requested
+                // original frame within the unchanged aggregate deadline.
+                self.stream_disabled=true;
+                let remaining=DECODE_BUDGET.saturating_sub(start.elapsed());
+                if remaining.is_zero(){return Err(DecodeFailure::Timeout.message())}
+                let one=source.decode_batch(index,1,remaining,cancel.clone()).await.map_err(DecodeFailure::message)?;
+                eprintln!("Native original stream recovered to exact compact batch path");
+                one.into_iter().next().ok_or("Missing native recovery frame")?
+            }
+        };
+        if let Err(e)=source.check_identity(){
+            if let Some(mut old)=self.stream.take(){old.stop().await?;}
+            return Err(e)
+        }
+        if *cancel.borrow()||frame.is_empty(){
+            if let Some(mut old)=self.stream.take(){old.stop().await?;}
+            return Err("Native stream cancelled or empty".into())
+        }
+        self.asset=id.to_owned();self.first=index;self.frames=vec![frame.clone()];Ok(frame)
+    }
     pub async fn frame(&mut self,id:&str,source:&NativeSource,index:usize,cancel:watch::Receiver<bool>)->Result<Bytes,String>{
         if *cancel.borrow(){return Err("Export cancelled".into())}
         source.check_identity()?;
         if self.asset==id&&index>=self.first{if let Some(b)=self.frames.get(index-self.first){return Ok(b.clone())}}
+        // Never retain a running stream when switching to batch decode.
+        if let Some(mut old)=self.stream.take(){old.stop().await?;}
         // Drop old batch before allocating bounded new output.
         self.frames.clear();self.asset.clear();
         let count=source.batch_count(index).min(self.adaptive_limit.unwrap_or(MAX_BATCH_FRAMES));
@@ -325,6 +493,24 @@ pub fn clip_for_frame<'a>(p:&'a Project,r:&FrameRequest)->Result<(&'a str,f64),S
         .ok_or("Native frame must belong to the active original media clip")?;
     Ok((&clip.asset_id,clip.source_in+t-clip.start))
 }
+/// Stream pilot is limited to long Reference Edit hard cuts with contiguous
+/// output and chronological, nonoverlapping intervals from one raw asset.
+pub fn stream_clip_end(p:&Project,r:&FrameRequest,source:&NativeSource,pts:&[f64])->Option<usize>{
+    let reference=p.reference_edit.as_ref()?;
+    let fps=p.fps as f64;
+    if (p.duration*fps).round()<600.||r.output_frame!=r.composition_frame||
+        p.clips.iter().any(|c|c.track=="Scenes"&&c.transition.kind!=TransitionKind::Cut){return None}
+    let mut clips=p.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
+    clips.sort_by(|a,b|a.start.total_cmp(&b.start));
+    let exact=|t:f64|(t*fps-(t*fps).round()).abs()<1e-4;
+    if clips.is_empty()||clips.iter().any(|c|c.asset_id!=reference.raw_asset_id||!exact(c.start)||!exact(c.duration)||!exact(c.source_in)||c.duration*fps<1.||c.source_in<0.)
+        ||clips[0].start.abs()>1e-7||((clips.last()?.start+clips.last()?.duration)*fps-(p.duration*fps).round()).abs()>1e-4
+        ||clips.windows(2).any(|w|(w[0].start+w[0].duration-w[1].start).abs()>1e-7||w[0].source_in+w[0].duration>w[1].source_in+1e-7){return None}
+    let c=clips.iter().find(|c|c.id==r.clip_id)?;
+    let last_output=(c.start*fps).round()+(c.duration*fps).round()-1.;
+    let last_time=c.source_in+last_output/fps-c.start;
+    source.expected_index(last_time,pts)
+}
 pub struct Context{
     pub project_id:String,
     pub project:Project,
@@ -375,6 +561,13 @@ mod tests{
         let mut c=Cache::default();let r=FrameRequest{output_frame:0,composition_frame:0,clip_id:"clip".into(),expected_index:0};
         assert!(c.reserve_request(&r,0).is_ok());assert!(c.reserve_request(&r,0).is_err());
         let r2=FrameRequest{output_frame:1,..r};assert!(c.reserve_request(&r2,1).is_ok());assert_eq!(c.requests.len(),1);
+    }
+    #[test]
+    fn native_stream_tail_rejects_extra_or_invalid_diagnostics(){
+        assert!(verify_stream_tail(b"[out#0/image2pipe] normal completion\n").is_ok());
+        assert!(verify_stream_tail(b"[Parsed_showinfo_1] n: 128 pts: 5120 pts_time:5.12\n").is_err());
+        assert!(verify_stream_tail(b"[Parsed_showinfo_1] config in time_base: 1/1000\n").is_err());
+        assert!(verify_stream_tail(&[0xff]).is_err());
     }
     #[test]
     fn exact_seek_floor_preserves_noninteger_stream_pts(){
@@ -436,10 +629,38 @@ mod tests{
             assert_eq!(result.stdout.len(),s.info.width as usize*s.info.height as usize*3);
             assert_eq!(decoded.stdout,result.stdout,"exact independent original RGB at frame {idx}");
         }
+        // Exact streaming path must cross multiple old batch boundaries,
+        // repeat an already verified frame, skip a presentation, and reap.
+        let mut stream_cache=Cache::default();
+        for idx in [175,176,176,178,179,180,181,182,183,184,185,186,187,188,189,190]{
+            let streamed=stream_cache.stream_frame(id,s,idx,190,rx.clone()).await.unwrap();
+            assert_eq!(stream_cache.frames.len(),1);
+            if [175,176,190].contains(&idx){
+                let png=root.join(format!("streamed-{idx}.png"));fs::write(&png,streamed.as_ref()).unwrap();
+                let actual=Command::new("ffmpeg").args(["-v","error","-i"]).arg(&png)
+                    .args(["-frames:v","1","-pix_fmt","rgb24","-threads","1","-f","rawvideo","pipe:1"]).output().await.unwrap();
+                let truth=Command::new("ffmpeg").args(["-v","error","-threads","1","-i"]).arg(&source)
+                    .args(["-map","0:V:0","-an","-vf",&format!("select='eq(n,{idx})'"),"-frames:v","1","-fps_mode","passthrough","-pix_fmt","rgb24","-threads","1","-f","rawvideo","pipe:1"]).output().await.unwrap();
+                assert!(actual.status.success()&&truth.status.success());
+                assert_eq!(actual.stdout,truth.stdout,"streamed original RGB at {idx}");
+            }
+        }
+        assert!(stream_cache.stream.is_none());assert!(!stream_cache.stream_disabled);
+        stream_cache.stream_frame(id,s,191,220,rx.clone()).await.unwrap();
+        assert!(stream_cache.stream.is_some());
         cancel.send_replace(true);assert!(cache.frame(id,s,175,rx.clone()).await.is_err());
+        assert!(stream_cache.stream_frame(id,s,191,220,rx.clone()).await.is_err());
+        assert!(stream_cache.stream.is_none(),"active cancelled stream is reaped");
         cancel.send_replace(false);
+        stream_cache.stream_frame(id,s,192,220,rx.clone()).await.unwrap();
+        // Reopen a genuinely active stream before mutating the private copy.
+        assert!(stream_cache.stream.is_some());
         use std::io::Write;
         fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"changed").unwrap();
+        assert!(stream_cache.stream_frame(id,s,193,220,rx.clone()).await.is_err());
+        assert!(stream_cache.stream.is_none(),"active mutated stream is reaped");
+        stream_cache.clear().await;
+        println!("Verified sequential original stream, repeat, skip, exact RGB, bounded cache, active cancellation and mutation teardown");
         assert!(cache.frame(id,s,175,rx).await.is_err(),"cached native frame cannot bypass source identity check");
         println!("Verified native original batch frames 175–176, independent exact RGB, cancel and cached mutation refusal");
     }

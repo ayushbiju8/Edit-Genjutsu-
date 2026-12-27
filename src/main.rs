@@ -3378,7 +3378,9 @@ async fn original_frame(State(a):State<App>,Path(id):Path<String>,headers:Header
     // must not authorize a stale request), and before serving original pixels.
     {let i=a.inner.lock().await;validate_original_job(&i,&headers,&id,&r)?;}
     cache.reserve_request(&r,exp.ack_cursor.load(Ordering::SeqCst) as u32).map_err(err)?;
-    let bytes=cache.frame(asset_id,source,index,exp.cancel.subscribe()).await.map_err(err)?;
+    let bytes=if let Some(end)=native_original::stream_clip_end(&exp.original.project,&r,source,&timing.pts){
+        cache.stream_frame(asset_id,source,index,end,exp.cancel.subscribe()).await.map_err(err)?
+    }else{cache.frame(asset_id,source,index,exp.cancel.subscribe()).await.map_err(err)?};
     {let i=a.inner.lock().await;validate_original_job(&i,&headers,&id,&r)?;}
     let mut response=Response::new(Body::from(Bytes::from_owner(native_original::ResponseBytes{bytes,_permit:permit})));
     let h=response.headers_mut();
@@ -3420,7 +3422,7 @@ async fn frame(
         // A partial write cannot be retried safely; abort the whole stream.
         exp.cancel.send_replace(true);
         encoder.stop().await;
-        exp.original.cache.lock().await.clear();
+        exp.original.cache.lock().await.clear().await;
         let _ = std::fs::remove_dir_all(a.root.join("frames").join(&id));
         if let Some(job) = a.inner.lock().await.exports.get_mut(&id) {
             job.status = "failed".into();
@@ -3447,7 +3449,7 @@ async fn abort_export(State(a): State<App>, Path(id): Path<String>) -> Api<Value
     };
     let mut encoder = exp.encoder.lock().await;
     encoder.stop().await;
-    exp.original.cache.lock().await.clear();
+    exp.original.cache.lock().await.clear().await;
     let _ = std::fs::remove_dir_all(a.root.join("frames").join(&id));
     let mut i = a.inner.lock().await;
     if let Some(job) = i.exports.get_mut(&id) {
@@ -3476,7 +3478,7 @@ async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
         }
         job.status = "encoding".into();
     }
-    exp.original.cache.lock().await.clear();
+    exp.original.cache.lock().await.clear().await;
     // EOF completes image2pipe. The encoder has already processed frames during capture.
     encoder.stdin.take();
     let mut rx = exp.cancel.subscribe();
