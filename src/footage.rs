@@ -166,6 +166,79 @@ fn frame_quality(frame:&[u8])->f64{
     let detail=0.65*((grad-0.003)/0.045).clamp(0.,1.)+0.35*((std-0.01)/0.12).clamp(0.,1.);
     light*(0.25+0.75*detail)
 }
+/// Conservative grayscale evidence for a sparse, two-band static opening
+/// card. This is NOT OCR or a generic darkness/scene classifier.
+fn sparse_title_card(frame:&[u8])->bool{
+    if frame.len()!=PIXELS{return false}
+    let mut dark=0usize;let mut bright=0usize;let mut rows=[0usize;SIDE];
+    let(mut xmin,mut ymin,mut xmax,mut ymax)=(SIDE,SIDE,0usize,0usize);
+    for (i,&v) in frame.iter().enumerate(){
+        if v<=12{dark+=1;}
+        if v>=60{
+            bright+=1;let x=i%SIDE;let y=i/SIDE;
+            rows[y]+=1;xmin=xmin.min(x);xmax=xmax.max(x);ymin=ymin.min(y);ymax=ymax.max(y);
+        }
+    }
+    let n=PIXELS as f64;
+    if (dark as f64)/n<0.95||!(0.003..=0.06).contains(&(bright as f64/n))
+        ||xmin<SIDE/8||xmax>=SIDE-SIDE/8||ymin<SIDE/5||ymax>=SIDE-SIDE/5
+        ||xmax-xmin+1<8||ymax-ymin+1>24{return false}
+    // Distinct horizontal rows of mostly central bright glyph-like pixels.
+    // A single small central light, moving darkness or full-frame fade is
+    // not enough. Require two runs separated by >=2 mostly-dark rows.
+    let mut bands=Vec::new();let mut y=0;
+    while y<SIDE{
+        if rows[y]<2{y+=1;continue}
+        let start=y;while y<SIDE&&rows[y]>=2{y+=1}
+        if y-start>=2{
+            let mut columns=[false;SIDE];let mut points=0usize;
+            for row in start..y{for x in 0..SIDE{if frame[row*SIDE+x]>=60{columns[x]=true;points+=1;}}}
+            if points>=10&&columns.iter().filter(|&&x|x).count()>=8{bands.push((start,y));}
+        }
+    }
+    bands.windows(2).any(|w|w[1].0>=w[0].1+2)
+}
+fn static_same_title(a:&[u8],b:&[u8])->bool{
+    if a.len()!=PIXELS||b.len()!=PIXELS{return false}
+    let (diff,masks)=a.iter().zip(b).fold((0u64,0usize),|(sum,mask),(&x,&y)|(sum+x.abs_diff(y)as u64,mask+usize::from((x>=60)!=(y>=60))));
+    diff as f64/(PIXELS as f64*255.)<=0.003 && masks as f64/PIXELS as f64<=0.002
+}
+fn keep_reference_opening(brief:&str)->bool{
+    let lower=brief.to_lowercase();
+    ["keep intro","keep the intro","keep opening","keep the opening","preserve intro","preserve the intro",
+     "keep title","keep the title","preserve title","preserve the title","keep credits","keep the credits",
+     "preserve credits","preserve the credits","keep all footage","uncut","full length","full-length","no cuts","entire video"]
+        .iter().any(|phrase|lower.contains(phrase))
+}
+fn opening_trim_allowed(brief:Option<&str>,has_audio:bool,reference:bool,protected:&[(u32,u32,f64)],trim:u32)->bool{
+    reference&&!has_audio&&brief.is_some_and(|b|!keep_reference_opening(b))
+        &&!protected.iter().any(|&(lo,hi,_)|hi>0&&lo<trim)
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct IntroTrim{skip_samples:usize,card_end_frame:u32,trim_frames:u32}
+fn reference_title_prefix(pixels:&[u8],quality:&[f64],duration:f64,source:u32,target:u32,fps:u32)->Option<IntroTrim>{
+    if !duration.is_finite()||duration<=0.||source==0||target==0||source<target||fps==0||pixels.len()%PIXELS!=0{return None}
+    let frames=pixels.chunks_exact(PIXELS).collect::<Vec<_>>();
+    let n=frames.len();if n<5||quality.len()!=n{return None}
+    let rate=(MAX_SAMPLES as f64/duration).min(2.).max(1./duration);
+    if rate<1.||!sparse_title_card(frames[0]){return None}
+    let count=frames.iter().take_while(|f|sparse_title_card(f)&&static_same_title(frames[0],f)).count();
+    let secs=count as f64/rate;
+    if count<3||secs<1.5||secs>8.||secs>duration*0.25||count+2>=n{return None}
+    // Abruptly exit to two confident normal content samples. Reject fades,
+    // moving low-light imagery and an unresolved all-title/black source.
+    for k in count..count+2{
+        let mean=frames[k].iter().map(|&v|v as f64).sum::<f64>()/(PIXELS as f64*255.);
+        if mean<=0.12||quality[k]<=0.25||!quality[k].is_finite(){return None}
+    }
+    // Round conservatively against both sample-count and nominal rate;
+    // retain one confirmed content sample of margin beyond the title.
+    let to_frame=|k:usize|((k as f64*source as f64/n as f64).max(k as f64*fps as f64/rate)).ceil()as u32;
+    let card_end_frame=to_frame(count);
+    let skip_samples=count+1;let trim_frames=to_frame(skip_samples);
+    if trim_frames<=card_end_frame||trim_frames>source-target{return None}
+    Some(IntroTrim{skip_samples,card_end_frame,trim_frames})
+}
 fn energy(audio:&[u8],n:usize,duration:f64)->Vec<f64>{
     // Coarse RMS against timeline-normalized samples; missing/short audio is
     // neutral instead of stretching audio to match the video or inventing data.
@@ -421,7 +494,7 @@ pub async fn analyze_with_style(root:&Path,asset:&Asset,fps:u32,requested_frames
 /// Counts compare against the unchanged native cadence result; these are
 /// measured proximity hints, not beat detection or a guarantee of musicality.
 #[derive(Clone,Debug,Default,PartialEq,Eq)]
-pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>}
+pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct CadenceFidelityReport{
     pub preferred_shots:usize,pub canonical_shots:usize,pub selected_shots:usize,
@@ -578,7 +651,7 @@ fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
     };
     if baseline.len()<2{return (baseline,RhythmReport::default());}
     let before=rhythm_matches(&baseline,bonuses);
-    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None};
+    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0};
     // The canonical cadence may merge touching nominal windows. Searching
     // those nominal lengths could unmerge them, only to fail the real-shot
     // guard. Reoptimize the real canonical lengths, with no touching starts,
@@ -633,7 +706,35 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
     let bonuses=if cadence.is_some_and(|c|c.confidence>=REFERENCE_MIN_CONFIDENCE){
         raw_rhythm(&audio,duration,source_frames,fps,rhythm_strength)
     }else{None};
-    let (shots,rhythm_report)=choose_rhythm_plan(&values,source_frames,target,fps,&protected,&quality,&motion,cadence,bonuses.as_deref());
+    let (mut shots,mut rhythm_report)=choose_rhythm_plan(&values,source_frames,target,fps,&protected,&quality,&motion,cadence,bonuses.as_deref());
+    // Do not disturb an accepted plan that already avoids the title. Only
+    // silent Reference Edit can adopt this bounded alternate, never ordinary
+    // Highlights, protected semantics, or explicit opening-preservation.
+    if opening_trim_allowed(brief,has_audio,cadence.is_some(),&[],0){
+        if let Some(trim)=reference_title_prefix(&pixels,&quality,duration,source_frames,target,fps){
+            let skip=trim.skip_samples;
+            if values.len()==quality.len()&&motion.len()+1==quality.len()&&skip<values.len()
+                &&shots.iter().any(|s|s.source_in_frames<trim.card_end_frame)
+                &&opening_trim_allowed(brief,has_audio,true,&protected,trim.trim_frames){
+                let available=source_frames-trim.trim_frames;
+                let shifted=protected.iter().filter(|&&(lo,hi,_)|hi>lo&&hi>trim.trim_frames)
+                    .map(|&(lo,hi,c)|(lo.saturating_sub(trim.trim_frames),hi-trim.trim_frames,c)).collect::<Vec<_>>();
+                let(mut alternate,mut candidate_report)=choose_rhythm_plan(&values[skip..],available,target,fps,&shifted,&quality[skip..],&motion[skip..],cadence,None);
+                if alternate.iter().all(|s|s.frames>0&&s.source_in_frames<=available&&s.frames<=available-s.source_in_frames)
+                    &&alternate.iter().map(|s|s.frames).sum::<u32>()==target
+                    &&alternate.windows(2).all(|w|w[0].source_in_frames+w[0].frames<=w[1].source_in_frames){
+                    for s in &mut alternate{
+                        s.source_in_frames+=trim.trim_frames;
+                        s.score=window_score(&values,source_frames,s.source_in_frames,s.frames);
+                    }
+                    if average_quality(&alternate,target)+0.025>=average_quality(&shots,target){
+                        candidate_report.opening_trim_frames=trim.trim_frames;
+                        shots=alternate;rhythm_report=candidate_report;
+                    }
+                }
+            }
+        }
+    }
     stopped(cancel)?;
     Ok((FootagePlan{shots,source_frames,sample_count:values.len(),has_audio,duration_frames:target,display_aspect,landscape:display_aspect>1.},report,rhythm_report))
 }
@@ -657,6 +758,49 @@ mod tests {
         assert_eq!(near[0].frames,1080);
         let (full,_)=choose_rhythm_plan(&values,source,source,fps,&[],&quality,&[],Some(c),None);
         assert_eq!(full.len(),1);assert_eq!(full[0].source_in_frames,0);assert_eq!(full[0].frames,source);
+    }
+    fn title_frame()->Vec<u8>{
+        let mut d=vec![0u8;PIXELS];
+        for y in [29,30,31,37,38,39]{for x in 24..39{if x%3!=2{d[y*SIDE+x]=160;}}}
+        d
+    }
+    fn title_fixture()->Vec<u8>{
+        let mut p=Vec::new();let title=title_frame();
+        for _ in 0..10{p.extend_from_slice(&title)}
+        for n in 0..64{for i in 0..PIXELS{p.push(80+((i*31+n*17)%120)as u8)}}
+        p
+    }
+    #[test]
+    fn conservative_title_prefix_requires_static_central_bands_and_real_exit(){
+        let p=title_fixture();let (_,q,_)=signal_analysis(&p,&[],36.88);
+        let t=reference_title_prefix(&p,&q,36.88,1106,900,30).unwrap();
+        assert_eq!(t.skip_samples,11);assert_eq!(t.card_end_frame,150);assert_eq!(t.trim_frames,165);
+        assert!(reference_title_prefix(&p,&q,36.88,1106,1000,30).is_none());
+        let mut dark=vec![0u8;PIXELS];for y in 28..34{for x in 28..34{dark[y*SIDE+x]=190;}}
+        assert!(!sparse_title_card(&dark));assert!(!sparse_title_card(&vec![0;PIXELS]));
+        assert!(!sparse_title_card(&vec![18;PIXELS]));
+        let mut off=title_frame();for i in 0..SIDE{off[i]=120;}assert!(!sparse_title_card(&off));
+        let mut moving=p.clone();moving[PIXELS..2*PIXELS].copy_from_slice(&title_frame().iter().cycle().skip(5).take(PIXELS).copied().collect::<Vec<_>>());
+        let (_,q,_)=signal_analysis(&moving,&[],36.88);assert!(reference_title_prefix(&moving,&q,36.88,1106,900,30).is_none());
+        let mut fade=p.clone();fade[10*PIXELS..11*PIXELS].fill(15);
+        let (_,q,_)=signal_analysis(&fade,&[],36.88);assert!(reference_title_prefix(&fade,&q,36.88,1106,900,30).is_none());
+        assert!(keep_reference_opening("Keep the intro and titles"));assert!(keep_reference_opening("uncut"));assert!(!keep_reference_opening("Fast coastal edit"));
+        assert!(opening_trim_allowed(Some("Fast coastal edit"),false,true,&[(220,250,0.9)],165));
+        assert!(!opening_trim_allowed(Some("Fast coastal edit"),false,true,&[(100,190,0.9)],165));
+        assert!(!opening_trim_allowed(Some("Fast coastal edit"),true,true,&[],165));
+        assert!(!opening_trim_allowed(Some("Fast coastal edit"),false,false,&[],165));
+        assert!(!opening_trim_allowed(Some("Keep the intro"),false,true,&[],165));
+    }
+    #[tokio::test]
+    #[ignore="requires verified real coastal raw with opening card"]
+    async fn actual_coastal_opening_card_detection(){
+        let raw=std::path::PathBuf::from(std::env::var("EG_REAL_NATIVE_ORIGINAL_RAW").expect("verified raw"));
+        let cancel=AtomicBool::new(false);
+        let pixels=video_samples(&raw,36.88,&cancel).await.unwrap();
+        let (_,q,_)=signal_analysis(&pixels,&[],36.88);
+        let t=reference_title_prefix(&pixels,&q,36.88,1106,900,30).unwrap();
+        assert_eq!(t.card_end_frame,150);assert_eq!(t.trim_frames,165);
+        println!("Verified high-confidence static raw opening, card end {}, safe source start {}",t.card_end_frame,t.trim_frames);
     }
     #[test]
     fn exact_lengths_bounds_and_temporal_coverage(){

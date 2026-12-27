@@ -1962,6 +1962,9 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     }else if plan.duration_frames>plan.source_frames.saturating_mul(3).saturating_div(4){
         job_event(a,"Director","planning","Honoring the selected duration; limited unused original footage may require fewer genuine cuts than the reference.").await;
     }
+    if rhythm.opening_trim_frames>0{
+        job_event(a,"Cut","planning",&format!("Omitted {:.2}s of a high-confidence static sparse raw opening card while retaining the selected duration.",rhythm.opening_trim_frames as f64/fps as f64)).await;
+    }
     if let Some(c)=&rhythm.cadence_fidelity{
         job_event(a,"Cut","planning",&format!("Reference cadence preferred {} shots; canonical {}, selected {}. {}.",c.preferred_shots,c.canonical_shots,c.selected_shots,c.reason)).await;
     }
