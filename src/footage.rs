@@ -564,8 +564,14 @@ fn boundary_stats(shots:&[Shot],quality:&[f64],motion:&[crate::shot_quality::Mot
     }
     (sum/count.max(1)as f64,maximum)
 }
-fn cadence_quality_rejection(baseline:&[Shot],candidate:&[Shot],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],protected:&[(u32,u32,f64)],source:u32,target:u32)->Option<&'static str>{
-    if average_quality(candidate,target)+0.02<average_quality(baseline,target){return Some("alternate salience loss");}
+fn cadence_quality_rejection_with_tradeoff(baseline:&[Shot],candidate:&[Shot],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],protected:&[(u32,u32,f64)],source:u32,target:u32,style_tradeoff:bool)->Option<&'static str>{
+    let old=average_quality(baseline,target);let new=average_quality(candidate,target);
+    // In explicit fast short-form mode only, a modest bounded difference
+    // in sparse visual salience may be traded for genuine rhythm. Keep the
+    // absolute shot quality, low-signal coverage, semantic and boundary
+    // guards exactly the same. Never insert artificial cuts.
+    let tolerance=if style_tradeoff{0.08_f64.min(old*0.20)}else{0.02};
+    if new+tolerance<old{return Some("alternate salience loss");}
     if candidate.iter().any(|s|s.score<0.22){return Some("alternate contains a low-salience shot");}
     if low_quality_fraction(candidate,quality,source,target)>low_quality_fraction(baseline,quality,source,target)+0.03{return Some("alternate contains more low-quality source samples");}
     let edges=|s:&Shot|[s.source_in_frames,s.source_in_frames+s.frames];
@@ -580,6 +586,10 @@ fn cadence_quality_rejection(baseline:&[Shot],candidate:&[Shot],quality:&[f64],m
     let (new_mean,new_max)=boundary_stats(candidate,quality,motion,source);
     if new_mean>old_mean+0.025||new_max>old_max+0.04{return Some("alternate introduces weaker sampled boundaries");}
     None
+}
+#[cfg(test)]
+fn cadence_quality_rejection(baseline:&[Shot],candidate:&[Shot],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],protected:&[(u32,u32,f64)],source:u32,target:u32)->Option<&'static str>{
+    cadence_quality_rejection_with_tradeoff(baseline,candidate,quality,motion,protected,source,target,false)
 }
 fn choose_cadence_fidelity(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cadence:Option<ReferenceCadence>,baseline:Vec<Shot>)->(Vec<Shot>,Option<CadenceFidelityReport>){
     let Some(c)=cadence.filter(|c|c.confidence>=0.75)else{return(baseline,None)};
@@ -600,10 +610,18 @@ fn choose_fixed_cadence(values:&[f64],source:u32,target:u32,fps:u32,protected:&[
         ||!candidate.windows(2).all(|w|w[0].source_in_frames+w[0].frames+min_gap<=w[1].source_in_frames){
         report.reason="no valid strictly separated source plan";return(baseline,Some(report));
     }
-    if let Some(reason)=cadence_quality_rejection(&baseline,&candidate,quality,motion,protected,source,target){
+    let old_error=(median_shot_seconds(&baseline,fps)-c.target_seconds).abs();
+    let new_error=(median_shot_seconds(&candidate,fps)-c.target_seconds).abs();
+    let tradeoff=c.hook_priority&&c.confidence>=0.75&&c.target_seconds<=1.30
+        &&candidate.len()>=baseline.len()+2&&new_error+0.15<=old_error;
+    let old_score=average_quality(&baseline,target);let new_score=average_quality(&candidate,target);
+    eprintln!("Reference cadence candidate: {} -> {} shots, salience {:.4} -> {:.4}, bounded tradeoff {}",baseline.len(),candidate.len(),old_score,new_score,tradeoff);
+    if let Some(reason)=cadence_quality_rejection_with_tradeoff(&baseline,&candidate,quality,motion,protected,source,target,tradeoff){
         report.reason=reason;return(baseline,Some(report));
     }
-    report.applied=true;report.selected_shots=candidate.len();report.reason="quality-gated genuine source cuts";(candidate,Some(report))
+    report.applied=true;report.selected_shots=candidate.len();
+    report.reason=if tradeoff&&new_score+0.02<old_score{"explicit short-form pace within bounded measured salience tradeoff"}else{"quality-gated genuine source cuts"};
+    (candidate,Some(report))
 }
 fn median_shot_seconds(shots:&[Shot],fps:u32)->f64{
     let mut d=shots.iter().map(|s|s.frames).collect::<Vec<_>>();d.sort_unstable();
@@ -637,7 +655,7 @@ fn choose_fast_cadence(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(
             let old_mean_error=(duration/baseline.len()as f64-fast_target).abs();
             let new_mean_error=(duration/candidate.len()as f64-fast_target).abs();
             if new_error+0.10<=old_error&&new_mean_error<old_mean_error{
-                r.reason="corroborated fast cadence; source quality retained";
+                if r.reason!="explicit short-form pace within bounded measured salience tradeoff"{r.reason="corroborated fast cadence; source quality retained";}
                 return(candidate,Some(r));
             }
             r.applied=false;r.selected_shots=baseline.len();r.reason="alternate does not materially improve cadence";
@@ -785,6 +803,34 @@ mod tests {
         for _ in 0..10{p.extend_from_slice(&title)}
         for n in 0..64{for i in 0..PIXELS{p.push(80+((i*31+n*17)%120)as u8)}}
         p
+    }
+    #[tokio::test]
+    #[ignore="requires verified CC0 ice action excerpt and actual measured portrait profile"]
+    async fn actual_shortform_cadence_quality_candidate(){
+        let path=PathBuf::from(std::env::var("EG_CREATIVE_QA_RAW").unwrap());
+        let profile_path=PathBuf::from(std::env::var("EG_CREATIVE_QA_PROFILE").unwrap());
+        let profile:crate::reference_style::ReferenceStyle=serde_json::from_slice(&std::fs::read(profile_path).unwrap()).unwrap();
+        let cancel=AtomicBool::new(false);let info=metadata(&path,&cancel).await.unwrap();let duration=crate::proxy::video_duration(&info).unwrap();
+        let pixels=video_samples(&path,duration,&cancel).await.unwrap();let (values,quality,motion)=signal_analysis(&pixels,&[],duration);
+        let source=(duration*30.+1e-6).floor()as u32;let target=450;
+        let c=ReferenceCadence{target_seconds:profile.target_shot_seconds().unwrap(),confidence:profile.cadence.confidence,
+            tempo_fractions:profile.cadence.duration_fractions,fast_abrupt_target:crate::reference_edit::corroborated_fast_cadence(&profile),hook_priority:true};
+        let (candidate,report)=choose_rhythm_plan(&values,source,target,30,&[],&quality,&motion,Some(c),None);
+        println!("CREATIVE PLAN {} shots, median {}, longest {} frames, {:?}, reports {:?} {:?}",candidate.len(),median_shot_seconds(&candidate,30),candidate.iter().map(|s|s.frames).max().unwrap(),candidate.iter().map(|x|(x.source_in_frames,x.frames,x.score)).collect::<Vec<_>>(),report.cadence_fidelity,report.fast_cadence_fidelity);
+        assert_eq!(candidate.iter().map(|s|s.frames).sum::<u32>(),450);
+        assert!(candidate.len()>=10&&median_shot_seconds(&candidate,30)<=1.5&&candidate.iter().all(|s|s.frames<=90),"creative pace gate");
+    }
+    #[test]
+    fn explicit_shortform_tradeoff_never_admits_low_quality_or_protected_loss(){
+        let old=vec![Shot{source_in_frames:0,frames:60,score:0.60},Shot{source_in_frames:90,frames:60,score:0.60}];
+        let new=vec![Shot{source_in_frames:0,frames:30,score:0.55},Shot{source_in_frames:45,frames:30,score:0.55},
+            Shot{source_in_frames:90,frames:30,score:0.55},Shot{source_in_frames:135,frames:30,score:0.55}];
+        let quality=vec![0.9;60];let motion=vec![crate::shot_quality::MotionMetrics::default();59];
+        assert_eq!(cadence_quality_rejection_with_tradeoff(&old,&new,&quality,&motion,&[],180,120,false),Some("alternate salience loss"));
+        assert!(cadence_quality_rejection_with_tradeoff(&old,&new,&quality,&motion,&[],180,120,true).is_none());
+        assert!(cadence_quality_rejection_with_tradeoff(&old,&new,&quality,&motion,&[(0,60,0.95)],180,120,true).is_some());
+        let mut bad=new.clone();bad[0].score=0.15;assert!(cadence_quality_rejection_with_tradeoff(&old,&bad,&quality,&motion,&[],180,120,true).is_some());
+        let mut poor=quality.clone();poor[15..25].fill(0.1);assert!(cadence_quality_rejection_with_tradeoff(&old,&new,&poor,&motion,&[],180,120,true).is_some());
     }
     #[test]
     fn conservative_title_prefix_requires_static_central_bands_and_real_exit(){
