@@ -138,7 +138,9 @@ impl NativeSource{
         cmd.args(["-hide_banner","-nostdin","-v","info","-protocol_whitelist","fd","-f","matroska","-threads","2",
             "-ss",&format!("{seek:.9}"),"-copyts","-fd","0","-i","fd:","-map","0:V:0","-an","-sn","-dn",
             "-vf",&filter,"-frames:v",&n.to_string(),"-fps_mode","passthrough","-pix_fmt","rgb24","-threads","2",
-            "-c:v","png","-f","image2pipe","pipe:1"])
+            // Faster DEFLATE is still lossless RGB8. Keep the exact PTS,
+            // dimension, frame-count and byte-limit checks unchanged.
+            "-c:v","png","-compression_level","1","-f","image2pipe","pipe:1"])
             .stdin(Stdio::from(file)).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         let mut child=cmd.spawn().map_err(|_|"Could not start native original decoder")?;
         let stdout=child.stdout.take().ok_or("Native decoder stdout unavailable")?;
@@ -340,14 +342,22 @@ mod tests{
         assert!(!f.is_empty()&&!g.is_empty()&&f!=g);
         assert_eq!(cache.first,175);assert!(cache.frames.len()>1);
         for (idx,actual) in [(175,&f),(176,&g)]{
-            let result=Command::new("ffmpeg").args(["-v","error","-threads","1","-i"]).arg(&source).args(["-map","0:V:0","-an","-vf",&format!("select='eq(n,{idx})'"),"-frames:v","1","-fps_mode","passthrough","-pix_fmt","rgb24","-threads","2","-c:v","png","-f","image2pipe","pipe:1"]).output().await.unwrap();
-            assert!(result.status.success());assert_eq!(actual.as_ref(),result.stdout.as_slice(),"exact independent original PNG at frame {idx}");
+            // Verify the *decoded pixels*, not the PNG representation:
+            // lower compression changes bytes but must not change the RGB.
+            let png=root.join(format!("verified-{idx}.png"));
+            fs::write(&png,actual.as_ref()).unwrap();
+            let decoded=Command::new("ffmpeg").args(["-v","error","-i"]).arg(&png)
+                .args(["-frames:v","1","-pix_fmt","rgb24","-threads","1","-f","rawvideo","pipe:1"]).output().await.unwrap();
+            let result=Command::new("ffmpeg").args(["-v","error","-threads","1","-i"]).arg(&source).args(["-map","0:V:0","-an","-vf",&format!("select='eq(n,{idx})'"),"-frames:v","1","-fps_mode","passthrough","-pix_fmt","rgb24","-threads","1","-f","rawvideo","pipe:1"]).output().await.unwrap();
+            assert!(decoded.status.success()&&result.status.success());
+            assert_eq!(result.stdout.len(),s.info.width as usize*s.info.height as usize*3);
+            assert_eq!(decoded.stdout,result.stdout,"exact independent original RGB at frame {idx}");
         }
         cancel.send_replace(true);assert!(cache.frame(id,s,175,rx.clone()).await.is_err());
         cancel.send_replace(false);
         use std::io::Write;
         fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"changed").unwrap();
         assert!(cache.frame(id,s,175,rx).await.is_err(),"cached native frame cannot bypass source identity check");
-        println!("Verified native original batch frames 175–176, independent exact PNG, cancel and cached mutation refusal");
+        println!("Verified native original batch frames 175–176, independent exact RGB, cancel and cached mutation refusal");
     }
 }
