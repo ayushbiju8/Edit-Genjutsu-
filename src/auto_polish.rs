@@ -275,7 +275,7 @@ mod tests {
                 url:format!("/media/{id}.mp4"),duration:12.,source:None,voiceover:None,efhub_capture:None });
         }
         p.reference_edit=Some(crate::reference_edit::ReferenceEditSnapshot {
-            reference_asset_id:"a".repeat(32),raw_asset_id:"b".repeat(32),profile,preserve_original_audio:false,
+            reference_asset_id:"a".repeat(32),raw_asset_id:"b".repeat(32),profile,preserve_original_audio:false,montage_reordered:false,
         });
         p.validate().unwrap();
         assert!(eligible(&p,1).is_some());

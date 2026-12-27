@@ -22,6 +22,9 @@ pub fn hook_text(explicit:Option<&str>,brief:&str)->Option<String>{
     })?;
     let normalized=text.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.is_empty()||normalized.chars().count()>48||normalized.chars().any(char::is_control){return None}
+    if explicit.is_none()&&normalized.to_ascii_lowercase().split_whitespace().any(|w|w=="climbing"){
+        return Some("WOULD YOU CLIMB THIS?".into());
+    }
     let upper=normalized.to_uppercase();(upper.chars().count()<=48).then_some(upper)
 }
 pub fn sound_enabled(brief:&str)->bool{
@@ -52,27 +55,96 @@ fn samples()->Vec<i16>{
     }
     out
 }
-fn wav_bytes()->Vec<u8>{
-    let data=samples();let n=(data.len()*2)as u32;let mut out=Vec::with_capacity(n as usize+44);
+fn wav_bytes(duration:f64)->Vec<u8>{
+    let mut data=samples();data.resize(RATE as usize,0);
+    let count=(duration*RATE as f64).round()as usize;
+    let mut seed=0x9a11e723u32;let(mut low,mut mid)=(0.,0.);
+    for i in 0..count{
+        let t=i as f64/RATE as f64;let n=noise(&mut seed);
+        low=0.993*low+0.007*n;mid=0.94*mid+0.06*n;
+        let envelope=(t/0.24).clamp(0.,1.)*((duration-t)/0.4).clamp(0.,1.)*(0.8+0.2*(t*1.31).sin());
+        let v=(3.8*low+0.35*mid+0.025*n)*envelope;
+        data.push((v.clamp(-0.5,0.5)*32767.)as i16);
+    }
+    let n=(data.len()*2)as u32;let mut out=Vec::with_capacity(n as usize+44);
     out.extend(b"RIFF");out.extend((36+n).to_le_bytes());out.extend(b"WAVEfmt ");out.extend(16u32.to_le_bytes());
     out.extend(1u16.to_le_bytes());out.extend(1u16.to_le_bytes());out.extend(RATE.to_le_bytes());out.extend((RATE*2).to_le_bytes());out.extend(2u16.to_le_bytes());out.extend(16u16.to_le_bytes());
     out.extend(b"data");out.extend(n.to_le_bytes());for s in data{out.extend(s.to_le_bytes())}out
 }
-pub fn create_audio(root:&Path)->Result<Asset,String>{
+pub fn create_audio(root:&Path,duration:f64)->Result<Asset,String>{
+    if !duration.is_finite()||!(1.0..=60.0).contains(&duration){return Err("Invalid original soundscape duration".into())}
     let media=root.join("media");
     let m=fs::symlink_metadata(&media).map_err(|_|"Media directory unavailable")?;
     if !m.file_type().is_dir()||m.file_type().is_symlink()||media.canonicalize().ok().as_ref().and_then(|p|p.parent())!=root.canonicalize().ok().as_deref(){return Err("Invalid local media directory".into())}
     let id=Uuid::new_v4().simple().to_string();
     let path=media.join(format!("{id}.wav"));
     let mut f=OpenOptions::new().write(true).create_new(true).open(&path).map_err(|_|"Could not create original accents")?;
-    if f.write_all(&wav_bytes()).is_err(){drop(f);let _=fs::remove_file(&path);return Err("Could not write original accents".into())}
-    Ok(Asset{id:id.clone(),name:"Original short-form accents (local)".into(),kind:"audio".into(),url:format!("/media/{id}.wav"),duration:TOTAL as f64/RATE as f64,source:None,voiceover:None,efhub_capture:None})
+    if f.write_all(&wav_bytes(duration)).is_err(){drop(f);let _=fs::remove_file(&path);return Err("Could not write original accents".into())}
+    Ok(Asset{id:id.clone(),name:"Original air texture and cut accents (local)".into(),kind:"audio".into(),url:format!("/media/{id}.wav"),duration:1.+(duration*RATE as f64).round()/RATE as f64,source:None,voiceover:None,efhub_capture:None})
 }
 pub fn cleanup(root:&Path,asset:&Asset){
     if asset.id.len()==32&&asset.id.bytes().all(|b|b.is_ascii_hexdigit())&&asset.url==format!("/media/{}.wav",asset.id){let _=fs::remove_file(root.join("media").join(format!("{}.wav",asset.id)));}
 }
 #[derive(Default,Debug)]
-pub struct PolishReport{pub hook:bool,pub accents:usize}
+pub struct FramingReport{pub focused:usize,pub reordered:bool}
+pub fn montage_allowed(brief:&str)->bool{
+    let b=brief.to_lowercase();
+    (b.contains("montage")||b.contains("reel")||(b.contains("cinematic")&&b.contains("short")))
+        &&!["chronological","keep order","preserve order","keep original order","keep chronology","preserve chronology","no reorder","don't reorder","do not reorder","uncut","no cuts"].iter().any(|x|b.contains(x))
+}
+/// Stable crop focus is editable and leaves the aperture fixed. For explicit
+/// silent montage, favor one existing early confident visual beat as hook;
+/// do not duplicate footage or change the remaining relative source order.
+pub fn apply_framing(p:&mut Project,plan:&FootagePlan,focus:&[Option<crate::reframe::Focus>],allow_montage:bool)->Result<(FootagePlan,FramingReport),String>{
+    let mut report=FramingReport::default();let mut ordered=plan.clone();
+    if focus.len()!=plan.shots.len(){return Ok((ordered,report))}
+    let mut media=p.clips.iter().enumerate().filter(|(_,c)|c.track=="Media").map(|(i,c)|(i,c.start)).collect::<Vec<_>>();
+    let mut scenes=p.clips.iter().enumerate().filter(|(_,c)|c.track=="Scenes").map(|(i,c)|(i,c.start)).collect::<Vec<_>>();
+    media.sort_by(|a,b|a.1.total_cmp(&b.1));scenes.sort_by(|a,b|a.1.total_cmp(&b.1));
+    if media.len()!=focus.len()||scenes.len()!=focus.len(){return Err("Invalid short-form crop plan".into())}
+    let target=p.width as f64/p.height as f64;
+    for (k,m) in media.iter().enumerate(){
+        let Some(f)=focus[k]else{continue};let c=&mut p.clips[m.0];
+        if c.effects.fit!="cover"{continue}
+        if plan.display_aspect>target+0.01&&(f.x-0.5).abs()>0.03{
+            c.effects.crop_focus_x=Some(f.x.clamp(0.,1.));report.focused+=1;
+        }else if plan.display_aspect+0.01<target&&(f.y-0.5).abs()>0.03{
+            c.effects.crop_focus_y=Some(f.y.clamp(0.,1.));report.focused+=1;
+        }
+    }
+    if !allow_montage||plan.has_audio||focus.len()<4||p.clips.iter().any(|c|c.track=="Voice"||c.track=="Music"||c.track=="SFX"||(c.track=="Scenes"&&c.transition.kind!=crate::transitions::TransitionKind::Cut)){
+        return Ok((ordered,report))
+    }
+    let first=focus[0].map_or(0.,|f|f.prominence);
+    let threshold=(first*2.2).max(0.0008);
+    let best=focus.iter().enumerate().skip(1).take((focus.len()/2).max(1))
+        .filter_map(|(i,f)|f.filter(|f|f.prominence>=threshold&&(0.20..=0.78).contains(&f.y)).map(|f|(i,f.prominence)))
+        .max_by(|a,b|a.1.total_cmp(&b.1)).map(|x|x.0);
+    if let Some(best)=best{
+        let fps=p.fps as f64;
+        // No dissolves, or source handles, may be moved nonchronologically.
+        if media.iter().zip(&scenes).zip(&plan.shots).any(|((m,s),shot)|{
+            let a=&p.clips[m.0];let b=&p.clips[s.0];
+            (a.start-b.start).abs()>1e-6||(a.duration-b.duration).abs()>1e-6
+              ||(a.duration*fps-shot.frames as f64).abs()>1e-5
+              ||(a.source_in*fps-shot.source_in_frames as f64).abs()>1e-5
+        }){return Ok((ordered,report))}
+        let order=std::iter::once(best).chain((0..media.len()).filter(|&k|k!=best)).collect::<Vec<_>>();
+        let mut start=0u32;
+        for &k in &order{
+            p.clips[media[k].0].start=start as f64/fps;
+            p.clips[scenes[k].0].start=start as f64/fps;
+            start+=plan.shots[k].frames;
+        }
+        if start!=plan.duration_frames{return Err("Short-form montage duration mismatch".into())}
+        ordered.shots=order.iter().map(|&k|plan.shots[k].clone()).collect();
+        if let Some(snapshot)=p.reference_edit.as_mut(){snapshot.montage_reordered=true;}
+        report.reordered=true;
+    }
+    Ok((ordered,report))
+}
+#[derive(Default,Debug)]
+pub struct PolishReport{pub hook:bool,pub accents:usize,pub ambience:bool}
 /// Adds one concise original hook and a few accents to actual cut times.
 /// Every layer remains editable; no unrelated slogans or extra filler.
 pub fn apply(p:&mut Project,plan:&FootagePlan,hook:Option<&str>,audio:Option<&Asset>,original_audio:bool)->PolishReport{
@@ -82,8 +154,8 @@ pub fn apply(p:&mut Project,plan:&FootagePlan,hook:Option<&str>,audio:Option<&As
         if frames>=fps*3/4{
             let mut c=Clip::new("Graphics",0.,frames as f64/fps as f64,text);
             c.style="paper".into();c.motion="none".into();c.rotation=0.05_f64.to_degrees();
-            c.y=if p.width==1920{70.}else{100.};
-            c.typography=Some(Typography{font:"sans".into(),size:if p.width==1920{100}else{90},weight:900,align:"center".into(),color:"#fff8ed".into(),plate:false,stroke:4,shadow:true,max_lines:2,enter:"pop".into(),enter_frames:5,exit:"fade".into(),exit_frames:5,stagger:1,..Typography::default()});
+            c.y=if p.width==1920{-470.}else{-900.};
+            c.typography=Some(Typography{font:"sans".into(),size:if p.width==1920{108}else{116},weight:900,align:"center".into(),color:"#fff8ed".into(),plate:false,stroke:6,shadow:true,max_lines:2,enter:"pop".into(),enter_frames:5,exit:"fade".into(),exit_frames:5,stagger:1,..Typography::default()});
             p.clips.push(c);report.hook=true;
         }
     }
@@ -98,10 +170,15 @@ pub fn apply(p:&mut Project,plan:&FootagePlan,hook:Option<&str>,audio:Option<&As
             if len<2{continue}
             let mut c=Clip::new("SFX",start as f64/fps as f64,len as f64/fps as f64,"Original cut accent");
             c.asset_id=asset.id.clone();c.source_in=if i%2==0{0.}else{SWISH_START as f64/RATE as f64};
-            c.volume=if original_audio{0.28}else{0.62};c.fade_in=0.005;c.fade_out=0.02;
+            c.volume=if original_audio{0.28}else{0.85};c.fade_in=0.005;c.fade_out=0.02;
             p.clips.push(c);last=start;report.accents+=1;
         }
-        if report.accents==0{p.assets.retain(|a|a.id!=asset.id);}
+        if asset.duration>=1.+p.duration-1e-6{
+            let mut bed=Clip::new("SFX",0.,p.duration,"Original atmospheric air texture");
+            bed.asset_id=asset.id.clone();bed.source_in=1.;bed.volume=if original_audio{0.16}else{0.35};bed.fade_in=0.2;bed.fade_out=0.35;
+            p.clips.push(bed);report.ambience=true;
+        }
+        if report.accents==0&&!report.ambience{p.assets.retain(|a|a.id!=asset.id);}
     }
     report
 }
@@ -109,6 +186,19 @@ pub fn apply(p:&mut Project,plan:&FootagePlan,hook:Option<&str>,audio:Option<&As
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn focus_moves_hard_cut_aperture_and_only_explicit_montage_hook(){
+  use crate::footage::Shot;use crate::reframe::Focus;
+  let mut p=Project::default();p.width=1080;p.height=1920;p.duration=6.;p.fps=30;
+  let shots=(0..6).map(|i|Shot{source_in_frames:i*50,frames:30,score:0.8}).collect::<Vec<_>>();
+  let plan=FootagePlan{shots,source_frames:500,sample_count:35,has_audio:false,duration_frames:180,display_aspect:1.9,landscape:true};
+  for i in 0..6{p.clips.push(Clip::new("Scenes",i as f64,1.,""));let mut m=Clip::new("Media",i as f64,1.,"raw");m.source_in=i as f64*50./30.;m.effects.fit="cover".into();p.clips.push(m);}
+  let mut focus=vec![None;6];focus[2]=Some(Focus{x:0.25,y:0.5,prominence:0.004});
+  let (ordered,r)=apply_framing(&mut p,&plan,&focus,true).unwrap();
+  assert!(r.reordered);assert_eq!(r.focused,1);assert_eq!(ordered.shots[0].source_in_frames,100);
+  let hook=p.clips.iter().find(|c|c.track=="Media"&&c.start==0.).unwrap();
+  assert_eq!(hook.source_in,100./30.);assert_eq!(hook.effects.crop_focus_x,Some(0.25));
+  assert!(!montage_allowed("cinematic short, preserve order"));assert!(montage_allowed("cinematic fast short"));
+ }
  #[test]fn edit_layers_are_bounded_and_cut_aligned(){
   use crate::footage::Shot;
   let mut p=Project::default();p.duration=15.;p.fps=30;
@@ -125,11 +215,11 @@ mod tests{
   p.validate().unwrap();
  }
  #[test]fn hook_and_sound_are_explicit_and_bounded(){
-  assert_eq!(hook_text(None,"Create a short about ice climbing in Norway."),Some("ICE CLIMBING IN NORWAY".into()));
+  assert_eq!(hook_text(None,"Create a short about ice climbing in Norway."),Some("WOULD YOU CLIMB THIS?".into()));
   assert_eq!(hook_text(Some("ON THE EDGE"),"unused"),Some("ON THE EDGE".into()));
   assert!(hook_text(None,"Edit footage").is_none());assert!(hook_text(Some(&"a".repeat(60)),"").is_none());
   assert!(sound_enabled("No music, original cut accents."));assert!(!sound_enabled("Silent output."));assert!(!sound_enabled("No sound effects."));
   let a=samples();assert_eq!(a.len(),TOTAL as usize);assert!(a.iter().all(|s|s.abs()<=18022));assert!(a[HIT_SAMPLES as usize..SWISH_START as usize].iter().all(|x|*x==0));assert!(a.iter().any(|x|*x!=0));
-  assert_eq!(&wav_bytes()[..4],b"RIFF");
+  assert_eq!(&wav_bytes(15.)[..4],b"RIFF");
  }
 }

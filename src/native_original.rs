@@ -507,7 +507,11 @@ pub fn stream_clip_end(p:&Project,r:&FrameRequest,source:&NativeSource,pts:&[f64
     let exact=|t:f64|(t*fps-(t*fps).round()).abs()<1e-4;
     if clips.is_empty()||clips.iter().any(|c|c.asset_id!=reference.raw_asset_id||!exact(c.start)||!exact(c.duration)||!exact(c.source_in)||c.duration*fps<1.||c.source_in<0.)
         ||clips[0].start.abs()>1e-7||((clips.last()?.start+clips.last()?.duration)*fps-(p.duration*fps).round()).abs()>1e-4
-        ||clips.windows(2).any(|w|(w[0].start+w[0].duration-w[1].start).abs()>1e-7||w[0].source_in+w[0].duration>w[1].source_in+1e-7){return None}
+        ||clips.windows(2).any(|w|(w[0].start+w[0].duration-w[1].start).abs()>1e-7){return None}
+    if reference.montage_reordered{
+        let mut ranges=clips.clone();ranges.sort_by(|a,b|a.source_in.total_cmp(&b.source_in));
+        if ranges.windows(2).any(|w|w[0].source_in+w[0].duration>w[1].source_in+1e-7){return None}
+    }else if clips.windows(2).any(|w|w[0].source_in+w[0].duration>w[1].source_in+1e-7){return None}
     let c=clips.iter().find(|c|c.id==r.clip_id)?;
     let last_output=(c.start*fps).round()+(c.duration*fps).round()-1.;
     let last_time=c.source_in+last_output/fps-c.start;

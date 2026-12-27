@@ -1044,6 +1044,40 @@ pub async fn raw_shot_evidence(root:&Path,raw:&Asset,plan:&crate::footage::Foota
     Ok(result)
 }
 
+/// Bounded actual RGB samples for optional explicit cover reframing.
+pub async fn raw_crop_focus(root:&Path,raw:&Asset,plan:&crate::footage::FootagePlan,fps:u32,cancel:&AtomicBool)->Result<Vec<Option<crate::reframe::Focus>>,String>{
+    stopped(cancel)?;
+    let mut result=vec![None;plan.shots.len()];
+    if ![24,25,30].contains(&fps)||plan.shots.is_empty()||plan.shots.len()>MAX_MOTION_SHOTS{return Ok(result)}
+    let path=original_path(root,raw,MAX_ORIGINAL_SECONDS)?;
+    let before=std::fs::metadata(&path).map_err(|_|"Raw footage unavailable")?;
+    let deadline=Instant::now()+Duration::from_secs(40);
+    for (i,shot) in plan.shots.iter().enumerate(){
+        stopped(cancel)?;
+        let end=shot.source_in_frames.checked_add(shot.frames).ok_or("Invalid crop source interval")?;
+        if end>plan.source_frames||end as f64/fps as f64>raw.duration+1e-6{return Err("Invalid crop source range".into())}
+        if shot.frames<fps{continue}
+        let Some(left)=deadline.checked_duration_since(Instant::now())else{break;};
+        if left<Duration::from_millis(250){break}
+        let midpoint=(shot.source_in_frames as f64+(shot.frames-fps)as f64/2.)/fps as f64;
+        let mut c=Command::new("ffmpeg");
+        c.args(["-v","error","-nostdin","-threads","2","-protocol_whitelist","file,pipe","-format_whitelist",FORMATS,
+            "-ss",&format!("{midpoint:.8}"),"-i"]).arg(&path);
+        c.args(["-map","0:V:0","-an","-sn","-dn","-filter_threads","1","-t","1.0",
+            "-vf","fps=fps=4:start_time=0,scale=96:96:flags=area,format=rgb24","-frames:v","4","-pix_fmt","rgb24","-threads:v","1","-f","rawvideo","pipe:1"]);
+        let n=4*crate::reframe::RGB_BYTES;
+        match bounded(&mut c,n,left.min(Duration::from_secs(5)),cancel,"Raw crop evidence").await{
+            Ok(data) if data.len()==n=>result[i]=crate::reframe::stable_focus(&data),
+            Err(e) if e==CANCELLED=>return Err(e),
+            _=>{}
+        }
+    }
+    stopped(cancel)?;
+    let after=std::fs::symlink_metadata(&path).map_err(|_|"Raw footage changed during crop analysis")?;
+    if !unchanged(&before,&after){return Err("Raw footage changed during crop analysis; reimport before editing".into())}
+    Ok(result)
+}
+
 /// Preserve the previous stable-only sample contract for motion callers.
 pub async fn raw_shot_samples(root:&Path,raw:&Asset,plan:&crate::footage::FootagePlan,fps:u32,cancel:&AtomicBool)->Result<Vec<Option<Vec<u8>>>,String>{
     let evidence=raw_shot_evidence(root,raw,plan,fps,cancel).await?;
@@ -1098,6 +1132,23 @@ async fn sample_raw_look(root:&Path,raw:&Asset,cancel:&AtomicBool)->Result<(Look
 
 #[cfg(test)]
 mod tests{
+    #[tokio::test]
+    #[ignore="requires actual generated ice-climbing native project and original CC0 excerpt"]
+    async fn actual_ice_focus_samples(){
+        let project_path=std::path::PathBuf::from(std::env::var("EG_CREATIVE_QA_PROJECT").unwrap());
+        let raw_path=std::path::PathBuf::from(std::env::var("EG_CREATIVE_QA_RAW").unwrap());
+        let p:crate::model::Project=serde_json::from_slice(&std::fs::read(project_path).unwrap()).unwrap();
+        let reference=p.reference_edit.as_ref().unwrap();let raw=p.assets.iter().find(|a|a.id==reference.raw_asset_id).unwrap().clone();
+        let root=std::env::temp_dir().join(format!("eg-ice-focus-{}",uuid::Uuid::new_v4().simple()));
+        struct Cleanup(std::path::PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(root.clone());std::fs::create_dir_all(root.join("media")).unwrap();
+        std::fs::copy(raw_path,root.join(raw.url.trim_start_matches('/'))).unwrap();
+        let mut clips=p.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();clips.sort_by(|a,b|a.start.total_cmp(&b.start));
+        let shots=clips.iter().map(|c|crate::footage::Shot{source_in_frames:(c.source_in*30.).round()as u32,frames:(c.duration*30.).round()as u32,score:0.8}).collect();
+        let plan=crate::footage::FootagePlan{shots,source_frames:(raw.duration*30.).floor()as u32,sample_count:100,has_audio:false,duration_frames:450,display_aspect:1920./1012.,landscape:true};
+        let cancel=AtomicBool::new(false);let f=raw_crop_focus(&root,&raw,&plan,30,&cancel).await.unwrap();
+        println!("ICE FOCUS {:?}",f);assert_eq!(f.len(),14);assert!(f.iter().flatten().count()>=1);
+    }
     #[test]
     fn dense_abrupt_muted_measurement_retains_coverage_only_when_all_shots_muted(){
         let mut stats=(0..72).map(|i|FrameStats{hist:[[0.;16];3],gray:vec![],brightness:0.5,contrast:0.17,saturation:if i/8%2==0{0.03}else{0.10}}).collect::<Vec<_>>();

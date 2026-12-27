@@ -47,6 +47,12 @@ pub struct MediaEffects {
     pub ambient: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inset: Option<MediaInset>,
+    /// Optional normalized original-source center for cover crops. The
+    /// aperture stays fixed; contain/legacy defaults remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_focus_x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_focus_y: Option<f64>,
 }
 fn is_false(v: &bool) -> bool { !*v }
 impl Default for MediaEffects {
@@ -61,6 +67,8 @@ impl Default for MediaEffects {
             blur: 0.,
             ambient: false,
             inset: None,
+            crop_focus_x: None,
+            crop_focus_y: None,
         }
     }
 }
@@ -78,6 +86,11 @@ impl MediaEffects {
                 "Invalid media effects (layer -8..8, cover/contain, colour 0..2, blur 0..20)"
                     .into(),
             );
+        }
+        for v in [self.crop_focus_x,self.crop_focus_y].into_iter().flatten(){
+            if self.fit!="cover"||!v.is_finite()||!(0.0..=1.0).contains(&v){
+                return Err("Crop focus must be within original source and cover fit".into());
+            }
         }
         if let Some(inset) = &self.inset {
             inset.validate()?;
@@ -112,6 +125,13 @@ mod tests {
         assert_eq!(serde_json::to_value(&ambient).unwrap()["ambient"], true);
         assert!(effects.validate().is_ok());
         assert!(serde_json::from_str::<MediaEffects>(r#"{"typo":2}"#).is_err());
+    }
+    #[test]
+    fn optional_crop_focus_is_bounded_and_cover_only(){
+        let mut e=MediaEffects::default();assert!(serde_json::to_value(&e).unwrap().get("crop_focus_x").is_none());
+        e.crop_focus_x=Some(0.25);assert!(e.validate().is_ok());
+        e.crop_focus_x=Some(1.1);assert!(e.validate().is_err());
+        e.crop_focus_x=Some(0.25);e.fit="contain".into();assert!(e.validate().is_err());
     }
     #[test]
     fn range_validation() {

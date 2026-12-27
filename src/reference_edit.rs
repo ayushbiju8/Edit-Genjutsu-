@@ -9,7 +9,12 @@ pub struct ReferenceEditSnapshot {
     pub raw_asset_id:String,
     pub profile:ReferenceStyle,
     pub preserve_original_audio:bool,
+    /// Explicit silent short-form montage may move one existing disjoint
+    /// raw shot to the hook; omitted for all legacy chronological edits.
+    #[serde(default,skip_serializing_if="is_false")]
+    pub montage_reordered:bool,
 }
+fn is_false(v:&bool)->bool{!*v}
 fn good_id(s:&str)->bool{s.len()==32&&s.bytes().all(|b|b.is_ascii_hexdigit())}
 pub fn validate_snapshot(p:&ReferenceEditSnapshot)->Result<(),String>{
     if !good_id(&p.reference_asset_id)||!good_id(&p.raw_asset_id)||p.reference_asset_id==p.raw_asset_id{
