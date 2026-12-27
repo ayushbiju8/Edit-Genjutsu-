@@ -1933,6 +1933,12 @@ fn reference_rhythm_strength(profile:&reference_style::ReferenceStyle,brief:&str
         profile.rhythm_strength().unwrap_or(0.)
     }else{0.}
 }
+// Reference Edit's explicit duration preset is a target, not the ordinary
+// Highlights duration ceiling. The source allocator already limits the
+// number of genuine cuts by available gaps and merges contiguous windows.
+fn reference_duration_target(requested:u32,source_frames:u32)->u32{
+    requested.min(source_frames)
+}
 async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Result<(),String>{
     let snapshot=a.inner.lock().await.p.clone();let fps=snapshot.fps;
     job_event(a,"Assets","editing","Measuring local reference cadence, color, motion and broad audio-energy rhythm; no reference media copied").await;
@@ -1944,16 +1950,18 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     }
     let requested=(g.duration*fps as f64).round()as u32;
     let source_frames=(raw.duration*fps as f64+1e-6).floor()as u32;
-    let maximum=requested.min(source_frames);
-    // If plenty of raw footage exists, create genuine source gaps. If the
-    // duration is close to all available raw footage, do not fake jump cuts.
-    let want=if source_frames>=fps*7{maximum.min(source_frames.saturating_mul(3).saturating_div(4).max(fps*5))}else{maximum};
+    let want=reference_duration_target(requested,source_frames);
     // A reference-associated energy rhythm is actionable only on actual
     // retained raw audio at native hard cuts, never reference media.
     let rhythm_strength=reference_rhythm_strength(&profile,&g.brief,g.preserve_original_audio);
     let fast_abrupt_target=if rhythm_strength==0.&&!reference_edit::fast_cadence_opt_out(&g.brief){reference_edit::corroborated_fast_cadence(&profile)}else{None};
     let (plan,report,rhythm)=footage::analyze_with_style_and_rhythm(&a.root,&raw,fps,want,&g.brief,&a.cancel,
         target,profile.cadence.confidence,profile.cadence.duration_fractions,rhythm_strength,fast_abrupt_target).await?;
+    if plan.duration_frames<requested{
+        job_event(a,"Director","planning",&format!("Requested {:.2}s; verified original footage supplies {:.2}s. Keeping available frames without repetition or retiming.",requested as f64/fps as f64,plan.duration_frames as f64/fps as f64)).await;
+    }else if plan.duration_frames>plan.source_frames.saturating_mul(3).saturating_div(4){
+        job_event(a,"Director","planning","Honoring the selected duration; limited unused original footage may require fewer genuine cuts than the reference.").await;
+    }
     if let Some(c)=&rhythm.cadence_fidelity{
         job_event(a,"Cut","planning",&format!("Reference cadence preferred {} shots; canonical {}, selected {}. {}.",c.preferred_shots,c.canonical_shots,c.selected_shots,c.reason)).await;
     }
@@ -2149,6 +2157,15 @@ mod footage_workflow_tests {
     fn asset(id: &str, kind: &str) -> Asset {
         Asset { id:id.into(), name:format!("{kind} fixture"), kind:kind.into(),
             url:format!("/media/{id}.mp4"), duration:12., source:None, voiceover:None, efhub_capture:None }
+    }
+    #[test]
+    fn reference_duration_honors_preset_when_source_is_long_enough(){
+        assert_eq!(reference_duration_target(900,1106),900);
+        assert_eq!(reference_duration_target(900,900),900);
+        assert_eq!(reference_duration_target(900,829),829);
+        assert_eq!(reference_duration_target(450,1106),450);
+        assert_eq!(reference_duration_target(1800,1106),1106);
+        assert_eq!(reference_duration_target(450,0),0);
     }
     #[test]
     fn reference_edit_contains_only_raw_media_and_aggregate_style(){

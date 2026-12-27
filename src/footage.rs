@@ -642,6 +642,23 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
 mod tests {
     use super::*;
     #[test]
+    fn long_reference_target_keeps_exact_budget_and_only_genuine_gaps(){
+        let source=1106;let target=900;let fps=30;
+        let c=ReferenceCadence{target_seconds:1.,confidence:0.783,
+            tempo_fractions:[0.,8./9.,1./9.,0.],fast_abrupt_target:Some(1.)};
+        let values=(0..37).map(|i|0.45+((i*13)%17)as f64/40.).collect::<Vec<_>>();
+        let quality=vec![0.9;values.len()];
+        let (shots,_)=choose_rhythm_plan(&values,source,target,fps,&[],&quality,&[],Some(c),None);
+        assert_eq!(shots.iter().map(|s|s.frames).sum::<u32>(),900);
+        assert!(shots.iter().all(|s|s.frames>0&&s.source_in_frames+s.frames<=source));
+        assert!(shots.windows(2).all(|w|w[0].source_in_frames+w[0].frames+15<=w[1].source_in_frames));
+        let (near,_)=choose_rhythm_plan(&values,source,1080,fps,&[],&quality,&[],Some(c),None);
+        assert_eq!(near.len(),1);
+        assert_eq!(near[0].frames,1080);
+        let (full,_)=choose_rhythm_plan(&values,source,source,fps,&[],&quality,&[],Some(c),None);
+        assert_eq!(full.len(),1);assert_eq!(full[0].source_in_frames,0);assert_eq!(full[0].frames,source);
+    }
+    #[test]
     fn exact_lengths_bounds_and_temporal_coverage(){
         for fps in [24,25,30]{
             for source in [fps,9*fps,31*fps+2,300*fps]{
