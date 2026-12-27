@@ -297,6 +297,7 @@ class Detector:
         import onnxruntime as ort
         ort.disable_telemetry_events()
         self.np=np;self.classes=set(classes);self.tiled=tiled;self.tile_frames=0
+        self.primary_tiling=0 if tuple(classes)==(0,37) else None
         opt=ort.SessionOptions();opt.intra_op_num_threads=2;opt.inter_op_num_threads=1;opt.log_severity_level=3
         self.session=ort.InferenceSession(model,sess_options=opt,providers=["CPUExecutionProvider"])
         ins={x.name:(x.shape,x.type) for x in self.session.get_inputs()}
@@ -343,7 +344,7 @@ class Detector:
     def frame(self,raw,w,h,deadline):
         img=self.np.frombuffer(raw,self.np.uint8).reshape(h,w,3)
         hits=self.detect(img,(0,0,w,h),(w,h),deadline,CONF)
-        robust=any(score>=.50 and max(b[2]-b[0],b[3]-b[1])>=.10 for _,score,b in hits)
+        robust=any(score>=.50 and max(b[2]-b[0],b[3]-b[1])>=.10 and (self.primary_tiling is None or cls==self.primary_tiling) for cls,score,b in hits)
         regions=tiles(w,h)
         if self.tiled and regions and not robust and self.tile_frames<MAX_TILE_FRAMES:
             self.tile_frames+=1

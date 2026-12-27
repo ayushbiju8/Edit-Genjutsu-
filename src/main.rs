@@ -2008,6 +2008,9 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     if rhythm.subject_first_applied{
         job_event(a,"Cut","planning",&format!("Subject-first: selected {} sustained original shots after measured focal-cue improvement {:.3} to {:.3}; no claim of object recognition.",plan.shots.len(),rhythm.subject_before,rhythm.subject_after)).await;
     }
+    if rhythm.companion_pair_samples>0{
+        job_event(a,"Assets","planning",&format!("{} original observations show plausible person/equipment proximity; optional positive ranking evidence, not action recognition.",rhythm.companion_pair_samples)).await;
+    }
     if rhythm.source_cut_warning{
         job_event(a,"Cut","planning","Original visual discontinuity guard could not verify all selected cores; no claim of uninterrupted shot selection").await;
     }else if rhythm.source_cut_safe&&rhythm.source_cut_bands>0{
@@ -2119,6 +2122,17 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
                             }
                             tracked+=1;
                         }
+                    }
+                    if rhythm.payoff_checked {
+                        let note=if rhythm.payoff_improved&&rhythm.payoff_readable{"Selected stronger sampled closing-subject readability"}else if rhythm.payoff_improved&&rhythm.payoff_visual_supported{"Selected a dense-track closing crop corroborated by visual evidence; larger subject size not established"}else if rhythm.payoff_readable{"Closing focal-box readability or scale reveal retained"}else{"Closing focal-box readability not established; check visual payoff"};
+                        job_event(a,"Cut","editing",&format!("{note}; no claim of completed action." )).await;
+                        if let Some(margin)=rhythm.payoff_visual_margin{
+                            let evidence=if rhythm.payoff_visual_supported{"requested visual activity corroborated"}else if rhythm.payoff_visual_competing{"competing visual hypotheses; ending remains questionable"}else{"inconclusive visual hypotheses"};
+                            job_event(a,"Assets","editing",&format!("Closing local crop probe: {evidence}, median relative cosine margin {margin:.3}, {} total candidate observations. Not action recognition.",rhythm.payoff_visual_probes)).await;
+                        }
+                    }
+                    if rhythm.middle_visual_probes>0{
+                        job_event(a,"Assets","editing",&format!("Middle crop visual check: {} sampled candidate apertures; {} corroborated dense-track replacements. Not action recognition.",rhythm.middle_visual_probes,rhythm.middle_replaced)).await;
                     }
                     if !rhythm.verified_framing.is_empty(){
                         let verified=rhythm.verified_framing.iter().filter(|v|v.is_some()).count();

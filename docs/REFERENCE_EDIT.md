@@ -245,3 +245,23 @@ exact timeline length and source gaps can replace slots. The worker reports
 the number of verified cores and replacements. Unverified cores may remain;
 the check cannot establish identity, sport participation, unobstructed colour
 or every frame's visibility between samples.
+
+**Action readability refinement (local preview).** Explicit short action briefs
+can run a bounded offline crop-specific visual check for supported surfing and
+ice-climbing activity hypotheses. The TinyCLIP helper receives only numerical
+interior timestamps and the prospective normalized display aperture; it uses
+fixed competing visual labels, not the user's text. The first video/format
+timestamp origin must be unambiguous. Positive corroboration requires a
+majority of three near-frame probes; an empty/competing hypothesis is not
+treated as an action probability. Candidate windows never borrow crop probe
+evidence from a neighboring measured discontinuity. Unavailable or ambiguous
+model evidence remains advisory.
+
+For a weak ending, measured source scene starts and tails supply diverse
+candidate phases. A separate bounded middle-slot retry prevents the closing
+search from exhausting all candidates. A previously verified core is not
+silently replaced when the additional middle probe is inconclusive. Scene
+diversity, exact selected length, original source gaps and the prior visual
+quality gates still apply. These local CPU checks are optional, can add
+planning time, and are not proof of complete maneuvers, unobstructed framing,
+or professional editorial quality.

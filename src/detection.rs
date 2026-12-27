@@ -11,10 +11,10 @@ const MODEL_BYTES:u64=3_800_954;
 const CANCELLED:&str="Footage analysis cancelled";
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum SubjectClass{Person,Bicycle,Car,Motorcycle}
+pub enum SubjectClass{Person,Bicycle,Car,Motorcycle,Surfboard}
 impl SubjectClass{
-    pub fn id(self)->u32{match self{Self::Person=>0,Self::Bicycle=>1,Self::Car=>2,Self::Motorcycle=>3}}
-    pub fn label(self)->&'static str{match self{Self::Person=>"person",Self::Bicycle=>"bicycle",Self::Car=>"car",Self::Motorcycle=>"motorcycle"}}
+    pub fn id(self)->u32{match self{Self::Person=>0,Self::Bicycle=>1,Self::Car=>2,Self::Motorcycle=>3,Self::Surfboard=>37}}
+    pub fn label(self)->&'static str{match self{Self::Person=>"person",Self::Bicycle=>"bicycle",Self::Car=>"car",Self::Motorcycle=>"motorcycle",Self::Surfboard=>"surfboard"}}
 }
 /// Only known explicit topics select a detector class. A generic graphic or
 /// abstract product brief does not imply a detectable person or vehicle.
@@ -24,8 +24,13 @@ pub fn class_for_brief(brief:&str)->Option<SubjectClass>{
     if has(&["motorcycle","motorbike","motorcycles","motorbikes","rx100"]){Some(SubjectClass::Motorcycle)}
     else if has(&["bicycle","bicycles","cycling","cyclist","cyclists"]){Some(SubjectClass::Bicycle)}
     else if has(&["car","cars","automobile"]){Some(SubjectClass::Car)}
-    else if has(&["person","people","climber","climbers","climbing","hiker","hiking","runner","running","athlete","athletes","dancer","dancing","birthday"]){Some(SubjectClass::Person)}
+    else if has(&["person","people","climber","climbers","climbing","hiker","hiking","runner","running","athlete","athletes","surfing","surfer","surfers","surfboard","dancer","dancing","birthday"]){Some(SubjectClass::Person)}
     else{None}
+}
+/// Positive equipment hint only for an explicit supported topic.
+pub fn companion_for_brief(brief:&str)->Option<SubjectClass>{
+    let t=format!(" {} ",brief.to_ascii_lowercase().split(|c:char|!c.is_alphanumeric()).filter(|w|!w.is_empty()).collect::<Vec<_>>().join(" "));
+    (class_for_brief(brief)==Some(SubjectClass::Person)&&[" surfing "," surfer "," surfers "," surfboard "].iter().any(|w|t.contains(w))).then_some(SubjectClass::Surfboard)
 }
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub struct Box2{pub l:f64,pub t:f64,pub r:f64,pub b:f64}
@@ -49,6 +54,10 @@ pub struct FrameObservation{pub time:f64,pub boxes:Vec<ObservationBox>}
 pub struct Observations{pub model:String,pub sample_count:u32,pub display_width:u32,pub display_height:u32,pub frames:Vec<FrameObservation>}
 impl Observations{
     pub fn decode(bytes:&[u8],duration:f64,class:SubjectClass)->Result<Self,()>{
+        Self::decode_classes(bytes,duration,&[class])
+    }
+    fn decode_classes(bytes:&[u8],duration:f64,classes:&[SubjectClass])->Result<Self,()>{
+        if classes.len()!=1&&classes!=[SubjectClass::Person,SubjectClass::Surfboard]{return Err(())}
         if bytes.len()>MAX_OUTPUT||!duration.is_finite()||duration<=0.||duration>300.{return Err(())}
         let o:Self=serde_json::from_slice(bytes).map_err(|_|())?;
         if o.model!=MODEL||o.sample_count==0||o.sample_count>MAX_SAMPLES||o.frames.len()!=o.sample_count as usize||
@@ -58,7 +67,7 @@ impl Observations{
             if !f.time.is_finite()||f.time<0.||f.time>duration+0.05||f.time<=previous||f.boxes.len()>12{return Err(())}
             previous=f.time;
             for b in &f.boxes{
-                if b.class_id!=class.id()||b.label!=class.label()||!b.score.is_finite()||!(0.35..=1.).contains(&b.score)
+                if !classes.iter().any(|class|b.class_id==class.id()&&b.label==class.label())||!b.score.is_finite()||!(0.35..=1.).contains(&b.score)
                     ||![b.x1,b.y1,b.x2,b.y2].iter().all(|x|x.is_finite()&&(0.0..=1.0).contains(x))
                     ||b.x2-b.x1<0.0039||b.y2-b.y1<0.0039{return Err(())}
             }
@@ -77,13 +86,19 @@ async fn cancelled(cancel:&AtomicBool){while !cancel.load(Ordering::Relaxed){sle
 /// No user text or keys delivered to the helper. Only explicit trusted
 /// configuration, the selected original source, and a fixed class label.
 pub async fn infer(path:&Path,duration:f64,class:SubjectClass,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
-    infer_impl(path,duration,class,None,cancel).await
+    infer_impl(path,duration,class,None,None,cancel).await
+}
+pub async fn infer_with_companion(path:&Path,duration:f64,class:SubjectClass,companion:Option<SubjectClass>,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
+    infer_impl(path,duration,class,companion,None,cancel).await
 }
 pub async fn infer_ranges(path:&Path,duration:f64,class:SubjectClass,ranges:&[(f64,f64)],cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
-    if ranges.is_empty()||ranges.len()>24||ranges.iter().any(|&(a,b)|!a.is_finite()||!b.is_finite()||a<0.||b<=a||b>duration+1e-6)||ranges.windows(2).any(|p|p[0].1>p[1].0+1e-6)||ranges.iter().map(|p|p.1-p.0).sum::<f64>()>60.00001{return Ok(Err("invalid detector source intervals"))}
-    infer_impl(path,duration,class,Some(ranges),cancel).await
+    infer_ranges_with_companion(path,duration,class,None,ranges,cancel).await
 }
-async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,ranges:Option<&[(f64,f64)]>,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
+pub async fn infer_ranges_with_companion(path:&Path,duration:f64,class:SubjectClass,companion:Option<SubjectClass>,ranges:&[(f64,f64)],cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
+    if ranges.is_empty()||ranges.len()>24||ranges.iter().any(|&(a,b)|!a.is_finite()||!b.is_finite()||a<0.||b<=a||b>duration+1e-6)||ranges.windows(2).any(|p|p[0].1>p[1].0+1e-6)||ranges.iter().map(|p|p.1-p.0).sum::<f64>()>60.00001{return Ok(Err("invalid detector source intervals"))}
+    infer_impl(path,duration,class,companion,Some(ranges),cancel).await
+}
+async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,companion:Option<SubjectClass>,ranges:Option<&[(f64,f64)]>,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
     if cancel.load(Ordering::Relaxed){return Err(CANCELLED.into())}
     let config=(std::env::var_os("EG_DETECTOR_PYTHON"),std::env::var_os("EG_DETECTOR_HELPER"),std::env::var_os("EG_DETECTOR_MODEL"));
     let (Some(py),Some(helper),Some(model))=config else{return Ok(Err("local detector not configured"))};
@@ -92,11 +107,14 @@ async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,ranges:Option<&[(
     let path=match regular(path,200*1024*1024,None){Ok(p)=>p,Err(_)=>return Ok(Err("invalid original source"))};
     // Bounded coarse source scan; exact actual source sample times go back
     // through JSON. More detailed shot-local tracking can refine separately.
+    if companion.is_some()&&(class!=SubjectClass::Person||companion!=Some(SubjectClass::Surfboard)){return Ok(Err("invalid companion detector classes"))}
+    let mut allowed=vec![class];if let Some(c)=companion{allowed.push(c);}
+    let labels=allowed.iter().map(|c|c.label()).collect::<Vec<_>>().join(",");
     let samples=if ranges.is_some(){96}else{if duration<=60.{((duration/1.6).ceil()as u32).clamp(8,32)}else{((duration/2.).ceil()as u32).clamp(16,48)}};
     let mut cmd=Command::new(py);
     cmd.args(["-I","-B"]).arg(helper).arg("--video").arg(path).arg("--model").arg(model)
         .arg("--duration").arg(format!("{duration:.6}")).arg("--max-samples").arg(samples.to_string())
-        .arg("--classes").arg(class.label()).arg("--tiled");
+        .arg("--classes").arg(labels).arg("--tiled");
     if let Some(ranges)=ranges{cmd.arg("--ranges").arg(serde_json::to_string(ranges).map_err(|_|"Invalid detector ranges")?);}
     cmd.env_clear();
     for key in ["PATH","LD_LIBRARY_PATH","LANG","LC_ALL","SystemRoot"]{if let Some(x)=std::env::var_os(key){cmd.env(key,x);}}
@@ -107,7 +125,7 @@ async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,ranges:Option<&[(
         let mut bytes=Vec::new();out.take((MAX_OUTPUT+1)as u64).read_to_end(&mut bytes).await.map_err(|_|"detector output unreadable")?;
         if bytes.len()>MAX_OUTPUT{return Err("detector output exceeded limit")}
         if !child.wait().await.map_err(|_|"detector process incomplete")?.success(){return Err("detector helper did not finish")}
-        let obs=Observations::decode(&bytes,duration,class).map_err(|_|"invalid detector observations")?;
+        let obs=Observations::decode_classes(&bytes,duration,&allowed).map_err(|_|"invalid detector observations")?;
         if ranges.is_some_and(|ranges|obs.frames.iter().any(|f|!ranges.iter().any(|&(a,b)|f.time>=a-1e-6&&f.time<b+1e-6))){return Err("detected frame outside selected range")}
         Ok(obs)
     };
@@ -120,6 +138,15 @@ async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,ranges:Option<&[(
   assert_eq!(class_for_brief("RX100 cinematic"),Some(SubjectClass::Motorcycle));assert_eq!(class_for_brief("abstract title sequence"),None);
   let a=Box2{l:0.1,t:0.1,r:0.3,b:0.3};let b=Box2{l:0.2,t:0.,r:0.4,b:0.4};
   assert!((a.visible_in(b)-0.5).abs()<1e-6);assert!((a.iou(a)-1.).abs()<1e-6);
+ }
+ #[test]fn explicit_companion_classes_are_narrow_and_strict(){
+   assert_eq!(class_for_brief("surfing at the beach"),Some(SubjectClass::Person));
+   assert_eq!(companion_for_brief("surfing at the beach"),Some(SubjectClass::Surfboard));
+   assert_eq!(companion_for_brief("ice climbing athletes"),None);
+   let j=br#"{"model":"opencv-nanodet-2022nov-fp32-v1","sample_count":1,"display_width":1920,"display_height":1080,"frames":[{"time":0,"boxes":[{"class_id":0,"label":"person","score":0.8,"x1":0.4,"y1":0.3,"x2":0.5,"y2":0.65},{"class_id":37,"label":"surfboard","score":0.5,"x1":0.36,"y1":0.60,"x2":0.55,"y2":0.67}]}]}"#;
+   assert!(Observations::decode_classes(j,5.,&[SubjectClass::Person,SubjectClass::Surfboard]).is_ok());
+   assert!(Observations::decode(j,5.,SubjectClass::Person).is_err());
+   assert!(Observations::decode_classes(j,5.,&[SubjectClass::Person,SubjectClass::Car]).is_err());
  }
  #[test]fn strict_observations(){
   let j=br#"{"model":"opencv-nanodet-2022nov-fp32-v1","sample_count":1,"display_width":1920,"display_height":1012,"frames":[{"time":0,"boxes":[{"class_id":0,"label":"person","score":0.6,"x1":0.4,"y1":0.3,"x2":0.6,"y2":0.9}]}]}"#;

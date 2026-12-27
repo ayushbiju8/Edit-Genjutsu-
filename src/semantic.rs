@@ -1,7 +1,7 @@
 //! Optional local temporal action classifier. Only an explicitly configured
 //! trusted local Python/helper/model/label file is run, with no text or URI
 //! input from the brief. The Rust caller validates all returned observations.
-use serde::Deserialize;
+use serde::{Deserialize,Serialize};
 use std::{
     collections::HashMap, path::{Path, PathBuf}, process::Stdio,
     sync::atomic::{AtomicBool, Ordering}, time::Duration,
@@ -193,6 +193,111 @@ pub async fn infer(path:&Path,duration:f64,cancel:&AtomicBool)->Result<Result<In
     }
 }
 
+/// Numeric-only hypotheses for prospective displayed apertures. The helper
+/// uses fixed local prompts and returns relative cosine margins, not action
+/// probabilities or confirmation that a maneuver occurred.
+#[derive(Clone,Debug,Serialize,PartialEq)]
+pub struct CropProbe{pub id:u16,pub time:f64,pub rect:[f64;4]}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CropObservation{id:u16,time:f64,actual_time:f64,scores:[f64;6]}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CropProbeResponse{model:String,version:u8,activity:String,display_width:u32,display_height:u32,observations:Vec<CropObservation>}
+pub fn crop_probe_available()->bool{
+    Config::load().ok().flatten().is_some_and(|c|c.backend==Backend::Clip)
+}
+pub fn crop_activity(brief:&str)->Option<&'static str>{
+    let labels=outdoor_activities(&normalized(brief));
+    if labels.len()==1&&matches!(labels[0],"surfing"|"ice climbing"){Some(labels[0])}else{None}
+}
+fn valid_crop_probes(frames:&[CropProbe],duration:f64)->bool{
+    let mut ids=std::collections::HashSet::new();
+    !frames.is_empty()&&frames.len()<=24&&duration.is_finite()&&(0.0..=300.).contains(&duration)
+        &&frames.iter().all(|p|ids.insert(p.id)&&p.time.is_finite()&&p.time>=0.&&p.time<duration
+            &&p.rect.iter().all(|v|v.is_finite()&&(0.0..=1.0).contains(v))
+            &&p.rect[2]-p.rect[0]>=0.08&&p.rect[3]-p.rect[1]>=0.08)
+}
+fn decode_crop_response(bytes:&[u8],activity:&str,frames:&[CropProbe],aspect:f64,duration:f64)->Result<Vec<f64>,()>{
+    if bytes.len()>64*1024||!aspect.is_finite()||aspect<=0.||!valid_crop_probes(frames,duration){return Err(())}
+    let r:CropProbeResponse=serde_json::from_slice(bytes).map_err(|_|())?;
+    if r.model!="tinyclip-vit8m-16-text3m-yfcc15m-int8-v1"||r.version!=1||r.activity!=activity
+        ||!(1..=32768).contains(&r.display_width)||!(1..=32768).contains(&r.display_height)
+        ||(r.display_width as f64/r.display_height as f64/aspect-1.).abs()>=0.025
+        ||r.observations.len()!=frames.len(){return Err(())}
+    let mut margins=Vec::with_capacity(frames.len());
+    for (answer,probe) in r.observations.iter().zip(frames){
+        if answer.id!=probe.id||!answer.time.is_finite()||(answer.time-probe.time).abs()>1e-6
+            ||!answer.actual_time.is_finite()||answer.actual_time<0.||answer.actual_time>duration+0.02
+            ||(answer.actual_time-probe.time).abs()>0.075||answer.scores.iter().any(|x|!x.is_finite()||!(-1.0..=1.0).contains(x)){return Err(())}
+        let negative=answer.scores[1..].iter().copied().fold(-1.,f64::max);
+        margins.push(answer.scores[0]-negative);
+    }
+    Ok(margins)
+}
+pub async fn infer_crop_probes(path:&Path,duration:f64,activity:&str,aspect:f64,frames:&[CropProbe],cancel:&AtomicBool)->Result<Result<Vec<f64>,&'static str>,String>{
+    if cancel.load(Ordering::Relaxed){return Err(CANCELLED.into())}
+    if !matches!(activity,"surfing"|"ice climbing")||!valid_crop_probes(frames,duration){return Ok(Err("invalid crop activity probes"))}
+    let config=match Config::load(){Ok(Some(c)) if c.backend==Backend::Clip=>c,_=>return Ok(Err("local crop visual model unavailable"))};
+    if !aspect.is_finite()||aspect<=0.{return Ok(Err("invalid crop display aspect"))}
+    let original=path.to_owned();
+    let before=match std::fs::symlink_metadata(&original){Ok(m) if m.file_type().is_file()=>m,_=>return Ok(Err("invalid original crop source"))};
+    let path=match local_file(&original,200*1024*1024,None){Ok(p)=>p,Err(_)=>return Ok(Err("invalid original crop source"))};
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m|crate::native_original::same_identity(&before,&m)){return Ok(Err("original crop source changed"))}
+    let request=serde_json::to_string(&serde_json::json!({"version":1,"activity":activity,"frames":frames})).map_err(|_|"Invalid local crop observations")?;
+    if request.len()>16384{return Ok(Err("local crop request too large"))}
+    let mut cmd=Command::new(&config.python);
+    cmd.args(["-I","-B"]).arg(&config.helper).arg("--video").arg(&path).arg("--model").arg(&config.model).arg("--labels").arg(&config.labels)
+        .arg("--duration").arg(format!("{duration:.6}")).arg("--crop-probe").arg(request);
+    cmd.env_clear();
+    for key in ["PATH","LD_LIBRARY_PATH","LANG","LC_ALL","SystemRoot"]{if let Some(v)=std::env::var_os(key){cmd.env(key,v);}}
+    cmd.env("ORT_DISABLE_TELEMETRY","1").env("OMP_NUM_THREADS","2").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    #[cfg(unix)] cmd.process_group(0);
+    let mut child=match cmd.spawn(){Ok(c)=>c,Err(_)=>return Ok(Err("crop visual helper could not start"))};
+    let result={
+        let task=async{
+            let out=child.stdout.take().ok_or("missing crop visual helper output")?;
+            let mut bytes=Vec::new();out.take((64*1024+1)as u64).read_to_end(&mut bytes).await.map_err(|_|"crop helper unreadable")?;
+            if bytes.len()>64*1024{return Err("crop helper output exceeded limit")}
+            if !child.wait().await.map_err(|_|"crop helper process incomplete")?.success(){return Err("crop helper inference unavailable")}
+            decode_crop_response(&bytes,activity,frames,aspect,duration).map_err(|_|"invalid crop observations")
+        };
+        tokio::select!{biased;_=await_cancel(cancel)=>Err(CANCELLED.into()),v=timeout(Duration::from_secs(45),task)=>Ok(v.unwrap_or(Err("crop inference exceeded time limit")))}
+    };
+    // On cancellation, timeout, or a capped read, the unreaped child is
+    // still our explicitly created process-group leader. Stop its decoder
+    // children as well, and reap it before returning.
+    terminate_crop_group(&mut child).await;
+    if result.is_ok()&&(!std::fs::symlink_metadata(&original).is_ok_and(|m|crate::native_original::same_identity(&before,&m))
+        ||!std::fs::symlink_metadata(&path).is_ok_and(|m|crate::native_original::same_identity(&before,&m))){
+        return Ok(Err("original crop source changed during inference"))
+    }
+    result
+}
+async fn terminate_crop_group(child:&mut tokio::process::Child){
+    if let Some(id)=child.id(){
+        #[cfg(unix)] {
+            if let Ok(pid)=i32::try_from(id){
+                // The helper was started in a dedicated group (PGID=PID);
+                // never target the application's own process group.
+                if pid>1{unsafe{libc::kill(-pid,libc::SIGKILL);}}
+            }
+        }
+        let _=child.start_kill();
+        let _=timeout(Duration::from_secs(3),child.wait()).await;
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct CropEvidence{pub margin:f64,pub positive:usize,pub negative:usize}
+impl CropEvidence{
+    pub fn from_three(scores:&[f64])->Option<Self>{
+        if scores.len()!=3||scores.iter().any(|s|!s.is_finite()){return None}
+        let mut v=scores.to_vec();v.sort_by(f64::total_cmp);
+        Some(Self{margin:v[1],positive:v.iter().filter(|&&x|x>=0.015).count(),negative:v.iter().filter(|&&x|x<=-0.015).count()})
+    }
+    pub fn corroborated(self)->bool{self.positive>=2}
+    pub fn competing(self)->bool{self.negative>=2}
+}
 fn tokens(s:&str)->Vec<String>{
     s.split(|c:char|!c.is_alphanumeric()).filter(|s|!s.is_empty()).map(str::to_ascii_lowercase).collect()
 }
@@ -310,6 +415,7 @@ pub struct Ranked {
     /// hypotheses, on the same grid as values. Empty when not applicable;
     /// zero is lack of accepted support, not evidence that a person is absent.
     pub subject_support:Vec<f64>,
+    pub activity_spans:Vec<(u32,u32,f64)>,
 }
 pub fn rank(base:&[f64],duration:f64,source:u32,brief:&str,data:Inference)->Ranked{
     let (brief,specific,birthday)=brief_terms(brief);
@@ -386,7 +492,7 @@ pub fn rank(base:&[f64],duration:f64,source:u32,brief:&str,data:Inference)->Rank
     }
     let mut weights=vec![0.0_f64;base.len()];
     let mut subject_support=if outdoors.is_empty(){Vec::new()}else{vec![0.0_f64;base.len()]};
-    let mut protected=Vec::new();
+    let mut protected=Vec::new();let mut activity_spans=Vec::new();
     let mut evidence=Vec::<Observed>::new();
     for (window,label,relevance) in &matches{
         // Confidence is the model's score, not a verified occurrence. A
@@ -405,6 +511,7 @@ pub fn rank(base:&[f64],duration:f64,source:u32,brief:&str,data:Inference)->Rank
         }
         let lo=(window.start/duration*source as f64).floor() as u32;
         let hi=(window.end/duration*source as f64).ceil().min(source as f64) as u32;
+        if strength>=0.30&&hi>lo&&outdoors.contains(&normalized(&label.label).as_str()){activity_spans.push((lo,hi,selection));}
         if strength>=0.30&&hi>lo&&(outdoors.is_empty()||!visual_context(&label.label)){
             protected.push((lo,hi,strength));
         }
@@ -423,12 +530,47 @@ pub fn rank(base:&[f64],duration:f64,source:u32,brief:&str,data:Inference)->Rank
         }
     }
     evidence.sort_by(|a,b|b.score.total_cmp(&a.score));evidence.truncate(6);evidence.sort_by(|a,b|a.start.total_cmp(&b.start));
-    Ranked{values,protected,subject_support,report:Report::Inferred{backend,model:data.model,windows:data.windows.len(),sampled_frames:data.sample_count,relevant:matches.len(),evidence}}
+    Ranked{values,protected,subject_support,activity_spans,report:Report::Inferred{backend,model:data.model,windows:data.windows.len(),sampled_frames:data.sample_count,relevant:matches.len(),evidence}}
 }
 
 #[cfg(test)]
 mod tests {
  use super::*;
+ #[cfg(target_os="linux")]
+ #[tokio::test]
+ async fn cancelled_crop_helper_terminates_its_decoder_group(){
+   use tokio::io::{AsyncBufReadExt,BufReader};
+   let mut command=Command::new("/bin/sh");
+   command.args(["-c","sleep 30 & echo $!; wait"]).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).process_group(0);
+   let mut child=command.spawn().unwrap();
+   let mut reader=BufReader::new(child.stdout.take().unwrap());
+   let mut line=String::new();
+   timeout(Duration::from_secs(2),reader.read_line(&mut line)).await.unwrap().unwrap();
+   let pid:u32=line.trim().parse().unwrap();
+   terminate_crop_group(&mut child).await;
+   assert!(child.id().is_none());
+   let proc=std::path::PathBuf::from(format!("/proc/{pid}/stat"));
+   for _ in 0..20{
+       if std::fs::read_to_string(&proc).ok().is_none_or(|s|s.rsplit_once(") ").is_some_and(|(_,fields)|fields.starts_with("Z "))){return}
+       sleep(Duration::from_millis(25)).await;
+   }
+   panic!("crop decoder survived its cancelled process group");
+ }
+ #[test]
+ fn crop_probe_correlates_numeric_request_and_fixed_margins(){
+   let frames=vec![CropProbe{id:1,time:1.0,rect:[0.2,0.0,0.51640625,1.0]}];
+   let mut j=serde_json::json!({"model":"tinyclip-vit8m-16-text3m-yfcc15m-int8-v1","version":1,"activity":"surfing","display_width":1280,"display_height":720,"observations":[{"id":1,"time":1.0,"actual_time":1.033,"scores":[0.2,0.14,0.15,0.12,0.13,0.12]}]});
+   let decode=|j:&serde_json::Value|decode_crop_response(&serde_json::to_vec(j).unwrap(),"surfing",&frames,16./9.,10.);
+   assert!((decode(&j).unwrap()[0]-0.05).abs()<1e-9);
+   j["observations"][0]["id"]=2.into();assert!(decode(&j).is_err());
+   j["observations"][0]["id"]=1.into();j["observations"][0]["actual_time"]=1.4.into();assert!(decode(&j).is_err());
+   j["observations"][0]["actual_time"]=1.033.into();j["observations"][0]["scores"][2]=1.5.into();assert!(decode(&j).is_err());
+   assert!(CropEvidence::from_three(&[0.025,0.030,-0.005]).unwrap().corroborated());
+   assert!(CropEvidence::from_three(&[-0.03,0.002,-0.02]).unwrap().competing());
+   assert!(!CropEvidence::from_three(&[0.2,0.001,-0.005]).unwrap().corroborated());
+   assert_eq!(crop_activity("surfing at the beach"),Some("surfing"));assert_eq!(crop_activity("ice climbing expedition"),Some("ice climbing"));
+   assert_eq!(crop_activity("hiking and surfing"),None);assert_eq!(crop_activity("generic sports"),None);
+ }
  #[test]
  fn strict_observations_and_bounds(){
    let ok=br#"{"model":"movinet-a0","sample_count":12,"windows":[{"start":0,"end":2,"labels":[{"label":"blowing out candles","score":0.4}]}]}"#;
