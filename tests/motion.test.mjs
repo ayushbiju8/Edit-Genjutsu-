@@ -30,3 +30,12 @@ test('half-open frame membership tolerates persisted f64 boundary drift',()=>{
  assert.equal(frameContains(b,20/30),true);
  assert.equal(frameContains(b,23/30),false);
 });
+
+test('crop keyframes use clip-local frame and independent layer transform',async()=>{
+ const {localFrame,sampleProperty,motion}=await import('../web/motion.mjs');
+ const c={start:3.2,motion:'none',motion_offset:8,x:12,scale:1.2,effects:{crop_focus_x:.2,crop_zoom:1.1},keyframes:[{property:'crop_focus_x',frame:30,value:.8},{property:'crop_zoom',frame:30,value:1.18}]};
+ assert.equal(localFrame(c,3.7,30),15);
+ assert.ok(Math.abs(sampleProperty(c,'crop_focus_x',15)-.5)<1e-6);
+ assert.ok(Math.abs(sampleProperty(c,'crop_zoom',15)-1.14)<1e-6);
+ assert.equal(motion(c,3.7,30).x,12);assert.equal(motion(c,3.7,30).s,1.2);
+});

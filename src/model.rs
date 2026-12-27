@@ -90,6 +90,9 @@ impl Clip {
             Property::Scale => self.scale,
             Property::Rotation => self.rotation,
             Property::Opacity => self.opacity,
+            Property::CropFocusX => self.effects.crop_focus_x.unwrap_or(0.5),
+            Property::CropFocusY => self.effects.crop_focus_y.unwrap_or(0.5),
+            Property::CropZoom => self.effects.crop_zoom.unwrap_or(1.),
         }
     }
     pub fn visible_track(&self) -> bool {
@@ -426,6 +429,10 @@ impl Project {
             if !c.visible_track() && !c.keyframes.is_empty() {
                 return Err("Keyframes require a visual clip".into());
             }
+            let crop_keys=c.keyframes.iter().any(|k|k.property.is_crop());
+            if crop_keys && (c.track!="Media"||c.asset_id.is_empty()||c.effects.fit!="cover"||c.effects.inset.is_some()) {
+                return Err("Crop keyframes require source-backed cover Media without a full-source inset".into());
+            }
             keyframes::validate(
                 &c.keyframes,
                 (c.duration * self.fps as f64 + 1e-6).floor() as u32,
@@ -436,6 +443,9 @@ impl Project {
                     .iter()
                     .find(|a| a.id == c.asset_id)
                     .ok_or("Unknown asset")?;
+                if crop_keys && (!matches!(a.kind.as_str(),"image"|"video")||a.efhub_capture.is_some()) {
+                    return Err("Crop keyframes require actual image/video Media without a protected EFHub capture".into());
+                }
                 if c.track == "Media" && a.kind == "audio"
                     || ["Voice", "Music", "SFX"].contains(&c.track.as_str()) && a.kind != "audio"
                 {

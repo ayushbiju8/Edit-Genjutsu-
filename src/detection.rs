@@ -1,0 +1,120 @@
+//! Optional, trusted local NanoDet detector. Observations are class/box
+//! hypotheses, not verified identity, activity or action recognition.
+use serde::Deserialize;
+use std::{path::{Path,PathBuf},process::Stdio,sync::atomic::{AtomicBool,Ordering},time::Duration};
+use tokio::{io::AsyncReadExt,process::Command,time::{sleep,timeout}};
+
+const MODEL:&str="opencv-nanodet-2022nov-fp32-v1";
+const MAX_OUTPUT:usize=256*1024;
+const MAX_SAMPLES:u32=120;
+const MODEL_BYTES:u64=3_800_954;
+const CANCELLED:&str="Footage analysis cancelled";
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum SubjectClass{Person,Bicycle,Car,Motorcycle}
+impl SubjectClass{
+    pub fn id(self)->u32{match self{Self::Person=>0,Self::Bicycle=>1,Self::Car=>2,Self::Motorcycle=>3}}
+    pub fn label(self)->&'static str{match self{Self::Person=>"person",Self::Bicycle=>"bicycle",Self::Car=>"car",Self::Motorcycle=>"motorcycle"}}
+}
+/// Only known explicit topics select a detector class. A generic graphic or
+/// abstract product brief does not imply a detectable person or vehicle.
+pub fn class_for_brief(brief:&str)->Option<SubjectClass>{
+    let t=format!(" {} ",brief.to_ascii_lowercase().split(|c:char|!c.is_alphanumeric()).filter(|x|!x.is_empty()).collect::<Vec<_>>().join(" "));
+    let has=|xs:&[&str]|xs.iter().any(|x|t.contains(&format!(" {x} ")));
+    if has(&["motorcycle","motorbike","motorcycles","motorbikes","rx100"]){Some(SubjectClass::Motorcycle)}
+    else if has(&["bicycle","bicycles","cycling","cyclist","cyclists"]){Some(SubjectClass::Bicycle)}
+    else if has(&["car","cars","automobile"]){Some(SubjectClass::Car)}
+    else if has(&["person","people","climber","climbers","climbing","hiker","hiking","runner","running","athlete","athletes","dancer","dancing","birthday"]){Some(SubjectClass::Person)}
+    else{None}
+}
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct Box2{pub l:f64,pub t:f64,pub r:f64,pub b:f64}
+impl Box2{
+    pub fn w(self)->f64{self.r-self.l}
+    pub fn h(self)->f64{self.b-self.t}
+    pub fn center(self)->(f64,f64){((self.l+self.r)*0.5,(self.t+self.b)*0.5)}
+    pub fn intersection(self,other:Self)->f64{(self.r.min(other.r)-self.l.max(other.l)).max(0.)*(self.b.min(other.b)-self.t.max(other.t)).max(0.)}
+    pub fn iou(self,other:Self)->f64{let i=self.intersection(other);i/(self.w()*self.h()+other.w()*other.h()-i).max(1e-9)}
+    pub fn visible_in(self,crop:Self)->f64{self.intersection(crop)/(self.w()*self.h()).max(1e-9)}
+}
+#[derive(Clone,Debug,Deserialize,PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationBox{pub class_id:u32,pub label:String,pub score:f64,pub x1:f64,pub y1:f64,pub x2:f64,pub y2:f64}
+impl ObservationBox{pub fn rect(&self)->Box2{Box2{l:self.x1,t:self.y1,r:self.x2,b:self.y2}}}
+#[derive(Clone,Debug,Deserialize,PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FrameObservation{pub time:f64,pub boxes:Vec<ObservationBox>}
+#[derive(Clone,Debug,Deserialize,PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Observations{pub model:String,pub sample_count:u32,pub display_width:u32,pub display_height:u32,pub frames:Vec<FrameObservation>}
+impl Observations{
+    pub fn decode(bytes:&[u8],duration:f64,class:SubjectClass)->Result<Self,()>{
+        if bytes.len()>MAX_OUTPUT||!duration.is_finite()||duration<=0.||duration>300.{return Err(())}
+        let o:Self=serde_json::from_slice(bytes).map_err(|_|())?;
+        if o.model!=MODEL||o.sample_count==0||o.sample_count>MAX_SAMPLES||o.frames.len()!=o.sample_count as usize||
+          !(1..=32768).contains(&o.display_width)||!(1..=32768).contains(&o.display_height){return Err(())}
+        let mut previous=-1.;
+        for f in &o.frames{
+            if !f.time.is_finite()||f.time<0.||f.time>duration+0.05||f.time<=previous||f.boxes.len()>12{return Err(())}
+            previous=f.time;
+            for b in &f.boxes{
+                if b.class_id!=class.id()||b.label!=class.label()||!b.score.is_finite()||!(0.35..=1.).contains(&b.score)
+                    ||![b.x1,b.y1,b.x2,b.y2].iter().all(|x|x.is_finite()&&(0.0..=1.0).contains(x))
+                    ||b.x2-b.x1<0.0039||b.y2-b.y1<0.0039{return Err(())}
+            }
+        }
+        Ok(o)
+    }
+    pub fn aspect(&self)->f64{self.display_width as f64/self.display_height as f64}
+}
+fn regular(path:&Path,limit:u64,suffix:Option<&str>)->Result<PathBuf,()>{
+    if !path.is_absolute()||suffix.is_some_and(|x|path.extension().and_then(|e|e.to_str())!=Some(x)){return Err(())}
+    let meta=std::fs::symlink_metadata(path).map_err(|_|())?;
+    if !meta.file_type().is_file()||meta.len()==0||meta.len()>limit{return Err(())}
+    path.canonicalize().map_err(|_|())
+}
+async fn cancelled(cancel:&AtomicBool){while !cancel.load(Ordering::Relaxed){sleep(Duration::from_millis(100)).await;}}
+/// No user text or keys delivered to the helper. Only explicit trusted
+/// configuration, the selected original source, and a fixed class label.
+pub async fn infer(path:&Path,duration:f64,class:SubjectClass,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
+    if cancel.load(Ordering::Relaxed){return Err(CANCELLED.into())}
+    let config=(std::env::var_os("EG_DETECTOR_PYTHON"),std::env::var_os("EG_DETECTOR_HELPER"),std::env::var_os("EG_DETECTOR_MODEL"));
+    let (Some(py),Some(helper),Some(model))=config else{return Ok(Err("local detector not configured"))};
+    let (py,helper,model)=(PathBuf::from(py),PathBuf::from(helper),PathBuf::from(model));
+    if regular(&py,128_000_000,None).is_err()||regular(&helper,1_000_000,Some("py")).is_err()||regular(&model,MODEL_BYTES,Some("onnx")).is_err(){return Ok(Err("invalid local detector configuration"))}
+    let path=match regular(path,200*1024*1024,None){Ok(p)=>p,Err(_)=>return Ok(Err("invalid original source"))};
+    // Bounded coarse source scan; exact actual source sample times go back
+    // through JSON. More detailed shot-local tracking can refine separately.
+    let samples=((duration/1.4).ceil()as u32).clamp(8,48);
+    let mut cmd=Command::new(py);
+    cmd.args(["-I","-B"]).arg(helper).arg("--video").arg(path).arg("--model").arg(model)
+        .arg("--duration").arg(format!("{duration:.6}")).arg("--max-samples").arg(samples.to_string())
+        .arg("--classes").arg(class.label()).arg("--tiled");
+    cmd.env_clear();
+    for key in ["PATH","LD_LIBRARY_PATH","LANG","LC_ALL","SystemRoot"]{if let Some(x)=std::env::var_os(key){cmd.env(key,x);}}
+    cmd.env("ORT_DISABLE_TELEMETRY","1").env("OMP_NUM_THREADS","2").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    let task=async{
+        let mut child=cmd.spawn().map_err(|_|"detector helper could not start")?;
+        let out=child.stdout.take().ok_or("missing detector output")?;
+        let mut bytes=Vec::new();out.take((MAX_OUTPUT+1)as u64).read_to_end(&mut bytes).await.map_err(|_|"detector output unreadable")?;
+        if bytes.len()>MAX_OUTPUT{return Err("detector output exceeded limit")}
+        if !child.wait().await.map_err(|_|"detector process incomplete")?.success(){return Err("detector helper did not finish")}
+        Observations::decode(&bytes,duration,class).map_err(|_|"invalid detector observations")
+    };
+    tokio::select!{biased;_=cancelled(cancel)=>Err(CANCELLED.into()),v=timeout(Duration::from_secs(112),task)=>Ok(v.unwrap_or(Err("local detector exceeded time limit")))}
+}
+#[cfg(test)]mod tests{
+ use super::*;
+ #[test]fn requested_classes_and_bbox_visibility(){
+  assert_eq!(class_for_brief("ice climbing in Norway"),Some(SubjectClass::Person));
+  assert_eq!(class_for_brief("RX100 cinematic"),Some(SubjectClass::Motorcycle));assert_eq!(class_for_brief("abstract title sequence"),None);
+  let a=Box2{l:0.1,t:0.1,r:0.3,b:0.3};let b=Box2{l:0.2,t:0.,r:0.4,b:0.4};
+  assert!((a.visible_in(b)-0.5).abs()<1e-6);assert!((a.iou(a)-1.).abs()<1e-6);
+ }
+ #[test]fn strict_observations(){
+  let j=br#"{"model":"opencv-nanodet-2022nov-fp32-v1","sample_count":1,"display_width":1920,"display_height":1012,"frames":[{"time":0,"boxes":[{"class_id":0,"label":"person","score":0.6,"x1":0.4,"y1":0.3,"x2":0.6,"y2":0.9}]}]}"#;
+  assert!(Observations::decode(j,5.,SubjectClass::Person).is_ok());
+  assert!(Observations::decode(j,5.,SubjectClass::Car).is_err());
+  let bad=std::str::from_utf8(j).unwrap().replace("\"x2\":0.6","\"x2\":0.2");assert!(Observations::decode(bad.as_bytes(),5.,SubjectClass::Person).is_err());
+ }
+}

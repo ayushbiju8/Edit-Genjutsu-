@@ -22,7 +22,7 @@ import {initYoutubeReference,syncYoutubeReference} from "./youtube.mjs";
 import {initSources,syncSources,sourceBusy,syncSourceExport} from "./sources.mjs";
 import {initProxyControls,syncProxyControls,proxyBusy,loadVisualAsset,seekVideo,loadStrictVideoFrame,releaseVisualCache,seekTarget,expectedVideoFrame} from "./proxy.mjs";
 import {initAudioControls, refreshAudioControls, audioRoles, audioCaptionMode, trackForAsset, attachWaveform, syncAudioFades, readAudioFades, audioGainAt} from "./audio.mjs";
-import {drawSource,mediaLayers,fadeKeys,installMediaEffectsInspector,syncMediaEffectsInspector,readMediaEffects} from "./effects.mjs";
+import {drawSource,mediaLayers,fadeKeys,installMediaEffectsInspector,syncMediaEffectsInspector,readMediaEffects,reconcileCropKeyframes} from "./effects.mjs";
 import {TimelineNavigator,clipFrames,snapFrames,dragClipFrames} from "./timeline.mjs";
 import {WorkerPresence} from "./presence.mjs";
 import {LINEAR,CURVES,LIMITS,clamp,baseValue,keysFor,sampleProperty,motion,frameContains} from "./motion.mjs";
@@ -287,6 +287,7 @@ $('apply').onclick=()=>{const c=currentClip();if(!c)return;const next={...c,text
  if(c.track==='Media'){try{next.effects=readMediaEffects(c)}catch(e){toast(e.message,true);return}}
  if(c.track==='Scenes'){next.layout=$('clipLayout').value;next.style=$('clipTheme').value;try{next.transition=readSceneTransition();next.presentation=readPresentation()}catch(e){toast(e.message,true);return}}
  if(c.track==='Media'||['Voice','Music','SFX'].includes(c.track)){const v=$('clipAsset').value,a=project.assets.find(x=>'asset:'+x.id===v);next.asset_id=a?.id||'';if(c.track==='Media')next.style=a?'media':v.startsWith('shape:')?v.slice(6):'orbit';next.source_in=a&&a.kind!=='image'?framesnap(Number($('clipSource').value)):0;if(a&&a.duration>0&&a.kind!=='image'){const max=Math.floor((a.duration-next.source_in)*project.fps+1e-6)/project.fps;next.duration=Math.min(next.duration,max)}if(c.track!=='Media'){next.volume=clamp(Number($('clipVolume').value),0,1);try{Object.assign(next,readAudioFades(next))}catch(e){toast(e.message,true);return}}}
+ if(c.track==='Media')next.keyframes=reconcileCropKeyframes(c,next,project.assets.find(a=>a.id===next.asset_id));
  edit({op:'update',clip:next})};
 $('remove').onclick=async()=>{if(selected){if(await edit({op:'remove',id:selected}))select(null)}};
 $('split').onclick=()=>selected&&edit({op:'split',id:selected,at:framesnap(time)});

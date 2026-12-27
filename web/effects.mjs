@@ -1,5 +1,5 @@
 // Local compositor tools shared by preview and exported frame rendering.
-import {motion,LINEAR,clamp,frameContains} from './motion.mjs';
+import {motion,LINEAR,clamp,frameContains,localFrame,sampleProperty,CROP_PROPERTIES,isCropProperty,baseValue} from "./motion.mjs";
 import {mediaGeometry} from './presentation.mjs';
 export const DEFAULT_EFFECTS=Object.freeze({
   layer:0,fit:'cover',frame:true,brightness:1,contrast:1,saturation:1,blur:0,ambient:false
@@ -28,6 +28,19 @@ export function focusedFitRect(w,h,fit,width,height,focusX,focusY,cropZoom){
  const sw=r[2]*z,sh=r[3]*z;
  return [-width/2-clamp(sw*x-width/2,0,Math.max(0,sw-width)),
          -height/2-clamp(sh*y-height/2,0,Math.max(0,sh-height)),sw,sh];
+}
+export function cropRectAtTime(w,h,clip,t,fps,width,height){
+ const e=effectsOf(clip);
+ if(e.fit!=='cover'||e.inset||!(clip.keyframes||[]).some(k=>isCropProperty(k.property))) return focusedFitRect(w,h,e.fit,width,height,e.crop_focus_x,e.crop_focus_y,e.crop_zoom);
+ const f=localFrame(clip,t,fps);
+ const values=CROP_PROPERTIES.map(prop=>sampleProperty(clip,prop,f));
+ return focusedFitRect(w,h,e.fit,width,height,...values);
+}
+export function reconcileCropKeyframes(previous,next,asset){
+ const valid=next.track==='Media'&&next.effects?.fit==='cover'&&!next.effects?.inset&&asset?.id===next.asset_id&&['image','video'].includes(asset?.kind)&&!asset.efhub_capture;
+ const original=previous.keyframes||[];
+ const sourceChanged=next.asset_id!==previous.asset_id||next.source_in!==previous.source_in;
+ return original.filter(k=>!isCropProperty(k.property)||(valid&&!sourceChanged&&baseValue(previous,k.property)===baseValue(next,k.property)));
 }
 export function filterString(e,canvasWidth=1080,logicalWidth=1080){
  const filters=[];
@@ -121,7 +134,7 @@ export function drawSource(ctx,loaded,clip,t,fps,spec,accent,canvasWidth){
   const w=loaded.videoWidth||loaded.naturalWidth,h=loaded.videoHeight||loaded.naturalHeight;
   if(!w||!h)return;
   ctx.beginPath();ctx.rect(-g.width/2,-g.height/2,g.width,g.height);ctx.clip();
-  const foreground=focusedFitRect(w,h,e.fit,g.width,g.height,e.crop_focus_x,e.crop_focus_y,e.crop_zoom);
+  const foreground=cropRectAtTime(w,h,clip,t,fps,g.width,g.height);
   if(e.ambient&&e.fit==='contain'&&spec.fullBleed&&!e.inset&&(loaded.naturalWidth||(loaded.videoWidth&&loaded.readyState>=2)))
    drawAmbientBars(ctx,loaded,g,foreground);
   const filter=filterString(e,canvasWidth,spec.canvasW||1080);
@@ -159,6 +172,7 @@ function labeled(parent,name,el){
  const label=document.createElement('label');label.append(document.createTextNode(name+' '),el);parent.append(label);return el;
 }
 export function installMediaEffectsInspector(onFade,onSelect){
+ const keyPicker=$('kfProperty'); if(keyPicker)for(const [prop,label]of [['crop_focus_x','Crop focus X'],['crop_focus_y','Crop focus Y'],['crop_zoom','Crop magnification']]){if(![...keyPicker.options].some(o=>o.value===prop)){const opt=new Option(label,prop);opt.disabled=true;keyPicker.append(opt);}}
  const panel=document.createElement('details');panel.id='mediaEffects';panel.hidden=true;
  const title=document.createElement('summary');title.textContent='Media effects & layer';panel.append(title);
  const layerClip=document.createElement('select');layerClip.id='effectLayerClip';layerClip.onchange=()=>onSelect(layerClip.value);labeled(panel,'Layer clip',layerClip);
@@ -199,6 +213,7 @@ export function syncMediaEffectsInspector(c,locked,project){
  const fields=[['effectLayer','layer'],['effectBrightness','brightness'],['effectContrast','contrast'],['effectSaturation','saturation'],['effectBlur','blur'],['effectFit','fit']];
  for(const [id,key]of fields){$(id).value=e[key];$(id).disabled=locked||!media||(key!=='layer'&&!c?.asset_id)||(inset&&key!=='layer')}
  const ambient=$('effectAmbient'),asset=media?project?.assets.find(a=>a.id===c.asset_id):null,source=!!asset&&['image','video'].includes(asset.kind)&&!inset&&!asset.efhub_capture;
+ const keyPicker=$('kfProperty'); if(keyPicker){const cropAvailable=source&&e.fit==='cover';for(const opt of keyPicker.options)if(isCropProperty(opt.value))opt.disabled=!cropAvailable;if(!cropAvailable&&isCropProperty(keyPicker.value))keyPicker.value='x';}
  ambient.parentElement.hidden=!source;
  ambient.dataset.available=String(source&&!locked);
  ambient.checked=!!e.ambient&&e.fit==='contain';ambient.disabled=!source||locked||e.fit!=='contain';

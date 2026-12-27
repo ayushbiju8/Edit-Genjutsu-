@@ -16,6 +16,8 @@ mod reference_style;
 mod reference_edit;
 mod reframe;
 mod diversity;
+mod detection;
+mod subject_track;
 mod shortform;
 mod footage_audio;
 mod semantic;
@@ -1972,11 +1974,15 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     let rhythm_strength=reference_rhythm_strength(&profile,&g.brief,g.preserve_original_audio);
     let fast_abrupt_target=if rhythm_strength==0.&&!reference_edit::fast_cadence_opt_out(&g.brief){reference_edit::corroborated_fast_cadence(&profile)}else{None};
     let (plan,report,rhythm)=footage::analyze_with_style_and_rhythm(&a.root,&raw,fps,want,&g.brief,&a.cancel,
-        target,profile.cadence.confidence,profile.cadence.duration_fractions,rhythm_strength,fast_abrupt_target,g.reference_short_form).await?;
+        target,profile.cadence.confidence,profile.cadence.duration_fractions,rhythm_strength,fast_abrupt_target,g.reference_short_form,if g.reference_short_form&&g.reference_fill_crop{Some(if profile.landscape{16./9.}else{9./16.})}else{None}).await?;
     if plan.duration_frames<requested{
         job_event(a,"Director","planning",&format!("Requested {:.2}s; verified original footage supplies {:.2}s. Keeping available frames without repetition or retiming.",requested as f64/fps as f64,plan.duration_frames as f64/fps as f64)).await;
     }else if plan.duration_frames>plan.source_frames.saturating_mul(3).saturating_div(4){
         job_event(a,"Director","planning","Honoring the selected duration; limited unused original footage may require fewer genuine cuts than the reference.").await;
+    }
+    if let Some(obs)=rhythm.detector.as_ref(){
+        job_event(a,"Assets","editing",&format!("Local NanoDet visual hypotheses: {} original source samples, {} with requested-class boxes. No identity or action claim.",obs.sample_count,obs.frames.iter().filter(|f|!f.boxes.is_empty()).count())).await;
+        if rhythm.detector_applied{job_event(a,"Cut","planning",&format!("Crop-aware focal selection: bounded observed support {:.3} to {:.3}, {} genuine shots.",rhythm.detector_before,rhythm.detector_after,plan.shots.len())).await;}
     }
     if rhythm.subject_first_applied{
         job_event(a,"Cut","planning",&format!("Subject-first: selected {} sustained original shots after measured focal-cue improvement {:.3} to {:.3}; no claim of object recognition.",plan.shots.len(),rhythm.subject_before,rhythm.subject_after)).await;
@@ -2043,11 +2049,32 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
         let polish=if g.reference_short_form{
             if g.reference_fill_crop{
                 let semantic_order_safe=match &report{semantic::Report::Inferred{relevant,..}=>*relevant==0,_=>true};
-                let allow_montage=!plan.has_audio&&semantic_order_safe&&shortform::montage_allowed(&g.brief);
+                let allow_montage=rhythm.detector.is_none()&&!plan.has_audio&&semantic_order_safe&&shortform::montage_allowed(&g.brief);
                 let diverse=allow_montage&&shortform::diverse_montage_allowed(&g.brief);
                 let lower=g.brief.to_lowercase();
                 let zoom_allowed=!["no zoom","keep framing","static framing","no crop zoom","no magnification"].iter().any(|x|lower.contains(x));
                 (ordered_plan,framing)=shortform::apply_framing(&mut next,&plan,&focus,&crop_samples,allow_montage,diverse,zoom_allowed)?;
+                if let Some(obs)=rhythm.detector.as_ref(){
+                    let target_aspect=next.width as f64/next.height as f64;
+                    let mut tracked=0;
+                    for c in next.clips.iter_mut().filter(|c|c.track=="Media"&&c.asset_id==raw.id&&c.effects.fit=="cover"&&c.effects.inset.is_none()){
+                        if let Some(points)=subject_track::crop_path(obs,target_aspect,c.source_in,c.duration,fps){
+                            // Dynamic crop is inside the unchanged aperture.
+                            // Clear only automatic crop property keys; source
+                            // PTS, layer transforms and prior authored keys remain.
+                            c.effects.crop_zoom=None;
+                            c.effects.crop_focus_x=None;c.effects.crop_focus_y=None;
+                            c.keyframes.retain(|k|!k.property.is_crop());
+                            for (frame,x,y) in points{
+                                c.keyframes.push(crate::keyframes::Keyframe::new(crate::keyframes::Property::CropFocusX,frame,x,crate::keyframes::LINEAR));
+                                c.keyframes.push(crate::keyframes::Keyframe::new(crate::keyframes::Property::CropFocusY,frame,y,crate::keyframes::LINEAR));
+                            }
+                            tracked+=1;
+                        }
+                    }
+                    if tracked>0{job_event(a,"Motion","editing",&format!("Added editable crop trajectories for {} shots with measured focal-box visibility gain; no identity claim.",tracked)).await;}
+                }
+
             }
             let hook=shortform::hook_text(g.reference_hook.as_deref(),&g.brief);
             shortform::apply(&mut next,&ordered_plan,hook.as_deref(),accents.as_ref(),original.is_some())

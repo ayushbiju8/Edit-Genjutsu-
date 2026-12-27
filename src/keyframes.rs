@@ -11,9 +11,13 @@ pub enum Property {
     Scale,
     Rotation,
     Opacity,
+    CropFocusX,
+    CropFocusY,
+    CropZoom,
 }
 impl Property {
-    pub const ALL: [Self; 5] = [Self::X, Self::Y, Self::Scale, Self::Rotation, Self::Opacity];
+    pub const ALL: [Self; 8] = [Self::X, Self::Y, Self::Scale, Self::Rotation, Self::Opacity, Self::CropFocusX, Self::CropFocusY, Self::CropZoom];
+    pub fn is_crop(self) -> bool { matches!(self, Self::CropFocusX | Self::CropFocusY | Self::CropZoom) }
     pub fn limits(self) -> (f64, f64) {
         match self {
             Self::X => (-2160., 2160.),
@@ -21,6 +25,8 @@ impl Property {
             Self::Scale => (0.1, 4.),
             Self::Rotation => (-360., 360.),
             Self::Opacity => (0., 1.),
+            Self::CropFocusX | Self::CropFocusY => (0., 1.),
+            Self::CropZoom => (1., 1.18),
         }
     }
 }
@@ -240,6 +246,27 @@ mod tests {
         }
         assert!(validate(&l, 13).is_ok());
         assert!(validate(&r, 17).is_ok());
+    }
+    #[test]
+    fn animated_crop_split_and_limits() {
+        let keys=vec![
+            Keyframe::new(Property::CropFocusX,6,0.8,EASE_OUT),
+            Keyframe::new(Property::CropFocusX,30,0.1,LINEAR),
+            Keyframe::new(Property::CropFocusY,0,0.7,LINEAR),
+            Keyframe::new(Property::CropZoom,0,1.,LINEAR),
+            Keyframe::new(Property::CropZoom,30,1.18,LINEAR),
+        ];
+        let base=|p|if p==Property::CropZoom{1.}else{0.25};
+        let (l,r)=split(&keys,base,13);
+        for prop in [Property::CropFocusX,Property::CropFocusY,Property::CropZoom] {
+            for n in 0..=30{
+                let got=if n<=13{sample(&l,prop,base(prop),n as f64)}else{sample(&r,prop,base(prop),(n-13)as f64)};
+                assert!((got-sample(&keys,prop,base(prop),n as f64)).abs()<1e-6);
+            }
+        }
+        assert!(validate(&l,13).is_ok()&&validate(&r,17).is_ok());
+        for bad in [0.99,1.181,f64::NAN]{assert!(validate(&[Keyframe::new(Property::CropZoom,0,bad,LINEAR)],1).is_err());}
+        assert_eq!(serde_json::to_string(&Property::CropFocusX).unwrap(),"\"crop_focus_x\"");
     }
     #[test]
     fn duplicate_out_of_range_rejected() {

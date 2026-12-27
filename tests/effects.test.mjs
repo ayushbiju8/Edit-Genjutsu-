@@ -59,3 +59,22 @@ test('fade presets author real keys at exact visible frames, retain other animat
  assert.throws(()=>fadeKeys({duration:1/30},'out',1,30));
  assert.throws(()=>fadeKeys(clip,'in',0,30));
 });
+
+test('animated crop stays in fixed aperture and manual edits reconcile only crop keys',async()=>{
+ const {cropRectAtTime,reconcileCropKeyframes}=await import('../web/effects.mjs');
+ const c={track:'Media',asset_id:'a',source_in:0,start:2,duration:1,effects:{fit:'cover',crop_focus_x:.2,crop_zoom:1.04},keyframes:[
+ {property:'crop_focus_x',frame:30,value:.8},{property:'crop_focus_y',frame:0,value:0},{property:'crop_focus_y',frame:30,value:1},{property:'crop_zoom',frame:30,value:1.18},{property:'x',frame:0,value:12}]};
+ const a={id:'a',kind:'video'};
+ for(let f=0;f<=30;f++){
+  const [x,y,w,h]=cropRectAtTime(1920,1012,c,2+f/30,30,720,1280);
+  assert.ok(x<=-360+1e-5&&y<=-640+1e-5&&x+w>=360-1e-5&&y+h>=640-1e-5);
+  assert.ok(Math.abs(w/h-1920/1012)<1e-6);
+ }
+ assert.deepEqual(cropRectAtTime(1920,1012,c,2.5,30,720,1280),cropRectAtTime(1920,1012,c,2.5,30,720,1280));
+ assert.equal(reconcileCropKeyframes(c,c,a).length,5);
+ for(const changed of [{...c,asset_id:'b'},{...c,source_in:1},{...c,effects:{fit:'contain'}}]){
+   assert.deepEqual(reconcileCropKeyframes(c,changed,a).map(k=>k.property),['x']);
+ }
+ assert.equal(reconcileCropKeyframes(c,{...c,effects:{...c.effects,crop_focus_x:.7}},a).filter(k=>k.property==='crop_focus_x').length,0);
+ assert.deepEqual(reconcileCropKeyframes(c,c,{...a,efhub_capture:{}}).map(k=>k.property),['x']);
+});

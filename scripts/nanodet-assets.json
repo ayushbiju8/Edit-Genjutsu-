@@ -1,0 +1,15 @@
+{
+  "id": "opencv-nanodet-2022nov-fp32-v1",
+  "revision": "5bfd47077350a726ad440dd7bd1e1e35e8ebcfb2",
+  "model": {
+    "url": "https://huggingface.co/opencv/object_detection_nanodet/resolve/5bfd47077350a726ad440dd7bd1e1e35e8ebcfb2/object_detection_nanodet_2022nov.onnx",
+    "sha256": "4b82da9944b88577175ee23a459dce2e26e6e4be573def65b1055dc2d9720186",
+    "bytes": 3800954
+  },
+  "model_license": "Apache-2.0",
+  "license_path": "licenses/NANODET_APACHE-2.0.txt",
+  "license_source": "https://huggingface.co/opencv/object_detection_nanodet/blob/5bfd47077350a726ad440dd7bd1e1e35e8ebcfb2/LICENSE",
+  "licensing_statement": "https://github.com/opencv/opencv_zoo/tree/main/models/object_detection_nanodet",
+  "upstream_preprocessing": "https://huggingface.co/opencv/object_detection_nanodet/blob/5bfd47077350a726ad440dd7bd1e1e35e8ebcfb2/nanodet.py",
+  "scope": "Optional local CPU visual hypotheses. Not action recognition, identity recognition, or guaranteed subject visibility. Official small-object accuracy is limited. Weights not bundled in this experimental source branch."
+}
