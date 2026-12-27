@@ -343,3 +343,21 @@ off the async worker, checks cancellation, and either applies editable
 per-clip factors or retains the conservative previous grade. Native
 clip timing, original audio, transitions, containment and source references
 remain unchanged. See REFERENCE_EDIT.md for scope and opt-outs.
+
+
+## v0.33 — corroborated fast cadence and bounded strict decoder recovery
+
+The reference editor can evaluate a single faster source-only plan when
+repeated strongly abrupt short-duration evidence agrees with the aggregate
+mean. The standard already quality-gated selection is the comparator;
+the alternative must preserve raw quality and protected intervals,
+have sufficient sample density, real non-overlap gaps, and improve
+the aggregate median/mean pacing. Existing audio rhythm behavior is unchanged.
+
+Strict export still uses the native original PTS index and fresh browser
+frame-presentation evidence. A pending slow original decoder may wait
+up to a hard 12-second deadline rather than interrupting an in-progress
+seek at four seconds. When a recovery is needed, it chooses a distinct
+known interval excluding the current and last observed presentation,
+then confirms the intended original frame again. Missing confirmation
+still aborts the export; no timer-only or proxy fallback is allowed.

@@ -176,6 +176,40 @@ export function expectedVideoFrame(timing,target){
  return {index,pts:p,tolerance:Math.min(.0015,left/3,right/3)};
 }
 const ptsMatches=(a,b)=>Number.isFinite(a)&&Math.abs(a-b.pts)<=b.tolerance;
+const STRICT_SEEK_INITIAL_MS=4000,STRICT_SEEK_ACTIVE_MAX_MS=12000;
+// A slow original VP8/long-GOP decode can still be actively seeking at
+// the first deadline. Extend only that in-progress seek, never evidence
+// acceptance, and retain a hard bound even if it never settles.
+export function strictSeekWaitRemaining(elapsed,seeking,readyState){
+ if(!Number.isFinite(elapsed)||elapsed<0)return 0;
+ const limit=seeking||readyState<2?STRICT_SEEK_ACTIVE_MAX_MS:STRICT_SEEK_INITIAL_MS;
+ return Math.max(0,limit-elapsed);
+}
+// Select a known distinct original presentation interval for the bounded
+// recovery. Do not re-seek a frame that may already be displayed, since
+// paused same-interval seeks may emit no fresh rVFC.
+export function strictSeekRecoveryTarget(timing,duration,expected,currentIndex,observedPts,confirmedPts){
+ const indexFor=(pts)=>{
+  if(!Number.isFinite(pts))return -1;
+  let floor=-1;try{floor=expectedVideoFrame(timing,pts).index}catch{}
+  // A presentation callback can report a known PTS a fraction of a
+  // millisecond early. Classify its nearest *matching* interval before
+  // falling back to the containing index; never reuse it for confirmation.
+  for(const i of [floor,floor+1])if(i>=0&&i<timing.pts.length){
+   const candidate=expectedVideoFrame(timing,timing.pts[i]);
+   if(ptsMatches(pts,candidate))return i;
+  }
+  return floor;
+ };
+ const observedIndex=indexFor(observedPts),confirmedIndex=indexFor(confirmedPts);
+ const excluded=new Set([expected.index,currentIndex,observedIndex,confirmedIndex]);
+ for(const delta of [1,-1,2,-2]){
+  const i=expected.index+delta;if(i<0||i>=timing.pts.length||excluded.has(i))continue;
+  const target=seekTarget(duration,timing.pts[i]),e=expectedVideoFrame(timing,target);
+  if(e.index===i)return {target,expected:e};
+ }
+ return null;
+}
 function compositorTurns(){
  return new Promise((resolve,reject)=>{
   let raf=null,n=0;const timer=setTimeout(()=>{if(raf!==null)cancelAnimationFrame(raf);reject(Error('Video presentation barrier exceeded 2 seconds'))},2000);
@@ -186,7 +220,7 @@ function compositorTurns(){
 async function strictSeekOnce(video,target,expected){
  strictConfirmed.delete(video);
  await new Promise((resolve,reject)=>{
-  let handle=null,raf=null,settled=false,matched=false,turns=0,finished=false;
+  let handle=null,raf=null,settled=false,matched=false,turns=0,finished=false,timer=null,lastObserved=null,matchedAt=null;
   const issued=performance.now();
   const cleanup=()=>{if(finished)return;finished=true;clearTimeout(timer);if(raf!==null)cancelAnimationFrame(raf);if(handle!==null)video.cancelVideoFrameCallback(handle);for(const n of ['seeked','loadeddata','canplay'])video.removeEventListener(n,ready);for(const n of ['error','abort','emptied'])video.removeEventListener(n,bad)};
   const precise=()=>!video.seeking&&video.readyState>=2&&Math.abs(video.currentTime-target)<.002;
@@ -204,12 +238,33 @@ async function strictSeekOnce(video,target,expected){
    handle=null;if(finished)return;
    // Ignore pre-seek callbacks and different source PTS even when
    // currentTime already claims the requested target.
-   if(Number.isFinite(m.presentationTime)&&m.presentationTime>=issued-.5&&ptsMatches(m.mediaTime,expected)){
-    matched=true;schedule();
-   }else next();
+   if(Number.isFinite(m.presentationTime)&&m.presentationTime>=issued-.5&&Number.isFinite(m.mediaTime)){
+    lastObserved=m.mediaTime;
+    if(ptsMatches(m.mediaTime,expected)){matched=true;matchedAt=performance.now();schedule();return}
+   }
+   next();
   };
   const bad=()=>{cleanup();reject(Error('Original video seek failed during strict export'))};
-  const timer=setTimeout(()=>{cleanup();reject(Error('Could not confirm original video presentation at '+expected.pts.toFixed(6)+' seconds'))},4000);
+  const deadline=()=>{
+   if(finished)return;
+   const now=performance.now(),elapsed=now-issued;
+   // A seek may settle just as its seeked/rVFC delivery is queued. Likewise
+   // exact presentation near the deadline still needs both compositor turns.
+   // Observe actual state but never synthesize a presentation callback.
+   const pendingEvents=!settled&&precise();
+   if(pendingEvents)ready();
+   let left=strictSeekWaitRemaining(elapsed,video.seeking||pendingEvents,video.readyState);
+   if(matched&&settled&&precise()&&matchedAt!==null)
+    left=Math.max(left,Math.max(0,Math.min(STRICT_SEEK_ACTIVE_MAX_MS-elapsed,2000-(now-matchedAt))));
+   // Browser timers may fire a tiny amount early. A bounded continuation
+   // allows a real pending decode to finish; only rVFC plus the existing
+   // precise readiness and compositor barriers can actually confirm it.
+   if(left>0){timer=setTimeout(deadline,Math.max(1,left));return}
+   const error=Error('Could not confirm original video presentation at '+expected.pts.toFixed(6)+' seconds (seeking '+video.seeking+', ready '+video.readyState+')');
+   error.observedPts=lastObserved;
+   cleanup();reject(error);
+  };
+  timer=setTimeout(deadline,STRICT_SEEK_INITIAL_MS);
   for(const n of ['seeked','loadeddata','canplay'])video.addEventListener(n,ready);
   for(const n of ['error','abort','emptied'])video.addEventListener(n,bad);
   try{next();video.currentTime=target;queueMicrotask(ready)}catch(e){cleanup();reject(e)}
@@ -231,13 +286,7 @@ async function strictSeekVideo(video,t,timing){
  // On a freshly loaded video, seeking inside its already displayed first
  // interval may emit no new callback. Confirm a different known PTS then
  // return, or wait for the pre-load callback on a one-frame source.
- const alternate=()=>{
-  const a=expected.index+1<timing.pts.length?expected.index+1:expected.index-1;
-  if(a<0)return null;
-  const altTarget=seekTarget(video.duration,timing.pts[a]);
-  const e=expectedVideoFrame(timing,altTarget);
-  return e.index===expected.index?null:{target:altTarget,expected:e};
- };
+ const alternate=(observedPts)=>strictSeekRecoveryTarget(timing,video.duration,expected,currentExpected()?.index,observedPts,confirmed);
  if(confirmed===undefined&&currentExpected()?.index===expected.index){
   const alt=alternate();
   if(!alt){
@@ -251,8 +300,9 @@ async function strictSeekVideo(video,t,timing){
  catch(e){
   // At most one bounded re-seek from a distinct verified interval; if
   // evidence is still missing, abort rather than draw an old frame.
-  const alt=alternate();if(!alt)throw e;
-  await strictSeekOnce(video,alt.target,alt.expected);await strictSeekOnce(video,target,expected);
+  const alt=alternate(e.observedPts);if(!alt)throw e;
+  try{await strictSeekOnce(video,alt.target,alt.expected);await strictSeekOnce(video,target,expected)}
+  catch(recovery){throw Error('Could not confirm original video presentation at '+expected.pts.toFixed(6)+' seconds after bounded recovery: '+recovery.message)}
  }
 }
 const presentedPts=new WeakMap();

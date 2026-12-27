@@ -34,6 +34,28 @@ pub fn grade(p:&ReferenceStyle)->Grade{
             saturation:ratio(p.look.saturation,raw.saturation,0.75,1.30)}
     }else{Grade{brightness:1.,contrast:1.,saturation:1.}}
 }
+/// Corroborated fast pacing is an optional planning policy, not a higher
+/// confidence score. Require repeated consistent abrupt interiors and a
+/// predominantly short duration distribution. Weak, mixed, gradual, slow
+/// and malformed evidence retain the existing source-led cadence.
+pub fn fast_cadence_opt_out(brief:&str)->bool{
+    let text=format!(" {} ",brief.to_lowercase().split(|c:char|!c.is_alphanumeric()).filter(|w|!w.is_empty()).collect::<Vec<_>>().join(" "));
+    ["slow pace","slow pacing","slower pace","slower pacing","slow edit","slower edit","longer shots","fewer cuts","no cuts","uncut"].iter().any(|q|text.contains(&format!(" {q} ")))
+}
+pub fn corroborated_fast_cadence(p:&ReferenceStyle)->Option<f64>{
+    let c=&p.cadence;
+    let t=p.transitions.as_ref()?;
+    p.validate_profile().ok()?;
+    let total=t.abrupt_candidates.checked_add(t.fade_dip_candidates)?.checked_add(t.dissolve_candidates)?;
+    if c.confidence<0.75||t.confidence<0.75||c.cut_candidates<6||t.abrupt_candidates<6
+        ||total!=c.cut_candidates||t.abrupt_candidates!=total
+        ||!(0.65..=1.30).contains(&c.median_shot_seconds)||c.p75_shot_seconds>1.50
+        ||c.duration_fractions[0]+c.duration_fractions[1]<0.80
+        ||p.duration_seconds<5.||p.sampling_fps<7.95{return None;}
+    let mean=p.duration_seconds/(c.cut_candidates as f64+1.);
+    if (mean/c.median_shot_seconds-1.).abs()>0.25{return None;}
+    Some(c.median_shot_seconds.max(mean).max(0.75))
+}
 /// Selected-core calibration chooses bounded grades for consistency
 /// across cuts/handles, measured against each raw shot for safety.
 /// The CSS-like sRGB approximation ranks conservative candidates only;
@@ -235,6 +257,25 @@ mod muted_grade_tests{
             muted_look:Some(MutedLookEvidence{brightness:0.57,contrast:0.17,saturation:0.03,saturation_p75:0.05,usable_frames:90,total_frames:120}),
             motion:None,raw_look:Some(Look{brightness:0.42,contrast:0.18,saturation:0.55,global_motion:0.,motion_samples:0}),
             raw_look_sample_count:36,raw_look_sampled_seconds:Some(36.),audio:None,rhythm:None}
+    }
+    #[test]
+    fn repeated_abrupt_fast_policy_is_strict_and_does_not_change_profile(){
+        use crate::reference_style::TransitionCharacter;
+        let mut p=profile();
+        p.duration_seconds=9.45;p.sample_count=76;p.muted_look=None;
+        p.cadence=Cadence{cut_candidates:8,median_shot_seconds:1.,p25_shot_seconds:0.875,p75_shot_seconds:1.,shots_per_minute:60.*9./9.45,duration_fractions:[0.,0.89,0.11,0.],confidence:0.78};
+        p.transitions=Some(TransitionCharacter{abrupt_candidates:8,fade_dip_candidates:0,dissolve_candidates:0,fractions:[1.,0.,0.],confidence:0.81});
+        let old=p.clone();assert!((corroborated_fast_cadence(&p).unwrap()-1.05).abs()<1e-8);assert_eq!(p,old);
+        for brief in ["Slow pace, please","Keep longer shots","slower pacing","No cuts","UNCUT"]{assert!(fast_cadence_opt_out(brief));}
+        for brief in ["Fast-paced transition","slow-motion camera","use quick cuts"]{assert!(!fast_cadence_opt_out(brief));}
+        let mut invalid=p.clone();invalid.cadence.confidence=0.74;assert!(corroborated_fast_cadence(&invalid).is_none());
+        let mut invalid=p.clone();invalid.cadence.p75_shot_seconds=1.51;assert!(corroborated_fast_cadence(&invalid).is_none());
+        let mut invalid=p.clone();invalid.transitions.as_mut().unwrap().confidence=0.74;assert!(corroborated_fast_cadence(&invalid).is_none());
+        let mut invalid=p.clone();invalid.transitions=Some(TransitionCharacter{abrupt_candidates:6,fade_dip_candidates:0,dissolve_candidates:2,fractions:[0.75,0.,0.25],confidence:0.81});assert!(corroborated_fast_cadence(&invalid).is_none());
+        let mut invalid=p.clone();invalid.transitions=None;assert!(corroborated_fast_cadence(&invalid).is_none());
+        let mut invalid=p.clone();invalid.cadence.duration_fractions=[0.,0.7,0.3,0.];assert!(corroborated_fast_cadence(&invalid).is_none());
+        let mut inconsistent=p.clone();inconsistent.duration_seconds=13.;inconsistent.cadence.shots_per_minute=60.*9./13.;assert!(corroborated_fast_cadence(&inconsistent).is_none());
+        let invalid=profile();assert!(corroborated_fast_cadence(&invalid).is_none());
     }
     fn samples(colors:[[u8;3];4])->Vec<Option<Vec<u8>>>{
         let mut frame=Vec::new();for y in 0..48{for x in 0..48{frame.extend_from_slice(&colors[((x/12)+(y/12))%4]);}}

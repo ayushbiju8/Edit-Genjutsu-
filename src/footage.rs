@@ -227,6 +227,8 @@ struct ReferenceCadence {
     target_seconds:f64,
     confidence:f64,
     tempo_fractions:[f64;4],
+    // Separate policy gate, never a change to the measured confidence.
+    fast_abrupt_target:Option<f64>,
 }
 const REFERENCE_MIN_CONFIDENCE:f64=0.45;
 const REFERENCE_FULL_CONFIDENCE:f64=0.85;
@@ -244,6 +246,9 @@ fn ordinary_lengths(target:u32,gap:u32,fps:u32)->Vec<u32>{
 /// reference shot ordering. The exact frame budget is distributed using
 /// deterministic largest remainders, and selected adjacent windows merge.
 fn reference_lengths(target:u32,gap:u32,fps:u32,c:ReferenceCadence)->Option<(Vec<u32>,u32)>{
+    reference_lengths_with_floor(target,gap,fps,c,0.)
+}
+fn reference_lengths_with_floor(target:u32,gap:u32,fps:u32,c:ReferenceCadence,strength_floor:f64)->Option<(Vec<u32>,u32)>{
     if !c.confidence.is_finite()||!(REFERENCE_MIN_CONFIDENCE..=1.).contains(&c.confidence)
        || !c.target_seconds.is_finite()||c.target_seconds<=0.
        || c.tempo_fractions.iter().any(|v|!v.is_finite()||*v<0.||*v>1.){
@@ -254,7 +259,7 @@ fn reference_lengths(target:u32,gap:u32,fps:u32,c:ReferenceCadence)->Option<(Vec
     // The confidence weight makes uncertain measurements progressively
     // approach the existing four-second default, rather than forcing fast
     // cuts based on weak evidence.
-    let strength=((c.confidence-REFERENCE_MIN_CONFIDENCE)/(REFERENCE_FULL_CONFIDENCE-REFERENCE_MIN_CONFIDENCE)).clamp(0.,1.);
+    let strength=((c.confidence-REFERENCE_MIN_CONFIDENCE)/(REFERENCE_FULL_CONFIDENCE-REFERENCE_MIN_CONFIDENCE)).clamp(0.,1.).max(strength_floor);
     if strength<=0.{return None;}
     let seconds=(4.*(1.-strength)+c.target_seconds.clamp(0.65,6.)*strength).clamp(0.65,6.);
     let min_len=(0.65*fps as f64).ceil() as u32;
@@ -411,12 +416,12 @@ pub async fn analyze_with_brief(root:&Path,asset:&Asset,fps:u32,requested_frames
 /// boundary quality analysis are reused. No reference media or exact
 /// shot boundaries enter this function.
 pub async fn analyze_with_style(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:&str,cancel:&AtomicBool,target_shot_seconds:f64,confidence:f64,tempo_fractions:[f64;4])->Result<(FootagePlan,crate::semantic::Report),String>{
-    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions}),0.).await.map(|(plan,report,_)|(plan,report))
+    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions,fast_abrupt_target:None}),0.).await.map(|(plan,report,_)|(plan,report))
 }
 /// Counts compare against the unchanged native cadence result; these are
 /// measured proximity hints, not beat detection or a guarantee of musicality.
 #[derive(Clone,Debug,Default,PartialEq,Eq)]
-pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>}
+pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct CadenceFidelityReport{
     pub preferred_shots:usize,pub canonical_shots:usize,pub selected_shots:usize,
@@ -499,6 +504,9 @@ fn cadence_quality_rejection(baseline:&[Shot],candidate:&[Shot],quality:&[f64],m
 fn choose_cadence_fidelity(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cadence:Option<ReferenceCadence>,baseline:Vec<Shot>)->(Vec<Shot>,Option<CadenceFidelityReport>){
     let Some(c)=cadence.filter(|c|c.confidence>=0.75)else{return(baseline,None)};
     let Some((lengths,min_gap))=reference_lengths(target,source-target,fps,c)else{return(baseline,None)};
+    choose_fixed_cadence(values,source,target,fps,protected,quality,motion,c,baseline,lengths,min_gap)
+}
+fn choose_fixed_cadence(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],c:ReferenceCadence,baseline:Vec<Shot>,lengths:Vec<u32>,min_gap:u32)->(Vec<Shot>,Option<CadenceFidelityReport>){
     if lengths.len()<=baseline.len()||lengths.len()<2{return(baseline,None);}
     let mut report=CadenceFidelityReport{preferred_shots:lengths.len(),canonical_shots:baseline.len(),selected_shots:baseline.len(),applied:false,reason:"canonical retained"};
     if quality.is_empty()||motion.len()+1!=quality.len()||quality.iter().any(|x|!x.is_finite()||!(0.0..=1.0).contains(x)){
@@ -517,6 +525,47 @@ fn choose_cadence_fidelity(values:&[f64],source:u32,target:u32,fps:u32,protected
     }
     report.applied=true;report.selected_shots=candidate.len();report.reason="quality-gated genuine source cuts";(candidate,Some(report))
 }
+fn median_shot_seconds(shots:&[Shot],fps:u32)->f64{
+    let mut d=shots.iter().map(|s|s.frames).collect::<Vec<_>>();d.sort_unstable();
+    if d.is_empty(){return 0.;}
+    let k=d.len()/2;
+    (if d.len()%2==0{(d[k-1]as f64+d[k]as f64)*0.5}else{d[k]as f64})/fps as f64
+}
+/// A repeated, strongly abrupt fast reference supports less conservative
+/// duration weighting. Test one deterministic alternate plan
+/// against the already accepted ordinary reference edit; don't change the
+/// measured confidence, selection constraints, or original-audio rhythm.
+fn choose_fast_cadence(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cadence:Option<ReferenceCadence>,baseline:Vec<Shot>)->(Vec<Shot>,Option<CadenceFidelityReport>){
+    let Some(c)=cadence.filter(|c|c.confidence>=0.75&&(0.75..=1.30).contains(&c.target_seconds))else{return(baseline,None)};
+    let Some(fast_target)=c.fast_abrupt_target.filter(|v|v.is_finite()&&*v>=c.target_seconds&&*v<=c.target_seconds*1.25)else{return(baseline,None)};
+    let old_error=(median_shot_seconds(&baseline,fps)-c.target_seconds).abs();
+    if old_error<0.12{return(baseline,None);}
+    let alternate=ReferenceCadence{target_seconds:fast_target,..c};
+    let Some((lengths,gap))=reference_lengths_with_floor(target,source-target,fps,alternate,1.)else{return(baseline,None)};
+    if lengths.len()<=baseline.len(){return(baseline,None);}
+    // A fast raw edit requires enough measured source quality opportunities
+    // per proposed core. Retain the standard edit on sparsely sampled raw.
+    if lengths.iter().any(|n|*n as f64*quality.len()as f64/(source as f64)<1.5){
+        let report=CadenceFidelityReport{preferred_shots:lengths.len(),canonical_shots:baseline.len(),selected_shots:baseline.len(),applied:false,reason:"insufficient raw quality sampling density for fast cuts"};
+        return(baseline,Some(report));
+    }
+    let (candidate,report)=choose_fixed_cadence(values,source,target,fps,protected,quality,motion,alternate,baseline.clone(),lengths,gap);
+    if let Some(mut r)=report{
+        if r.applied{
+            let new_error=(median_shot_seconds(&candidate,fps)-c.target_seconds).abs();
+            let duration=target as f64/fps as f64;
+            let old_mean_error=(duration/baseline.len()as f64-fast_target).abs();
+            let new_mean_error=(duration/candidate.len()as f64-fast_target).abs();
+            if new_error+0.10<=old_error&&new_mean_error<old_mean_error{
+                r.reason="corroborated fast cadence; source quality retained";
+                return(candidate,Some(r));
+            }
+            r.applied=false;r.selected_shots=baseline.len();r.reason="alternate does not materially improve cadence";
+        }
+        return(baseline,Some(r));
+    }
+    (baseline,None)
+}
 fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cadence:Option<ReferenceCadence>,bonuses:Option<&[f64]>)->(Vec<Shot>,RhythmReport){
     let baseline=select_with_cadence(values,source,target,fps,protected,quality,motion,cadence);
     // Keep the already validated raw-audio rhythm optimizer's canonical
@@ -524,11 +573,12 @@ fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
     // conservative non-rhythm path (including silent/mixed references).
     let Some(bonuses)=bonuses else{
         let (plan,cadence_fidelity)=choose_cadence_fidelity(values,source,target,fps,protected,quality,motion,cadence,baseline);
-        return (plan,RhythmReport{cadence_fidelity,..Default::default()});
+        let (plan,fast_cadence_fidelity)=choose_fast_cadence(values,source,target,fps,protected,quality,motion,cadence,plan);
+        return (plan,RhythmReport{cadence_fidelity,fast_cadence_fidelity,..Default::default()});
     };
     if baseline.len()<2{return (baseline,RhythmReport::default());}
     let before=rhythm_matches(&baseline,bonuses);
-    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None};
+    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None};
     // The canonical cadence may merge touching nominal windows. Searching
     // those nominal lengths could unmerge them, only to fail the real-shot
     // guard. Reoptimize the real canonical lengths, with no touching starts,
@@ -543,8 +593,8 @@ fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
         report.applied=true;report.selected_matches=after;(candidate,report)
     }else{(baseline,report)}
 }
-pub async fn analyze_with_style_and_rhythm(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:&str,cancel:&AtomicBool,target_shot_seconds:f64,confidence:f64,tempo_fractions:[f64;4],rhythm_strength:f64)->Result<(FootagePlan,crate::semantic::Report,RhythmReport),String>{
-    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions}),rhythm_strength).await
+pub async fn analyze_with_style_and_rhythm(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:&str,cancel:&AtomicBool,target_shot_seconds:f64,confidence:f64,tempo_fractions:[f64;4],rhythm_strength:f64,fast_abrupt_target:Option<f64>)->Result<(FootagePlan,crate::semantic::Report,RhythmReport),String>{
+    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions,fast_abrupt_target}),rhythm_strength).await
 }
 async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:Option<&str>,cancel:&AtomicBool,cadence:Option<ReferenceCadence>,rhythm_strength:f64)->Result<(FootagePlan,crate::semantic::Report,RhythmReport),String>{
     stopped(cancel)?;
@@ -612,7 +662,7 @@ mod tests {
         assert_eq!(shots.last().unwrap().source_in_frames+shots.last().unwrap().frames,source);
     }
     fn pace(seconds:f64,confidence:f64,fractions:[f64;4])->ReferenceCadence{
-        ReferenceCadence{target_seconds:seconds,confidence,tempo_fractions:fractions}
+        ReferenceCadence{target_seconds:seconds,confidence,tempo_fractions:fractions,fast_abrupt_target:None}
     }
     fn valid_plan(shots:&[Shot],source:u32,target:u32,min_gap:u32){
         assert_eq!(shots.iter().map(|s|s.frames).sum::<u32>(),target);
@@ -708,6 +758,55 @@ mod tests {
         assert_eq!(baseline.len(),3,"original actual fixture must reproduce canonical three-shot result");
         valid_plan(&selected,source,target,15);
         if let Some(r)=r{if r.applied{assert_eq!(selected.len(),5)}else{assert_eq!(selected,baseline)}}
+    }
+
+    #[test]
+    fn corroborated_fast_alternate_compares_against_standard_and_keeps_guards(){
+        let (source,target,fps)=(1106,450,30);let values=vec![0.8;120];let quality=vec![0.9;120];
+        let motion=vec![crate::shot_quality::MotionMetrics::default();119];
+        let normal=pace(1.,0.783,[0.,0.89,0.11,0.]);let fast=ReferenceCadence{fast_abrupt_target:Some(1.0592592222222222),..normal};
+        let (baseline,_)=choose_rhythm_plan(&values,source,target,fps,&[],&quality,&motion,Some(normal),None);
+        let (candidate,r)=choose_rhythm_plan(&values,source,target,fps,&[],&quality,&motion,Some(fast),None);
+        assert!(r.fast_cadence_fidelity.as_ref().is_some_and(|v|v.applied));assert!(candidate.len()>baseline.len());
+        valid_plan(&candidate,source,target,15);assert!(median_shot_seconds(&candidate,fps)<median_shot_seconds(&baseline,fps));
+        assert!(cadence_quality_rejection(&baseline,&candidate,&quality,&motion,&[],source,target).is_none());
+        let (unchanged,r)=choose_fast_cadence(&values,source,target,fps,&[],&[],&[],Some(fast),baseline.clone());
+        assert_eq!(unchanged,baseline);assert!(!r.unwrap().applied);
+        let (unchanged,r)=choose_fast_cadence(&values,source,target,fps,&[(0,source,0.9)],&quality,&motion,Some(fast),baseline.clone());
+        assert_eq!(unchanged,baseline);assert!(!r.unwrap().applied);
+        let (short,r)=choose_rhythm_plan(&values,target+1,target,fps,&[],&quality,&motion,Some(fast),None);
+        assert_eq!(short.len(),1);assert!(r.fast_cadence_fidelity.is_none());
+        // Original-audio rhythm retains the same shot-count contract even
+        // when the corroborated-fast flag was set by a caller.
+        let bonuses=vec![0.;source as usize+1];
+        let (before,_)=choose_rhythm_plan(&values,source,target,fps,&[],&quality,&motion,Some(normal),Some(&bonuses));
+        let (after,r)=choose_rhythm_plan(&values,source,target,fps,&[],&quality,&motion,Some(fast),Some(&bonuses));
+        assert_eq!(before,after);assert!(r.fast_cadence_fidelity.is_none());
+    }
+    #[tokio::test]
+    #[ignore="requires EG_REAL_CADENCE_QA_RAW and EG_REAL_FAST_STYLE_REF verified separate original silent CC0 inputs"]
+    async fn actual_real_fast_reference_cadence_fidelity(){
+        let raw_path=PathBuf::from(std::env::var("EG_REAL_CADENCE_QA_RAW").unwrap());
+        let ref_path=PathBuf::from(std::env::var("EG_REAL_FAST_STYLE_REF").unwrap());
+        let cancel=AtomicBool::new(false);let info=metadata(&raw_path,&cancel).await.unwrap();let duration=crate::proxy::video_duration(&info).unwrap();
+        let pixels=video_samples(&raw_path,duration,&cancel).await.unwrap();
+        let (values,quality,motion)=signal_analysis(&pixels,&[],duration);
+        let root=std::env::temp_dir().join(format!("eg-real-fast-cadence-{}",uuid::Uuid::new_v4().simple()));
+        struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(root.clone());std::fs::create_dir_all(root.join("media")).unwrap();
+        let raw:Asset=serde_json::from_value(serde_json::json!({"id":"11111111111111111111111111111111","name":"raw.webm","kind":"video","url":"/media/11111111111111111111111111111111.webm","duration":duration})).unwrap();
+        let reference:Asset=serde_json::from_value(serde_json::json!({"id":"22222222222222222222222222222222","name":"fast.mp4","kind":"video","url":"/media/22222222222222222222222222222222.mp4","duration":286./30.})).unwrap();
+        std::fs::copy(raw_path,root.join("media/11111111111111111111111111111111.webm")).unwrap();
+        std::fs::copy(ref_path,root.join("media/22222222222222222222222222222222.mp4")).unwrap();
+        let profile=crate::reference_style::analyze(&root,&reference,&raw,&cancel).await.unwrap();
+        let fast_target=crate::reference_edit::corroborated_fast_cadence(&profile).expect("real profile should support fast cadence");
+        let c=pace(profile.target_shot_seconds().unwrap(),profile.cadence.confidence,profile.cadence.duration_fractions);
+        let (source,target,fps)=((duration*30.+1e-6).floor()as u32,450,30);
+        let (baseline,_)=choose_rhythm_plan(&values,source,target,fps,&[],&quality,&motion,Some(c),None);
+        let (candidate,r)=choose_rhythm_plan(&values,source,target,fps,&[],&quality,&motion,Some(ReferenceCadence{fast_abrupt_target:Some(fast_target),..c}),None);
+        println!("ACTUAL FAST {:?} baseline {:?} candidate {:?}; scores {:.6} {:.6}; poor quality {:.6} {:.6}; boundaries {:?} {:?}",r.fast_cadence_fidelity,baseline.iter().map(|x|(x.source_in_frames,x.frames)).collect::<Vec<_>>(),candidate.iter().map(|x|(x.source_in_frames,x.frames)).collect::<Vec<_>>(),average_quality(&baseline,target),average_quality(&candidate,target),low_quality_fraction(&baseline,&quality,source,target),low_quality_fraction(&candidate,&quality,source,target),boundary_stats(&baseline,&quality,&motion,source),boundary_stats(&candidate,&quality,&motion,source));
+        assert_eq!(baseline.len(),10);assert!(r.fast_cadence_fidelity.as_ref().is_some_and(|v|v.applied),"actual source quality must support improvement");
+        assert!(candidate.len()>baseline.len());valid_plan(&candidate,source,target,15);
     }
 
     #[test]

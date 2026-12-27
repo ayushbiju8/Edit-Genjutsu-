@@ -130,6 +130,25 @@ shot-count contract. The Cut worker reports preferred, canonical and
 selected counts; a reference analysis alone is not a guarantee of a
 particular shot count.
 
+### Corroborated fast-cadence alternative
+
+For strongly evidenced (~0.75 or higher on both heuristic cadence and
+transition measures) references with at least six observed abrupt interior
+cuts, no admitted gradual candidates, a median of 0.65–1.30 s, a short
+p75 and predominantly short durations, the normal confidence-weighted
+planner may be overly slow. Generate can consider one faster strict
+source plan targeting the larger of the measured median and measured
+mean shot duration (minimum 0.75 s), only when those measurements
+agree within 25%. This does not change the stored evidence or learn
+individual cut times. The alternative must improve both median and
+mean pacing against the already quality-gated standard edit, with
+at least 1.5 sampled raw quality opportunities per proposed core,
+genuine source gaps and unchanged salience, poor-quality, boundary
+and protected-moment guards. If the comparison fails, the standard
+edit remains. Explicit slower pacing requests and actionable retained
+raw-audio rhythm keep their previous path. The Cut worker reports
+actual adoption or rejection, not a promise of a cut count.
+
 ### Optional rhythm matching
 
 If the reference contains repeatedly supported abrupt cut events associated

@@ -1948,10 +1948,14 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     // A reference-associated energy rhythm is actionable only on actual
     // retained raw audio at native hard cuts, never reference media.
     let rhythm_strength=reference_rhythm_strength(&profile,&g.brief,g.preserve_original_audio);
+    let fast_abrupt_target=if rhythm_strength==0.&&!reference_edit::fast_cadence_opt_out(&g.brief){reference_edit::corroborated_fast_cadence(&profile)}else{None};
     let (plan,report,rhythm)=footage::analyze_with_style_and_rhythm(&a.root,&raw,fps,want,&g.brief,&a.cancel,
-        target,profile.cadence.confidence,profile.cadence.duration_fractions,rhythm_strength).await?;
+        target,profile.cadence.confidence,profile.cadence.duration_fractions,rhythm_strength,fast_abrupt_target).await?;
     if let Some(c)=&rhythm.cadence_fidelity{
         job_event(a,"Cut","planning",&format!("Reference cadence preferred {} shots; canonical {}, selected {}. {}.",c.preferred_shots,c.canonical_shots,c.selected_shots,c.reason)).await;
+    }
+    if let Some(c)=&rhythm.fast_cadence_fidelity{
+        job_event(a,"Cut","planning",&format!("Corroborated fast reference: preferred {} shots; standard {}, selected {}. {}.",c.preferred_shots,c.canonical_shots,c.selected_shots,c.reason)).await;
     }
     if rhythm.considered {job_event(a,"Sound","planning",&format!("Raw audio onset proximity: {} to {} of {} incoming cuts; {}. No reference sound copied.",rhythm.baseline_matches,rhythm.selected_matches,rhythm.cuts,if rhythm.applied{"bounded adjustment adopted"}else{"canonical cadence retained"})).await;}
     else if rhythm_strength>0.{job_event(a,"Sound","planning","Raw audio lacks sufficient regular transient evidence; retained canonical cadence").await;}
