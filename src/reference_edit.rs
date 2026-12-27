@@ -127,6 +127,29 @@ fn paired_color_deltas(raw:&[ColorStats],after:&[ColorStats])->Option<(f64,f64,b
     }
     Some((clip,luma,contrast_safe))
 }
+pub fn neutral_grade()->Grade{Grade{brightness:1.,contrast:1.,saturation:1.}}
+// Natural treatment preserves source subject/background separation. Use one
+// common grade for the selected shots; sampled safety is approximate.
+pub fn guarded_natural_grade(p:&ReferenceStyle,samples:&[Option<Vec<u8>>],no_desat:bool)->Grade{
+    let neutral=neutral_grade();
+    if samples.is_empty()||samples.len()>24{return neutral;}
+    let Some(raw)=samples.iter().map(|s|color_frames(s,neutral)).collect::<Option<Vec<_>>>() else{return neutral;};
+    let base=grade(p);
+    let desired=Grade{brightness:base.brightness.clamp(1.,1.04),contrast:base.contrast.clamp(1.,1.04),
+        saturation:if no_desat{1.}else{base.saturation.clamp(0.98,1.04)}};
+    for a in [1.,0.5,0.25]{
+        let g=Grade{brightness:1.+a*(desired.brightness-1.),contrast:1.+a*(desired.contrast-1.),saturation:1.+a*(desired.saturation-1.)};
+        if (g.contrast-1.)*0.5>0.012{continue;}
+        let ok=samples.iter().zip(&raw).all(|(s,o)|{
+            let Some(n)=color_frames(s,g)else{return false;};
+            let Some((clip,extreme,contrast_safe))=paired_color_deltas(o,&n)else{return false;};
+            clip<=0.005&&extreme<=0.01&&contrast_safe&&o.iter().zip(&n).all(|(x,y)|
+                y.contrast+0.003>=x.contrast*0.98 && y.brightness+0.004>=x.brightness)
+        });
+        if ok{return g;}
+    }
+    neutral
+}
 #[derive(Clone,Debug)]
 pub struct MutedGradeResult{
     pub grades:Vec<Grade>,pub old_loss:f64,pub new_loss:f64,
@@ -304,6 +327,26 @@ mod muted_grade_tests{
         let mut frame=Vec::new();for y in 0..48{for x in 0..48{frame.extend_from_slice(&colors[((x/12)+(y/12))%4]);}}
         let mut shot=Vec::new();for _ in 0..8{shot.extend_from_slice(&frame)}
         vec![Some(shot.clone()),Some(shot)]
+    }
+    #[test]
+    fn natural_grade_never_darkens_or_flattens_and_falls_back_without_evidence(){
+        let mut p=profile();p.look.brightness=0.30;p.look.contrast=0.10;p.look.saturation=0.05;
+        let raw=p.raw_look.as_mut().unwrap();raw.brightness=0.60;raw.contrast=0.25;raw.saturation=0.55;
+        let s=samples([[20,33,47],[60,70,83],[220,225,235],[247,246,248]]);
+        let old=grade(&p);assert!(old.brightness<0.9&&old.contrast<0.9);
+        assert_eq!(guarded_natural_grade(&p,&s,true),neutral_grade());
+        assert_eq!(guarded_natural_grade(&p,&[None],true),neutral_grade());
+        assert_eq!(guarded_natural_grade(&p,&[Some(vec![0;3])],true),neutral_grade());
+        p.look.brightness=0.8;p.look.contrast=0.35;p.look.saturation=0.85;
+        let mid=samples([[70,90,100],[140,120,100],[155,170,180],[205,195,180]]);
+        let mild=guarded_natural_grade(&p,&mid,true);
+        assert!((1.0..=1.04).contains(&mild.brightness));assert!((1.0..=1.024).contains(&mild.contrast));
+        assert_eq!(mild.saturation,1.);assert_ne!(mild,neutral_grade(),"safe non-destructive adjustment permitted on moderate original samples");
+        let lit=samples([[247,247,247],[249,249,249],[250,250,250],[252,252,252]]);
+        let protected=guarded_natural_grade(&p,&lit,true);
+        for (shot,orig) in lit.iter().zip(shot_color(&lit,neutral_grade()).unwrap()){
+            let after=shot_color(std::slice::from_ref(shot),protected).unwrap()[0];assert!(after.clip<=orig.clip+0.005+1e-9);
+        }
     }
     #[test]
     fn muted_grade_is_bounded_and_improves_vivid_selected_core(){

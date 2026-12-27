@@ -1849,15 +1849,24 @@ fn reference_grade_disabled(brief:&str)->bool{
     let text=format!(" {} ",words.join(" "));
     ["no grade","no grading","no color grading","no colour grading","no color correction","no colour correction","original colors","original colours","keep colors","keep colours","without grading"].iter().any(|p|text.contains(&format!(" {p} ")))
 }
-fn reference_no_desaturation(brief:&str)->bool{
+fn reference_phrase(brief:&str,phrases:&[&str])->bool{
     let text=format!(" {} ",brief.to_lowercase().split(|c:char|!c.is_alphanumeric()).filter(|w|!w.is_empty()).collect::<Vec<_>>().join(" "));
-    text.contains(" no desaturation ")
+    phrases.iter().any(|p|text.contains(&format!(" {p} ")))
+}
+fn reference_no_desaturation(brief:&str)->bool{
+    reference_phrase(brief,&["no desaturation","without desaturation","no desaturating","keep saturation"])
+}
+fn reference_natural_grade(brief:&str)->bool{
+    reference_phrase(brief,&["subtle grade","gentle grade","natural color","natural colour","natural colors","natural colours","natural look","natural lighting","natural tones","keep it natural","preserve skin","preserve skin tones"])
+}
+fn reference_strong_grade(brief:&str)->bool{
+    reference_phrase(brief,&["strong grade","strong color grade","strong colour grade","strong cinematic grade","strong cinematic grading","heavy grade","heavy grading","dramatic grade","dramatic grading","dark moody grade","high contrast grade","aggressive grade"])
+}
+fn reference_safe_grade(brief:&str)->bool{
+    !reference_grade_disabled(brief)&&(reference_natural_grade(brief)||(reference_no_desaturation(brief)&&!reference_strong_grade(brief)))
 }
 fn reference_muted_grade_disabled(brief:&str)->bool{
-    if reference_grade_disabled(brief){return true;}
-    let words=brief.to_lowercase().split(|c:char|!c.is_alphanumeric()).filter(|w|!w.is_empty()).map(str::to_owned).collect::<Vec<_>>();
-    let text=format!(" {} ",words.join(" "));
-    ["subtle grade","gentle grade","natural colors","natural colours","preserve skin","preserve skin tones","no desaturation"].iter().any(|p|text.contains(&format!(" {p} ")))
+    reference_grade_disabled(brief)||reference_natural_grade(brief)||reference_no_desaturation(brief)
 }
 fn compose_reference_with_motion(
     snapshot:&Project,g:&Generate,raw:&Asset,reference:&Asset,plan:&footage::FootagePlan,
@@ -1870,7 +1879,7 @@ fn compose_reference_with_analysis(
     profile:&reference_style::ReferenceStyle,source_audio:Option<&Asset>,raw_motion:&[Option<reference_style::MotionAggregate>],
     grade_override:Option<&[reference_edit::Grade]>
 )->Result<Project,String>{
-    use reference_edit::{ReferenceEditSnapshot,Grade,grade,transition_brief};
+    use reference_edit::{ReferenceEditSnapshot,grade,transition_brief};
     let mut source_plan=plan.clone();
     // Match the reference orientation category, but contain the full raw frame.
     source_plan.landscape=profile.landscape;
@@ -1894,14 +1903,21 @@ fn compose_reference_with_analysis(
     next.title="Reference Edit".into();
     next.brief=if g.brief.trim().is_empty(){"Reference-style raw footage edit".into()}else{g.brief.clone()};
     let neutral_grade=reference_grade_disabled(&g.brief);
-    let mut base_adjustment=if neutral_grade{Grade{brightness:1.,contrast:1.,saturation:1.}}else{grade(profile)};
+    let natural=reference_safe_grade(&g.brief);
+    let mut base_adjustment=if neutral_grade||natural{reference_edit::neutral_grade()}else{grade(profile)};
     if reference_no_desaturation(&g.brief){base_adjustment.saturation=1.;}
-    let selected_grades=grade_override.filter(|grades|!reference_muted_grade_disabled(&g.brief)&&grades.len()==plan.shots.len());
+    let selected_grades=grade_override.filter(|grades|!neutral_grade&&(natural||!reference_muted_grade_disabled(&g.brief))&&grades.len()==plan.shots.len());
     let fps=snapshot.fps;
     let handles=next.clips.iter().filter(|c|c.track=="Media").zip(&plan.shots)
         .map(|(c,shot)|((c.duration*fps as f64).round()as u32).saturating_sub(shot.frames)).collect::<Vec<_>>();
     for (k,c) in next.clips.iter_mut().filter(|c|c.track=="Media").enumerate(){
-        let adjustment=selected_grades.and_then(|grades|grades.get(k)).copied().unwrap_or(base_adjustment);
+        let mut adjustment=selected_grades.and_then(|grades|grades.get(k)).copied().unwrap_or(base_adjustment);
+        if natural{
+            adjustment.brightness=adjustment.brightness.clamp(1.,1.04);
+            adjustment.contrast=adjustment.contrast.clamp(1.,1.024);
+            adjustment.saturation=adjustment.saturation.clamp(0.98,1.04);
+        }
+        if reference_no_desaturation(&g.brief){adjustment.saturation=1.;}
         c.effects.brightness=adjustment.brightness;
         c.effects.contrast=adjustment.contrast;
         c.effects.saturation=adjustment.saturation;
@@ -2015,20 +2031,25 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     // reliable mobile reference evidence; it cannot change source selection.
     let want_motion=!reference_motion_disabled(&g.brief)&&profile.motion.as_ref().is_some_and(|m|m.mobile());
     let want_muted=!reference_muted_grade_disabled(&g.brief)&&profile.muted_look.as_ref().is_some_and(|m|m.strong());
-    let (raw_motion,grade_override)=if want_motion||want_muted{
+    let want_natural=reference_safe_grade(&g.brief);
+    let (raw_motion,grade_override)=if want_motion||want_muted||want_natural{
         job_event(a,"Motion","editing","Measuring bounded selected raw-shot windows locally").await;
         let samples=reference_style::raw_shot_evidence(&a.root,&raw,&plan,fps,&a.cancel).await?;
         let motions=if want_motion{reference_style::motion_from_raw_evidence(&samples,&a.cancel)?}else{vec![]};
         let muted=if want_muted{
-            let copy=profile.clone();let cancel=a.cancel.clone();
-            tokio::task::spawn_blocking(move||reference_edit::calibrate_muted_grade(&copy,&samples.color_samples,&cancel))
+            let copy=profile.clone();let cancel=a.cancel.clone();let colors=samples.color_samples.clone();
+            tokio::task::spawn_blocking(move||reference_edit::calibrate_muted_grade(&copy,&colors,&cancel))
                 .await.map_err(|_|"Muted color analysis worker failed")?
         }else{None};
         if a.cancel.load(Ordering::SeqCst){return Err("Edit cancelled; previous project preserved".into());}
         if let Some(result)=&muted{
             job_event(a,"Colour","editing",&format!("Consistently muted reference: selected raw cores support a bounded grade (raw saturation {:.3}; projected saturation {:.3} to {:.3}, added clipping {:.4}); warm-tone guard {}.",result.raw_saturation,result.old_saturation,result.projected_saturation,result.maximum_added_clipping,if result.warm_guard{"active"}else{"not triggered"})).await;
         }else if want_muted{job_event(a,"Colour","editing","Muted-look calibration lacked a safe comparable alternative; retained conservative grade").await;}
-        (motions,muted.map(|m|m.grades))
+        let grades=if want_natural{
+            let g=reference_edit::guarded_natural_grade(&profile,&samples.color_samples,reference_no_desaturation(&g.brief));
+            Some(vec![g;plan.shots.len()])
+        }else{muted.map(|m|m.grades)};
+        (motions,grades)
     }else{(vec![],None)};
     let crop_samples=if g.reference_short_form&&g.reference_fill_crop{
         job_event(a,"Motion","editing","Measuring stable, distinctive raw color clusters for optional crop focus; not subject recognition").await;
@@ -2108,12 +2129,14 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
         event(&mut i,"Captions","done","No invented or copied speech captions",None);
         if reference_grade_disabled(&g.brief){
             event(&mut i,"Colour","done","Original raw colors retained; grading disabled",None);
-        }else if let Some(grades)=grade_override.as_ref(){
-            event(&mut i,"Colour","done",&format!("Applied {} bounded selected-shot grades; editable source fit retained",grades.len()),None);
         }else{
-            let mut adj=reference_edit::grade(&profile);
-            if reference_no_desaturation(&g.brief){adj.saturation=1.;}
-            event(&mut i,"Colour","done",&format!("Bounded relative look: brightness {:.2}, contrast {:.2}, saturation {:.2}; editable source fit",adj.brightness,adj.contrast,adj.saturation),None);
+            let effective=clips.iter().filter(|c|c.track=="Media").map(|c|[c.effects.brightness,c.effects.contrast,c.effects.saturation]).collect::<Vec<_>>();
+            if !effective.is_empty(){
+                let lo=|k:usize|effective.iter().map(|x|x[k]).fold(f64::INFINITY,f64::min);
+                let hi=|k:usize|effective.iter().map(|x|x[k]).fold(f64::NEG_INFINITY,f64::max);
+                let mode=if reference_safe_grade(&g.brief){"Source-preserving natural grade"}else{"Bounded relative look"};
+                event(&mut i,"Colour","done",&format!("{mode}: actual brightness {:.3}–{:.3}, contrast {:.3}–{:.3}, saturation {:.3}–{:.3}; editable source fit",lo(0),hi(0),lo(1),hi(1),lo(2),hi(2)),None);
+            }
         }
         if let Some(fraction)=reference_edit::mixed_gradual_fraction(&profile){
             if !reference_hard_cut_requested(&g.brief){
@@ -2377,6 +2400,29 @@ mod footage_workflow_tests {
             look:Look{brightness:0.4,contrast:0.2,saturation:0.3,global_motion:0.,motion_samples:9},
             muted_look:None,motion:None,raw_look:Some(Look{brightness:0.4,contrast:0.2,saturation:0.3,global_motion:0.,motion_samples:9}),
             raw_look_sample_count:12,raw_look_sampled_seconds:Some(12.),audio:None,rhythm:None}
+    }
+    #[test]
+    fn explicit_natural_grade_precedence_and_effective_clip_bounds(){
+        use footage::{FootagePlan,Shot};use reference_edit::{Grade,neutral_grade};
+        let reference=asset(&"a".repeat(32),"video");let raw=asset(&"b".repeat(32),"video");
+        let mut snapshot=Project::default();snapshot.assets.extend([reference.clone(),raw.clone()]);
+        let mut p=mixed_profile();p.look.brightness=0.3;p.look.contrast=0.12;p.look.saturation=0.15;
+        let r=p.raw_look.as_mut().unwrap();r.brightness=0.6;r.contrast=0.24;r.saturation=0.4;
+        let plan=FootagePlan{shots:vec![Shot{source_in_frames:0,frames:75,score:0.8},Shot{source_in_frames:120,frames:75,score:0.9}],source_frames:360,sample_count:30,has_audio:false,duration_frames:150,landscape:true,display_aspect:16./9.};
+        let mut g=request("Natural colours and no desaturation");g.duration=5.;
+        let grade_for=|g:&Generate,over:Option<&[Grade]>|{
+            let out=compose_reference_with_analysis(&snapshot,g,&raw,&reference,&plan,&p,None,&[],over).unwrap();
+            out.clips.iter().filter(|c|c.track=="Media").map(|c|Grade{brightness:c.effects.brightness,contrast:c.effects.contrast,saturation:c.effects.saturation}).collect::<Vec<_>>()
+        };
+        let original=grade_for(&g,None);assert_eq!(original,vec![neutral_grade();2]);
+        let over=vec![Grade{brightness:1.02,contrast:1.02,saturation:1.03};2];
+        assert_eq!(grade_for(&g,Some(&over)),vec![Grade{brightness:1.02,contrast:1.02,saturation:1.};2]);
+        g.brief="natural colours and strong cinematic grade".into();assert!(reference_safe_grade(&g.brief));assert_eq!(grade_for(&g,None),original);
+        g.brief="cinematic short, no desaturation".into();assert!(reference_safe_grade(&g.brief));assert_eq!(grade_for(&g,None),original);
+        g.brief="strong cinematic grade, no desaturation".into();assert!(!reference_safe_grade(&g.brief));
+        assert!(grade_for(&g,None).iter().all(|x|x.brightness<0.9&&x.contrast<0.9&&x.saturation==1.));
+        g.brief="no grading, strong cinematic grade".into();assert_eq!(grade_for(&g,Some(&over)),original);
+        g.brief="cinematic short".into();assert!(grade_for(&g,None).iter().all(|x|x.brightness<0.9&&x.contrast<0.9&&x.saturation<1.));
     }
     #[test]
     fn mixed_transition_evidence_quota_and_rhythm_gate(){

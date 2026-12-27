@@ -209,3 +209,18 @@ synthetic references and raw footage, with no reference-content reuse.
 It does not establish indistinguishable editing quality for an arbitrary
 Instagram trend. To test a specific trend, provide your authorized
 reference video and raw footage; compare actual rendered outputs.
+
+### Source-preserving natural grade
+
+A brief requesting natural colours, a subtle or gentle look, preserved skin
+tones, or no desaturation (without an explicit strong grading request) now
+prioritizes the original footage over reference exposure matching. There is
+one common, conservative adjustment across the selected shots. Brightness and
+contrast cannot be reduced to match a dark reference, and sampled before/after
+clipping and luminance separation checks guard small positive adjustments.
+Incomplete evidence retains the neutral source look; no desaturation locks
+saturation at 1. Explicit no-grading/original-colour instructions take
+precedence, and explicitly strong grading without a conflicting natural-look
+instruction continues to use the existing relative-grade path. Worker events
+report the actual applied range. These are bounded whole-frame sample checks,
+not object-region color correction or a guarantee against every clipped pixel.
