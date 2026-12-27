@@ -217,9 +217,35 @@ def preview_and_check(page,project,raw_frames,points):
 
 def strict_export(page,project,raw_frames,points,previews):
     previous=page.locator("#resultLink").get_attribute("href") or ""
+    http={"last_successful_frame":None,"frame_responses":0,"errors":[],"failed_requests":[],"terminal_responses":[]}
+    def response(r):
+        if "/api/export" not in r.url:return
+        path=r.url.split(fixture.BASE,1)[-1]
+        if "/frame/" in path:
+            http["frame_responses"]+=1
+            if r.ok:
+                http["last_successful_frame"]=int(path.rsplit("/",1)[-1])
+                return
+        if not r.ok:
+            try:body=r.text()[:500]
+            except Exception:body="unavailable"
+            http["errors"].append(dict(path=path,status=r.status,body=body))
+        elif "/frame/" not in path:http["terminal_responses"].append(dict(path=path,status=r.status))
+    def requestfailed(r):
+        if "/api/export" in r.url:http["failed_requests"].append(dict(path=r.url.split(fixture.BASE,1)[-1],failure=r.failure))
+    page.on("response",response);page.on("requestfailed",requestfailed)
     page.locator("#exportQuality").select_option("720p");page.locator("#export").click()
-    page.wait_for_function("(old)=>!document.querySelector('#resultLink').hidden&&document.querySelector('#resultLink').getAttribute('href')!==old",arg=previous,timeout=600000)
-    movie=fixture.DATA/page.locator("#resultLink").get_attribute("href").lstrip("/")
+    try:
+        terminal=fixture.wait_strict_terminal(page,previous)
+    except Exception as exc:
+        terminal=dict(ok=False,message="wait error: "+str(exc),progress=page.locator("#exportProgress").text_content())
+    http["terminal"]=terminal;http["worker_events"]=[dict(phase=e["phase"],worker=e["worker"],message=e["message"]) for e in fixture.state()["events"][-15:]]
+    (ROOT/"export-http-proof.json").write_text(json.dumps(http,indent=2))
+    print("native strict export terminal / frame HTTP diagnostics",http,flush=True)
+    if not terminal["ok"]:
+        page.screenshot(path=str(ROOT/"motion-export-error.png"))
+        raise AssertionError(("Strict native export stopped before publishing",terminal["message"],http))
+    movie=fixture.DATA/terminal["href"].lstrip("/")
     fixture.ff("-i",movie,"-f","null","-")
     info=json.loads(subprocess.check_output(["ffprobe","-v","error","-show_entries","stream=codec_type,width,height,nb_frames","-of","json",str(movie)]))["streams"]
     v=next(s for s in info if s["codec_type"]=="video")
@@ -245,19 +271,7 @@ def strict_export(page,project,raw_frames,points,previews):
     print("actual strict native motion export",result,flush=True)
     return result
 
-def run(do_export=False,longer=False):
-    # The 15s run on this exact raw fixture intentionally selected only
-    # already-mobile cores, correctly abstaining. Request 30s in the actual
-    # UI; reference edit clips this 32s recording to its native 24s budget,
-    # ensuring enough selected cores to test stable AND mobile motion.
-    fixture.OUTSEC=24 if longer else 15
-    hashes=fixtures()
-    raw_frames=np.frombuffer(fixture.ff("-i",RAW,"-an","-pix_fmt","rgb24","-f","rawvideo","pipe:1"),np.uint8).reshape(-1,H,W,3)
-    assert len(raw_frames)==fixture.RAWSEC*SR
-    env=dict(os.environ,EG_DATA=str(fixture.DATA),EG_PORT=str(fixture.PORT),EG_OPEN_BROWSER="0")
-    for k in list(env):
-        if k.startswith("EG_ACTION_") or k in {"EG_LLM_KEY","EG_ALLOW_AGY","EG_PEXELS_KEY","EG_ELEVENLABS_KEY","EG_ELEVENLABS_API_KEY","EG_ALLOW_MCP"}:
-            env.pop(k,None)
+def deny_proxy(env):
     # App backend is configured with a local deny/count proxy; localhost
     # native requests bypass it, all other proxy-aware HTTP(S) is denied.
     denied=[]
@@ -271,6 +285,22 @@ def run(do_export=False,longer=False):
     address=f"http://127.0.0.1:{proxy.server_port}"
     for k in ("HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"):env[k]=address
     env["NO_PROXY"]=env["no_proxy"]="127.0.0.1,localhost"
+    return proxy,denied
+
+def run(do_export=False,longer=False):
+    # The 15s run on this exact raw fixture intentionally selected only
+    # already-mobile cores, correctly abstaining. Request 30s in the actual
+    # UI; reference edit clips this 32s recording to its native 24s budget,
+    # ensuring enough selected cores to test stable AND mobile motion.
+    fixture.OUTSEC=24 if longer else 15
+    hashes=fixtures()
+    raw_frames=np.frombuffer(fixture.ff("-i",RAW,"-an","-pix_fmt","rgb24","-f","rawvideo","pipe:1"),np.uint8).reshape(-1,H,W,3)
+    assert len(raw_frames)==fixture.RAWSEC*SR
+    env=dict(os.environ,EG_DATA=str(fixture.DATA),EG_PORT=str(fixture.PORT),EG_OPEN_BROWSER="0")
+    for k in list(env):
+        if k.startswith("EG_ACTION_") or k in {"EG_LLM_KEY","EG_ALLOW_AGY","EG_PEXELS_KEY","EG_ELEVENLABS_KEY","EG_ELEVENLABS_API_KEY","EG_ALLOW_MCP"}:
+            env.pop(k,None)
+    proxy,denied=deny_proxy(env)
     log=(ROOT/"native-motion.log").open("w")
     app=subprocess.Popen([fixture.BIN],env=env,stdout=log,stderr=subprocess.STDOUT)
     try:
@@ -337,7 +367,85 @@ def run(do_export=False,longer=False):
         log.close();proxy.shutdown();proxy.server_close()
     assert all(hashlib.sha256(p.read_bytes()).hexdigest()==hashes[p.name] for p in (REF,RAW))
 
+
+def replay(evidence):
+    """Exact saved native project replay. Only after export terminal result,
+    run No zoom in separate native generation to compare source geometry."""
+    evidence=pathlib.Path(evidence);src=evidence/"replay-data"
+    manifest={name:digest for digest,name in (line.strip().split(maxsplit=1) for line in (evidence/"manifest.sha256").read_text().splitlines() if line.strip())}
+    for path in src.rglob("*"):
+        if path.is_file():
+            name="./"+str(path.relative_to(evidence));assert hashlib.sha256(path.read_bytes()).hexdigest()==manifest[name],name
+    hashes=fixtures();fixture.OUTSEC=24
+    shutil.copytree(src,fixture.DATA)
+    raw_frames=np.frombuffer(fixture.ff("-i",RAW,"-an","-pix_fmt","rgb24","-f","rawvideo","pipe:1"),np.uint8).reshape(-1,H,W,3)
+    env=dict(os.environ,EG_DATA=str(fixture.DATA),EG_PORT=str(fixture.PORT),EG_OPEN_BROWSER="0")
+    for k in list(env):
+        if k.startswith("EG_ACTION_") or k in {"EG_LLM_KEY","EG_ALLOW_AGY","EG_PEXELS_KEY","EG_ELEVENLABS_KEY","EG_ELEVENLABS_API_KEY","EG_ALLOW_MCP"}:env.pop(k,None)
+    proxy,denied=deny_proxy(env)
+    log=(ROOT/"native-motion-replay.log").open("w");app=subprocess.Popen([fixture.BIN],env=env,stdout=log,stderr=subprocess.STDOUT)
+    failure=None
+    try:
+        for _ in range(150):
+            try:fixture.TOKEN=fixture.req("/api/session",context=False)["token"];break
+            except OSError:time.sleep(.1)
+        else:raise AssertionError("native replay server unavailable")
+        with sync_playwright() as pw:
+            opts=dict(headless=True,args=["--no-sandbox","--disable-dev-shm-usage","--single-process"])
+            if os.environ.get("EG_CHROMIUM"):opts["executable_path"]=os.environ["EG_CHROMIUM"]
+            browser=pw.chromium.launch(**opts);page=browser.new_page(viewport={"width":1440,"height":900})
+            errors=[];outside=[]
+            page.on("pageerror",lambda e:errors.append(str(e)))
+            def route(r):
+                u=r.request.url
+                if u.startswith(("http:","https:")) and not u.startswith(fixture.BASE+"/"):outside.append(u);r.abort()
+                else:r.continue_()
+            page.route("**/*",route)
+            page.goto(fixture.BASE);p=fixture.state()["project"]
+            expected=json.loads((evidence/"project-before-export.json").read_text())["project"];assert p==expected
+            page.wait_for_selector(f'.clip[data-id="{p["clips"][0]["id"]}"]')
+            profile=p["reference_edit"]["profile"];assets={a["id"]:a for a in p["assets"]}
+            raw=assets[p["reference_edit"]["raw_asset_id"]];ref=assets[p["reference_edit"]["reference_asset_id"]]
+            assert hashlib.sha256((fixture.DATA/raw["url"].lstrip("/")).read_bytes()).hexdigest()==hashes[RAW.name]
+            assert hashlib.sha256((fixture.DATA/ref["url"].lstrip("/")).read_bytes()).hexdigest()==hashes[REF.name]
+            metrics=fixture.check_project(p,raw,ref,profile,True);metrics.update(verify_motion(p))
+            points=sample_points(p);proof,previews=preview_and_check(page,p,raw_frames,points);metrics["preview_picture_checks"]=proof
+            try:metrics["export"]=strict_export(page,p,raw_frames,points,previews)
+            except AssertionError as exc:
+                failure=str(exc);metrics["export_failure"]=failure;print("Actual native export failure; checking No zoom plan independently",failure,flush=True)
+            (ROOT/"motion-replay-metrics.json").write_text(json.dumps(metrics,indent=2))
+            (ROOT/"motion-project.json").write_text(json.dumps(p,indent=2))
+            # Recreate same source edit on the exact app, not a manual reset.
+            page.locator("#duration").select_option("30");page.locator("#localDesign").select_option("reference_edit")
+            page.locator("#referenceAsset").select_option(ref["id"]);page.locator("#referenceRaw").select_option(raw["id"])
+            page.locator("#referencePreserveAudio").check()
+            page.locator("#brief").fill("Original synthetic motion comparison. No zoom.")
+            page.locator("#referenceAuthorized").check()
+            before=fixture.state()
+            with page.expect_request("**/api/generate") as sent:page.locator("#run").click()
+            assert sent.value.post_data_json["preserve_original_audio"]
+            q,events=fixture.wait_job(page,before)
+            off=fixture.check_project(q,raw,ref,profile,True)
+            assert all(not motion_keys(c) for c in clips(q))
+            assert normalized(p)==normalized(q),"Motion opt-out changed canonical source/audio geometry"
+            (ROOT/"optout-project.json").write_text(json.dumps(q,indent=2))
+            (ROOT/"optout-metrics.json").write_text(json.dumps(off,indent=2))
+            page.screenshot(path=str(ROOT/"optout-editor.png"))
+            print("Actual No zoom canonical source/audio equality PASS",off,flush=True)
+            assert not errors and not outside and not denied,(errors,outside,denied)
+            (ROOT/"network-proof.json").write_text(json.dumps(dict(backend_proxy_denied=denied,browser_denied=outside,page_errors=errors)))
+            browser.close()
+    finally:
+        app.terminate()
+        try:app.wait(10)
+        except subprocess.TimeoutExpired:app.kill();app.wait()
+        log.close();proxy.shutdown();proxy.server_close()
+    assert all(hashlib.sha256(p.read_bytes()).hexdigest()==hashes[p.name] for p in (REF,RAW))
+    if failure:raise AssertionError(("Exact saved native export replay failed",failure,ROOT))
+    print("PASS exact saved native motion export replay, No zoom and local network guards",ROOT,flush=True)
+
 if __name__=="__main__":
-    parser=argparse.ArgumentParser();parser.add_argument("--fixtures-only",action="store_true");parser.add_argument("--export",action="store_true");parser.add_argument("--longer",action="store_true",help="30s request / native 24s raw budget");args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument("--fixtures-only",action="store_true");parser.add_argument("--export",action="store_true");parser.add_argument("--longer",action="store_true",help="30s request / native 24s raw budget");parser.add_argument("--replay",help="exact saved local synthetic project evidence directory");args=parser.parse_args()
     if args.fixtures_only:print(fixtures(),ROOT)
+    elif args.replay:replay(args.replay)
     else:run(args.export,args.longer)

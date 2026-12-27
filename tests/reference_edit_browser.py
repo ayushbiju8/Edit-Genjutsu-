@@ -244,6 +244,19 @@ def verify_dissolve_pixels(decoded,media):
         rows.append(dict(frame=k,outgoing_source_frame=s1,incoming_source_frame=s2,mixed_bits=mixed,common_bits=common))
     return rows
 
+def wait_strict_terminal(page,previous,timeout=600000):
+    """Return actual native export success/failure, not success-only wait."""
+    terminal=page.wait_for_function("""(old)=>{
+      const result=document.querySelector('#resultLink'),box=document.querySelector('#exportBox'),
+        cancel=document.querySelector('#cancelExport'),progress=document.querySelector('#exportProgress');
+      const href=result.getAttribute('href');
+      if(!result.hidden&&href&&href!==old)return {ok:true,href};
+      if(!box.hidden&&result.hidden&&cancel.disabled&&progress.textContent.trim())
+        return {ok:false,message:progress.textContent};
+      return false;
+    }""",arg=previous,timeout=timeout).json_value()
+    return terminal
+
 def export_and_check(page,p,metrics,label):
     portrait=p["height"]>p["width"];size=(180,320) if portrait else (320,180)
     media=tr(p,"Media");scenes=tr(p,"Scenes")
@@ -257,18 +270,7 @@ def export_and_check(page,p,metrics,label):
     page.screenshot(path=str(ROOT/(label+"-editor.png")))
     previous=page.locator("#resultLink").get_attribute("href") or ""
     page.locator("#exportQuality").select_option("720p");page.locator("#export").click()
-    # Strict export explicitly surfaces a terminal failure in exportProgress
-    # and disables Cancel. Do not wait the whole success-only timeout when
-    # no output was published; preserve the real failure reason and screen.
-    terminal=page.wait_for_function("""(old)=>{
-      const result=document.querySelector('#resultLink'),box=document.querySelector('#exportBox'),
-        cancel=document.querySelector('#cancelExport'),progress=document.querySelector('#exportProgress');
-      const href=result.getAttribute('href');
-      if(!result.hidden&&href&&href!==old)return {ok:true,href};
-      if(!box.hidden&&result.hidden&&cancel.disabled&&progress.textContent.trim())
-        return {ok:false,message:progress.textContent};
-      return false;
-    }""",arg=previous,timeout=600000).json_value()
+    terminal=wait_strict_terminal(page,previous)
     if not terminal["ok"]:
         page.screenshot(path=str(ROOT/(label+"-export-error.png")))
         raise AssertionError(("Strict native export stopped before publishing",label,terminal["message"]))
