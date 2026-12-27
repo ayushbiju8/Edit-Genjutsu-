@@ -1987,6 +1987,8 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
         if rhythm.dense_opener_refined{job_event(a,"Cut","editing","Refined the opening interval using additional actual detected focal coverage; source duration and remaining sequence preserved.").await;}
 
     }
+    if let Some(reason)=rhythm.detector_error{job_event(a,"Assets","editing",&format!("Optional local object detector unavailable ({reason}); retained conservative source analysis.")).await;}
+    if let Some(reason)=rhythm.detector_dense_error{job_event(a,"Motion","editing",&format!("Dense crop refinement unavailable ({reason}); retained coarse focal observations.")).await;}
     if rhythm.subject_first_applied{
         job_event(a,"Cut","planning",&format!("Subject-first: selected {} sustained original shots after measured focal-cue improvement {:.3} to {:.3}; no claim of object recognition.",plan.shots.len(),rhythm.subject_before,rhythm.subject_after)).await;
     }

@@ -523,7 +523,7 @@ pub async fn analyze_with_style(root:&Path,asset:&Asset,fps:u32,requested_frames
 /// Counts compare against the unchanged native cadence result; these are
 /// measured proximity hints, not beat detection or a guarantee of musicality.
 #[derive(Clone,Debug,Default,PartialEq)]
-pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32,pub diversity_replaced:usize,pub subject_first_applied:bool,pub subject_before:f64,pub subject_after:f64,pub detector:Option<crate::detection::Observations>,pub detector_class:Option<crate::detection::SubjectClass>,pub detector_applied:bool,pub detector_before:f64,pub detector_after:f64,pub detector_dense:Option<crate::detection::Observations>,pub dense_opener_refined:bool}
+pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32,pub diversity_replaced:usize,pub subject_first_applied:bool,pub subject_before:f64,pub subject_after:f64,pub detector:Option<crate::detection::Observations>,pub detector_class:Option<crate::detection::SubjectClass>,pub detector_applied:bool,pub detector_before:f64,pub detector_after:f64,pub detector_dense:Option<crate::detection::Observations>,pub dense_opener_refined:bool,pub detector_error:Option<&'static str>,pub detector_dense_error:Option<&'static str>}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct CadenceFidelityReport{
     pub preferred_shots:usize,pub canonical_shots:usize,pub selected_shots:usize,
@@ -700,7 +700,7 @@ fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
     };
     if baseline.len()<2{return (baseline,RhythmReport::default());}
     let before=rhythm_matches(&baseline,bonuses);
-    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0,diversity_replaced:0,subject_first_applied:false,subject_before:0.,subject_after:0.,detector:None,detector_class:None,detector_applied:false,detector_before:0.,detector_after:0.,detector_dense:None,dense_opener_refined:false};
+    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0,diversity_replaced:0,subject_first_applied:false,subject_before:0.,subject_after:0.,detector:None,detector_class:None,detector_applied:false,detector_before:0.,detector_after:0.,detector_dense:None,dense_opener_refined:false,detector_error:None,detector_dense_error:None};
     // The canonical cadence may merge touching nominal windows. Searching
     // those nominal lengths could unmerge them, only to fail the real-shot
     // guard. Reoptimize the real canonical lengths, with no touching starts,
@@ -788,7 +788,7 @@ fn refine_detected_opening(shots:&mut[Shot],dense:&crate::detection::Observation
 /// Candidate shot plans from actual target-crop-compatible detector
 /// hypotheses. The previous full-frame visual model is auxiliary here;
 /// it cannot force a low-visibility viewport into the output.
-fn detector_candidate(raw:&[f64],ranked:&[f64],support:&[f64],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],source:u32,target:u32,fps:u32,baseline:&[Shot],cadence:Option<ReferenceCadence>)->Option<(Vec<Shot>,f64,f64)>{
+fn detector_candidate(raw:&[f64],ranked:&[f64],support:&[f64],cells:&[[f64;64]],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],source:u32,target:u32,fps:u32,baseline:&[Shot],cadence:Option<ReferenceCadence>)->Option<(Vec<Shot>,f64,f64)>{
     if raw.len()!=support.len()||ranked.len()!=raw.len()||raw.len()!=quality.len()||motion.len()+1!=quality.len()||source<target.saturating_mul(2)||target<fps*8||target>fps*60||support.iter().filter(|&&x|x>0.24).count()<5{return None}
     let before=average_cue(baseline,support,source,target);
     let hook_score=|s:&Shot|window_score(support,source,s.source_in_frames,s.frames.min(fps));
@@ -839,7 +839,17 @@ fn detector_candidate(raw:&[f64],ranked:&[f64],support:&[f64],quality:&[f64],mot
         if hook<0.30||hook+0.03<old_hook||after<before+0.06||
             s.iter().any(|v|positive_fraction(support,source,v.source_in_frames,v.frames)<0.52)||
             rejection.is_some(){continue}
-        let merit=after+0.25*hook+0.08*window_score(support,source,s.last().unwrap().source_in_frames,s.last().unwrap().frames);
+        // Prefer a candidate with genuine adjacent viewpoint contrast,
+        // strictly after meeting detector support and raw quality gates.
+        // Normalizing by pair count avoids penalizing a longer sequence
+        // simply for containing more real shots.
+        let repeat=if cells.len()==raw.len(){
+            let a=s.iter().map(|v|appearance(cells,source,v,fps)).collect::<Vec<_>>();
+            let n=s.len()as f64;let max=2.8*(n-1.)+0.4*(n*(n-1.)/2.-(n-1.));
+            repeated_appearance(&a)/max.max(1.)
+        }else{0.};
+        let merit=after+0.25*hook+0.06*window_score(support,source,s.last().unwrap().source_in_frames,s.last().unwrap().frames)-0.19*repeat;
+        eprintln!("Crop-aware candidate {} normalized repeat {:.3}, merit {:.3}",n,repeat,merit);
         if best.as_ref().is_none_or(|x|merit>x.2){best=Some((s,after,merit));}
     }
     best.map(|(s,a,_)|(s,before,a))
@@ -898,22 +908,24 @@ fn diversify_supported_windows(cells:&[[f64;64]],raw:&[f64],support:&[f64],quali
         let step=(fps/3).max((hi-lo)/48).max(1);
         let mut chosen=(old.clone(),old_desc,penalty);
         for start in (lo..=hi).step_by(step as usize).chain(std::iter::once(hi)){
-            if start.abs_diff(old.source_in_frames)<fps/2||positive_fraction(support,source,start,old.frames)<0.66||
-                window_score(support,source,start,old.frames)+0.06<old_support{continue}
+            let coverage=positive_fraction(support,source,start,old.frames);
+            let supported_delta=if coverage>=0.85{0.14}else{0.06};
+            if start.abs_diff(old.source_in_frames)<fps/2||coverage<0.66||
+                window_score(support,source,start,old.frames)+supported_delta<old_support{continue}
             let s=Shot{source_in_frames:start,frames:old.frames,score:window_score(raw,source,start,old.frames)};
             if s.score<0.22{continue}
             let a=appearance(cells,source,&s,fps);desc[i]=a;
             let new=repeated_appearance(&desc);
             if new+0.10>=chosen.2{continue}
             shots[i]=s.clone();
-            if average_cue(&shots,support,source,target)+0.025>=initial_support&&
-                quality_rejection_with_tolerance(baseline,&shots,quality,motion,&[],source,target,0.045).is_none(){chosen=(s,a,new);}
+            if average_cue(&shots,support,source,target)+0.04>=initial_support&&
+                quality_rejection_with_tolerance(baseline,&shots,quality,motion,&[],source,target,0.06).is_none(){chosen=(s,a,new);}
         }
         shots[i]=chosen.0;desc[i]=chosen.1;penalty=chosen.2;
     }}
     let changed=shots.iter().zip(baseline).filter(|(a,b)|a.source_in_frames!=b.source_in_frames).count();
-    if changed==0||initial-penalty<0.20||(average_cue(&shots,support,source,target)+0.025)<initial_support||
-       quality_rejection_with_tolerance(baseline,&shots,quality,motion,&[],source,target,0.045).is_some(){(baseline.to_vec(),0)}else{(shots,changed)}
+    if changed==0||initial-penalty<0.20||(average_cue(&shots,support,source,target)+0.04)<initial_support||
+       quality_rejection_with_tolerance(baseline,&shots,quality,motion,&[],source,target,0.06).is_some(){(baseline.to_vec(),0)}else{(shots,changed)}
 }
 // Low-resolution luma layout from already decoded original source frames.
 // Only explicit silent montage can exchange a low-novelty window for an
@@ -1081,9 +1093,9 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
                 match crate::detection::infer(&path.canonicalize().map_err(|_|"Original media unavailable")?,duration,class,cancel).await?{
                     Ok(obs) if (obs.aspect()/display_aspect-1.).abs()<0.025=>{
                         let support=crate::subject_track::support_grid(&obs,aspect,duration,values.len());
-                        if let Some((candidate,before,after))=detector_candidate(&original_values,&values,&support,&quality,&motion,source_frames,target,fps,&shots,cadence){
+                        let cells=crop_luma_cells(&pixels,&obs,aspect,duration);
+                        if let Some((candidate,before,after))=detector_candidate(&original_values,&values,&support,&cells,&quality,&motion,source_frames,target,fps,&shots,cadence){
                             shots=candidate;rhythm_report.detector_applied=true;rhythm_report.detector_before=before;rhythm_report.detector_after=after;
-                            let cells=crop_luma_cells(&pixels,&obs,aspect,duration);
                             let (varied,changed)=diversify_supported_windows(&cells,&original_values,&support,&quality,&motion,source_frames,target,fps,&shots);
                             shots=varied;rhythm_report.diversity_replaced=changed;
                             rhythm_report.detector_after=average_cue(&shots,&support,source_frames,target);
@@ -1094,17 +1106,20 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
                             let extra=(60.-target as f64/fps as f64).max(0.).min(2.);
                             if let Some(first)=ranges.first_mut(){first.0=(first.0-extra).max(0.);}
                             let earliest=(ranges[0].0*fps as f64).ceil()as u32;
-                            if let Ok(dense)=crate::detection::infer_ranges(&path.canonicalize().map_err(|_|"Original media unavailable")?,duration,class,&ranges,cancel).await?{
-                                if (dense.aspect()/display_aspect-1.).abs()<0.025{
+                            match crate::detection::infer_ranges(&path.canonicalize().map_err(|_|"Original media unavailable")?,duration,class,&ranges,cancel).await?{
+                                Ok(dense) if (dense.aspect()/display_aspect-1.).abs()<0.025=>{
                                     rhythm_report.dense_opener_refined=refine_detected_opening(&mut shots,&dense,aspect,&original_values,&quality,&motion,source_frames,target,fps,earliest);
                                     rhythm_report.detector_after=average_cue(&shots,&support,source_frames,target);
                                     rhythm_report.detector_dense=Some(dense);
                                 }
+                                Ok(_)=>rhythm_report.detector_dense_error=Some("detector display geometry mismatch"),
+                                Err(reason)=>rhythm_report.detector_dense_error=Some(reason),
                             }
                         }
                         rhythm_report.detector=Some(obs);rhythm_report.detector_class=Some(class);
                     }
-                    _=>{}
+                    Ok(_)=>rhythm_report.detector_error=Some("detector display geometry mismatch"),
+                    Err(reason)=>rhythm_report.detector_error=Some(reason),
                 }
                 let final_meta=std::fs::symlink_metadata(&path).map_err(|_|"Original footage changed during detector analysis")?;
                 if !final_meta.file_type().is_file()||initial.len()!=final_meta.len()||initial.modified().ok()!=final_meta.modified().ok(){return Err("Original video changed during detector analysis; review again".into())}
@@ -1154,7 +1169,8 @@ mod tests {
         let support=crate::subject_track::support_grid(&o,9./16.,duration,values.len());
         let c=ReferenceCadence{target_seconds:1.,confidence:0.792799104,tempo_fractions:[0.,8./9.,1./9.,0.],fast_abrupt_target:None,hook_priority:true};
         let (base,_)=choose_rhythm_plan(&values,source,target,30,&[],&quality,&motion,Some(c),None);
-        let candidate=detector_candidate(&values,&values,&support,&quality,&motion,source,target,30,&base,Some(c));
+        let cells=crop_luma_cells(&pixels,&o,9./16.,duration);
+        let candidate=detector_candidate(&values,&values,&support,&cells,&quality,&motion,source,target,30,&base,Some(c));
         println!("ACTUAL DETECTOR SUPPORT {} POSITIVE OF {}, BASE {:?}",support.iter().filter(|&&v|v>0.2).count(),support.len(),base.iter().map(|s|(s.source_in_frames,s.frames)).collect::<Vec<_>>());
         println!("ACTUAL DETECTOR CANDIDATE {:?}",candidate);
         if let Some((shots,b,a))=candidate{

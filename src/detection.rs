@@ -92,7 +92,7 @@ async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,ranges:Option<&[(
     let path=match regular(path,200*1024*1024,None){Ok(p)=>p,Err(_)=>return Ok(Err("invalid original source"))};
     // Bounded coarse source scan; exact actual source sample times go back
     // through JSON. More detailed shot-local tracking can refine separately.
-    let samples=if ranges.is_some(){96}else{((duration/1.4).ceil()as u32).clamp(8,48)};
+    let samples=if ranges.is_some(){96}else{if duration<=60.{((duration/1.6).ceil()as u32).clamp(8,32)}else{((duration/2.).ceil()as u32).clamp(16,48)}};
     let mut cmd=Command::new(py);
     cmd.args(["-I","-B"]).arg(helper).arg("--video").arg(path).arg("--model").arg(model)
         .arg("--duration").arg(format!("{duration:.6}")).arg("--max-samples").arg(samples.to_string())
