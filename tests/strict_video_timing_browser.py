@@ -12,7 +12,7 @@ REPO=pathlib.Path(__file__).resolve().parents[1];BIN=os.environ["EG_TEST_BINARY"
 MODE=os.environ.get("EG_STRICT_FIXTURE","cfr");GUARD=os.environ.get("EG_STRICT_GUARD","");PORT=int(os.environ.get("EG_TEST_PORT","17996"));BASE=f"http://127.0.0.1:{PORT}"
 REPEAT=int(os.environ.get("EG_STRICT_REPEATS","2"));ROOT=pathlib.Path(tempfile.mkdtemp(prefix=f"eg-strict-{MODE}-"))
 FPS=30;ID="ce00112233445566778899aabbccddee";W,H=320,180;DATA=ROOT/"data";DATA.mkdir();(DATA/"media").mkdir()
-SRC=DATA/"media"/(ID+(".webm" if MODE=="webm" else ".mp4"))
+SRC=DATA/"media"/(ID+(".webm" if MODE in ("webm","webm25") else ".mp4"))
 def ff(*args):return subprocess.check_output(["ffmpeg","-v","error",*map(str,args)])
 def create():
     raw=ROOT/"source.rgb";base=ROOT/"source-cfr.mp4";yy,xx=np.mgrid[:H,:W];u=xx/W;v=yy/H
@@ -29,8 +29,9 @@ def create():
     if MODE=="cfr":shutil.copy2(base,SRC)
     elif MODE=="vfr":
         ff("-i",base,"-vf","setpts=if(lt(N\\,40)\\,N*2\\,N+40)/(30*TB)","-fps_mode","vfr","-an","-c:v","libx264","-crf",17,"-pix_fmt","yuv420p","-threads",1,SRC)
-    elif MODE=="webm":
-        ff("-i",base,"-an","-c:v","libvpx","-deadline","realtime","-cpu-used",6,"-threads",1,"-pix_fmt","yuv420p","-crf",10,"-b:v","0",SRC)
+    elif MODE in ("webm","webm25"):
+        vf=["-vf","fps=25"] if MODE=="webm25" else []
+        ff("-i",base,*vf,"-an","-c:v","libvpx","-deadline","realtime","-cpu-used",6,"-threads",1,"-pix_fmt","yuv420p","-crf",10,"-b:v","0",SRC)
     elif MODE=="origin":
         ff("-itsoffset","1.0","-i",base,"-map","0:v","-c:v","copy",SRC)
     elif MODE=="offset":
@@ -40,7 +41,7 @@ def create():
     else:raise ValueError(MODE)
     info=json.loads(subprocess.check_output(["ffprobe","-v","error","-select_streams","V:0","-show_entries","frame=best_effort_timestamp_time:stream=start_time,duration:format=start_time,duration","-of","json",str(SRC)]))
     origin=float(info["format"].get("start_time",0));pts=[float(x["best_effort_timestamp_time"])-origin for x in info["frames"]]
-    assert len(pts)>200 and all(b>a for a,b in zip(pts,pts[1:])),pts
+    assert len(pts)>(180 if MODE=="webm25" else 200) and all(b>a for a,b in zip(pts,pts[1:])),pts
     duration=min(float(info["format"]["duration"]),float(info["streams"][0].get("duration",info["format"]["duration"]))+max(0.,float(info["streams"][0].get("start_time",origin))-origin))
     rawframes=np.frombuffer(ff("-i",SRC,"-an","-vsync","0","-pix_fmt","rgb24","-threads",1,"-f","rawvideo","pipe:1"),np.uint8).reshape(-1,H,W,3)
     assert len(rawframes)==len(pts),(len(rawframes),len(pts))
@@ -101,7 +102,7 @@ def validate_movie(movie,p,pts,srcframes):
         assert want==got,("wrong actual source frame",MODE,n,idx,pts[idx],want,got)
         if prior==idx:repeats+=1
         prior=idx;ordinary.append(dict(output=n,source_index=idx,source_pts=pts[idx],barcode=got))
-    if MODE=="vfr":assert repeats>10,repeats
+    if MODE in ("vfr","webm25"):assert repeats>10,repeats
     if moving:assert len(mixed)==12
     return dict(frames=120,ordinary_exact=len(ordinary),legitimate_same_source_intervals=repeats,moving_overlap=mixed,ordinary=ordinary,
                 sha256=hashlib.sha256(movie.read_bytes()).hexdigest())
