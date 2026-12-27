@@ -1,0 +1,8 @@
+# Optional local subject tracking
+The experimental subject-first Reference Edit workflow can run the Apache-2.0 OpenCV Zoo NanoDet model on CPU using the optional TinyCLIP Python/ONNX Runtime environment. No account, API key or network inference is involved. It yields bounded class/box hypotheses (person, bicycle, motorcycle, car for explicit corresponding topics), not identity or verified action recognition. Very small or obscured subjects can be missed; automatic crop selection and tracking require sufficient actual evidence and preserve the original source and editable timeline.
+ 
+The optional detector-inclusive Linux archive bundles the verified 3.8 MB model, its license, and pinned provenance from scripts/nanodet-assets.json. From the extracted archive, run the existing explicit local TinyCLIP setup once: `python3 scripts/setup-local-clip.py`, then `./run.sh`. The launcher automatically configures the detector only when that trusted runtime and pinned model are present. Startup never downloads models or dependencies. The ordinary lightweight build remains usable without the detector.
+ 
+To request subject-focused editing, choose Reference Edit, use an authorized reference, enable short-form polish and the user-controlled full-frame crop, and include "subject first" or "prioritize subject" in the brief. Current quality varies with source material and detection confidence; uncertain boxes do not justify claims of continuous tracking. Dynamic crop keyframes are independently editable from layer transforms. To opt out, use an ordinary reference edit or contain framing.
+ 
+Source and model attribution: OpenCV Zoo NanoDet, pinned official artifact with Apache-2.0 terms in licenses/NANODET_APACHE-2.0.txt. See scripts/nanodet-assets.json.

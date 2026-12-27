@@ -47,6 +47,16 @@ if [[ -z "${EG_ACTION_PYTHON:-}${EG_ACTION_HELPER:-}${EG_ACTION_MODEL:-}${EG_ACT
     export EG_ACTION_LABELS="$PWD/models/kinetics_600_labels.txt"
   fi
 fi
+# Optional detector shares the explicit, verified local TinyCLIP runtime.
+# No automatic download and no external inference. Explicit environment wins.
+if [[ -z "${EG_DETECTOR_PYTHON:-}${EG_DETECTOR_HELPER:-}${EG_DETECTOR_MODEL:-}" ]] &&
+   [[ -x .clip-venv/bin/python && -f .clip-venv/genjutsu-clip-ready && -f scripts/local-nanodet-analysis.py &&
+      -f models/object_detection_nanodet_2022nov.onnx && -f scripts/setup-local-clip.py ]] &&
+   command -v python3 >/dev/null && python3 -I scripts/setup-local-clip.py --check-ready >/dev/null 2>&1; then
+  export EG_DETECTOR_PYTHON="$PWD/.clip-venv/bin/python"
+  export EG_DETECTOR_HELPER="$PWD/scripts/local-nanodet-analysis.py"
+  export EG_DETECTOR_MODEL="$PWD/models/object_detection_nanodet_2022nov.onnx"
+fi
 export EG_DATA="${EG_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/edit-genjutsu}"
 url="http://127.0.0.1:${EG_PORT:-7878}"
 "$binary" &

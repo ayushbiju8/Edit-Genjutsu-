@@ -1984,12 +1984,14 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
         job_event(a,"Assets","editing",&format!("Local NanoDet visual hypotheses: {} original source samples, {} with requested-class boxes. No identity or action claim.",obs.sample_count,obs.frames.iter().filter(|f|!f.boxes.is_empty()).count())).await;
         if rhythm.detector_applied{job_event(a,"Cut","planning",&format!("Crop-aware focal selection: bounded observed support {:.3} to {:.3}, {} genuine shots.",rhythm.detector_before,rhythm.detector_after,plan.shots.len())).await;}
         if let Some(dense)=rhythm.detector_dense.as_ref(){job_event(a,"Motion","editing",&format!("Refined actual selected shot cores at {} source timestamps for local crop tracking.",dense.sample_count)).await;}
+        if rhythm.dense_opener_refined{job_event(a,"Cut","editing","Refined the opening interval using additional actual detected focal coverage; source duration and remaining sequence preserved.").await;}
+
     }
     if rhythm.subject_first_applied{
         job_event(a,"Cut","planning",&format!("Subject-first: selected {} sustained original shots after measured focal-cue improvement {:.3} to {:.3}; no claim of object recognition.",plan.shots.len(),rhythm.subject_before,rhythm.subject_after)).await;
     }
     if rhythm.diversity_replaced>0{
-        job_event(a,"Cut","planning",&format!("Replaced {} low-novelty windows with distinct nearby actual source frames, preserving exact duration and source gaps",rhythm.diversity_replaced)).await;
+        job_event(a,"Cut","planning",&format!("Replaced {} repeated crop layouts with detector-supported distinct nearby source windows, preserving duration and source gaps",rhythm.diversity_replaced)).await;
     }
     if rhythm.opening_trim_frames>0{
         job_event(a,"Cut","planning",&format!("Omitted {:.2}s of a high-confidence static sparse raw opening card while retaining the selected duration.",rhythm.opening_trim_frames as f64/fps as f64)).await;

@@ -28,6 +28,7 @@ trap 'rm -rf -- "$stage"' EXIT
 name="edit-genjutsu-$version-linux-$arch$variant"
 if [[ -n "${EG_ACTION_ASSET_DIR:-}" ]]; then name="$name-action"; fi
 if [[ -n "${EG_CLIP_ASSET_DIR:-}" ]]; then name="$name-clip"; fi
+if [[ -n "${EG_DETECTOR_ASSET_DIR:-}" ]]; then name="$name-detector"; fi
 mkdir -p "$stage/$name"
 install -m 755 "$target_root/release/edit-genjutsu" "$stage/$name/edit-genjutsu"
 install -m 755 run.sh "$stage/$name/run.sh"
@@ -39,6 +40,11 @@ install -m 755 scripts/setup-local-action.py "$stage/$name/scripts/setup-local-a
 install -m 644 scripts/action-assets.json scripts/action-requirements.txt "$stage/$name/scripts/"
 install -m 755 scripts/setup-local-clip.py "$stage/$name/scripts/setup-local-clip.py"
 install -m 644 scripts/clip-assets.json scripts/clip-requirements.txt "$stage/$name/scripts/"
+install -m 755 scripts/local-nanodet-analysis.py "$stage/$name/scripts/local-nanodet-analysis.py"
+install -m 644 scripts/nanodet-assets.json "$stage/$name/scripts/"
+mkdir -p "$stage/$name/licenses"
+install -m 644 licenses/NANODET_APACHE-2.0.txt "$stage/$name/licenses/"
+
 if [[ -f scripts/local-clip-analysis.py ]]; then
   install -m 755 scripts/local-clip-analysis.py "$stage/$name/scripts/local-clip-analysis.py"
 fi
@@ -52,6 +58,15 @@ fi
 if [[ -n "${EG_CLIP_ASSET_DIR:-}" ]]; then
   [[ -f scripts/local-clip-analysis.py ]] || { echo 'Local TinyCLIP helper missing' >&2; exit 1; }
   python3 -I scripts/setup-local-clip.py --stage-models "$EG_CLIP_ASSET_DIR" "$stage/$name"
+fi
+if [[ -n "${EG_DETECTOR_ASSET_DIR:-}" ]]; then
+  [[ -n "${EG_CLIP_ASSET_DIR:-}" ]] || { echo 'The optional detector shares the TinyCLIP runtime; stage the clip assets too.' >&2; exit 1; }
+  detector="$EG_DETECTOR_ASSET_DIR/object_detection_nanodet_2022nov.onnx"
+  if [[ ! -f "$detector" ]]; then detector="$EG_DETECTOR_ASSET_DIR/model.onnx"; fi
+  [[ -f "$detector" && ! -L "$detector" && "$(wc -c < "$detector")" -eq 3800954 ]] || { echo 'Pinned NanoDet asset missing or size mismatch' >&2; exit 1; }
+  [[ "$(sha256sum "$detector" | awk '{print $1}')" == "4b82da9944b88577175ee23a459dce2e26e6e4be573def65b1055dc2d9720186" ]] || { echo 'Pinned NanoDet model hash mismatch' >&2; exit 1; }
+  mkdir -p "$stage/$name/models"
+  install -m 644 "$detector" "$stage/$name/models/object_detection_nanodet_2022nov.onnx"
 fi
 install -m 644 README.md LICENSE "$stage/$name/"
 cp -R docs "$stage/$name/docs"
