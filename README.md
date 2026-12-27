@@ -2,7 +2,7 @@
 
 A local-first, lightweight, agent-driven short-form video editor for Linux. Rust owns the project state, command validation, jobs, persistence and FFmpeg export; the UI is served to your existing browser and uses Canvas for the live composition. The violet workspace, editable timeline, vertical player and named AI cursors are original interface design. No Electron bundle, Python runtime, account or subscription is required for basic local editing.
 
-**Status: v0.24 engineering preview.** Not a complete CapCut/After Effects replacement. The local rule planner creates editable scenes, graphics and captions without an AI key. The optional model planner can choose pacing, layout, theme, palette, an imported visual alias or original shape, motion and sticker text. The nine workers turn those decisions into real editable commands. FreeLLMAPI and Antigravity CLI adapters are optional; actual account quotas and model behaviour must be tested by you. Without Whisper, captions are planned text, not speech-aligned. Optional local whisper.cpp produces frame-aligned speech segments; genuine CPU inference and word-timed token grouping were verified on one original English speech fixture (not broad accuracy). The motion inspector includes real frame-relative keyframes for X/Y position, scale, rotation and opacity with editable outgoing Bézier easing. Multi-layer compositing, clip-local colour filters and fade keyframes are available, with durable multi-project undo/redo and a portable Linux archive. Existing timelines can be refined by a bounded local or configured model planner without resetting the edit. Optional local preview proxies, desktop timeline zoom and magnetic frame snapping, word-timing mode and real audio fades are included. Scene-boundary dips, bounded local visual inspection and automatic source fit, optional installed-browser headless rendering, and opt-in topic-driven reusable web visual sourcing with credits are included. It does not yet provide arbitrary effects, semantic vision-model understanding of source footage, a native GPU renderer, general-purpose agent skill execution or a complete professional feature set.
+**Status: v0.25 engineering preview.** Not a complete CapCut/After Effects replacement. The local rule planner creates editable scenes, graphics and captions without an AI key. The optional model planner can choose pacing, layout, theme, palette, an imported visual alias or original shape, motion and sticker text. The nine workers turn those decisions into real editable commands. FreeLLMAPI and Antigravity CLI adapters are optional; actual account quotas and model behaviour must be tested by you. Without Whisper, captions are planned text, not speech-aligned. Optional local whisper.cpp produces frame-aligned speech segments; genuine CPU inference and word-timed token grouping were verified on one original English speech fixture (not broad accuracy). The motion inspector includes real frame-relative keyframes for X/Y position, scale, rotation and opacity with editable outgoing Bézier easing. Multi-layer compositing, clip-local colour filters and fade keyframes are available, with durable multi-project undo/redo and a portable Linux archive. Existing timelines can be refined by a bounded local or configured model planner without resetting the edit. Optional local preview proxies, desktop timeline zoom and magnetic frame snapping, word-timing mode and real audio fades are included. Scene-boundary dips, bounded local visual inspection and automatic source fit, optional installed-browser headless rendering, and opt-in topic-driven reusable web visual sourcing with credits are included. It does not yet provide arbitrary effects, semantic vision-model understanding of source footage, a native GPU renderer, general-purpose agent skill execution or a complete professional feature set.
 
 ## Run on Linux
 
@@ -98,6 +98,28 @@ URLs or credentials. Data Story uses vertical 9:16 format; it requires
 enough duration for all rows and may cap surplus time rather than add
 unsupported filler. For public topic research, use Fact Explainer; if name search is unavailable,
 explicitly enter a known exact Wikidata QID as a separately approved lookup.
+
+### Optional row-specific illustrations
+
+Import local images you own or are authorized to use. In the Data Story
+review, explicitly select an illustration for each desired row; unrelated
+images are not chosen automatically. Changing the mapping invalidates the
+review. The native planner preserves each image's aspect ratio and the
+exact reviewed values, labels illustrations as user-selected, and records
+the association in source credits.
+
+## Make a Research Comparison from reviewed public quantities
+
+Choose **Research Comparison**, enter two to four exact public Wikidata
+entity QIDs, approve one bounded official API lookup, and select a common
+supported quantity from the returned candidates. Review the full exact
+values, source statements, units, and revisions before generating. No
+automatic retry, name guessing, unit conversion or independently verified
+factual claim is made. The native timeline contains editable value cards,
+a zero-axis chart and optional locally generated Piper narration. A
+missing, ambiguous, mismatched-unit or incomplete comparison is refused
+rather than estimated. This workflow is distinct from manually entered
+Data Story values and does not upload footage or use a paid model.
 
 ## Edit your footage using a reference
 

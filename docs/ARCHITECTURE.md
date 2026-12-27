@@ -218,3 +218,23 @@ separate user authorization, verifies returned identity and label, and
 still requires explicit candidate selection and reviewed revision-bound
 source facts. It is not an automatic retry, an alternate provider, or a
 source truth guarantee.
+
+## v0.25 — reviewed source comparison and row illustration
+
+Data Story can persist a separate explicitly reviewed local image-to-row
+mapping. The planner uses a contained, separately labeled illustration
+aperture; the numeric cards and chart remain derived from the same
+validated input. No unselected image participates.
+
+Research Comparison is a separate typed snapshot. A single authorized
+fixed-official-origin Wikidata batch fetch builds short-lived,
+project/revision-bound review candidates for common supported scalar
+quantities. Confirmation chooses one server-side property candidate by
+opaque review ID; client-edited quantities cannot substitute for the
+source snapshot. Only exact comparable decimal quantities with identical
+supported units are accepted. Source statements, revisions, exact values
+and provenance survive persistence/export. The composer builds native
+cards, zero-based charts, and optional local narration; the provenance
+sidecar validates rendered numeric content against the snapshot, not the
+truth of Wikidata. No automatic retries, guessed values or claims of
+independent verification.

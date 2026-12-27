@@ -143,20 +143,20 @@ export function setAutoNarrationAvailable(value){
  localAutoAvailable=value===true;syncAutoNarrationControl(false);
 }
 export function syncAutoNarrationControl(blocked){
- for(const id of ['factAutoNarrate','dataAutoNarrate']){
+ for(const id of ['factAutoNarrate','dataAutoNarrate','comparisonAutoNarrate']){
   const box=$(id);
   if(!box)continue;
-  const reviewReady=id!=='dataAutoNarrate'||($('dataStoryReview')?.checked===true&&!$('dataStoryReview')?.disabled);
+  const reviewReady=id==='factAutoNarrate'||(id==='dataAutoNarrate'&&$('dataStoryReview')?.checked===true&&!$('dataStoryReview')?.disabled)||(id==='comparisonAutoNarrate'&&$('comparisonReview')?.checked===true&&!$('comparisonReview')?.disabled);
   box.disabled=!!blocked||!localAutoAvailable||!reviewReady;
   box.title=localAutoAvailable?'After the reviewed edit, synthesize exact scene scripts with offline Piper. If narration fails, automatic export stops.':'Configure local Piper first (EG_PIPER_BIN and EG_PIPER_MODEL). No cloud fallback.';
   if(!localAutoAvailable||!reviewReady)box.checked=false;
  }
 }
-export function takeAutoNarrationIntent(isFact,isData=false){
- const factBox=$('factAutoNarrate'),dataBox=$('dataAutoNarrate');
- const wanted=(isFact&&factBox?.checked===true)||(isData&&dataBox?.checked===true);
+export function takeAutoNarrationIntent(isFact,isData=false,isComparison=false){
+ const factBox=$('factAutoNarrate'),dataBox=$('dataAutoNarrate'),comparisonBox=$('comparisonAutoNarrate');
+ const wanted=(isFact&&factBox?.checked===true)||(isData&&dataBox?.checked===true)||(isComparison&&comparisonBox?.checked===true);
  // Authorization is for this generation only, and never crosses themes.
- if(factBox)factBox.checked=false;if(dataBox)dataBox.checked=false;
+ if(factBox)factBox.checked=false;if(dataBox)dataBox.checked=false;if(comparisonBox)comparisonBox.checked=false;
  if(!wanted)return false;
  if(!localAutoAvailable)throw Error('Local Piper is not configured; automatic narration was not started.');
  return true;

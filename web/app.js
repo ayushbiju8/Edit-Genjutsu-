@@ -1,6 +1,7 @@
 import {initReferenceEdit,syncReferenceEdit,referenceEditActive,referencePayload,referenceBusy} from './reference-edit.mjs';
 import {factCardStyle,drawFactCard,factCardAnchor} from './fact-card.mjs';
 import {initDataStory,syncDataStory,dataStoryActive,dataStoryPayload,dataStoryBusy} from './data-story.mjs';
+import {initResearchComparison,syncResearchComparison,researchComparisonActive,researchComparisonPayload,researchComparisonBusy,researchComparisonTitle} from './research-comparison.mjs';
 import {initTopicResearch,syncTopicResearch,topicResearchBusy,factPackForGeneration} from "./topic-research.mjs";
 import {initSkills,syncSkills,skillsPayload,skillsBusy,resetRevisionSkillsConsent} from "./skills.mjs";
 import {installSportsCapture,setEfhubCaptureAvailable,efhubCaptureBusy} from "./sports-capture.mjs";
@@ -63,7 +64,8 @@ initSkills({api,getContext:()=>({projectId,blocked:running||exporting||saving||p
 
 initReferenceEdit({api,getContext:()=>({project,projectId,blocked:running||exporting||saving||proxyBusy()||visualInspectionBusy()||sourceBusy()||creativeRepairBusy()||efhubCaptureBusy()||skillsBusy()||topicResearchBusy()}),changed:()=>showStatus(),notice:toast});
 initTopicResearch({api,getContext:()=>({project,projectId,blocked:running||exporting||saving||proxyBusy()||visualInspectionBusy()||sourceBusy()||creativeRepairBusy()||efhubCaptureBusy()||skillsBusy()}),changed:()=>showStatus(),refresh:async()=>{while(polling)await new Promise(r=>setTimeout(r,10));const s=await api('/api/state');acceptProjectSnapshot(s,true);processEvents(s.events);showStatus();},notice:msg=>toast(msg),generate:async(label,packId,visualIds)=>{$('brief').value=label;await runGeneration(visualIds||null);}});
-initDataStory({getContext:()=>({project,projectId,blocked:running||exporting||saving||proxyBusy()||visualInspectionBusy()||sourceBusy()||creativeRepairBusy()||efhubCaptureBusy()||skillsBusy()||topicResearchBusy()||referenceBusy()||autoNarration.busy}),changed:()=>showStatus(),generate:async(title)=>{$('brief').value=title;await runGeneration();}});
+initDataStory({getContext:()=>({project,projectId,blocked:running||exporting||saving||proxyBusy()||visualInspectionBusy()||sourceBusy()||creativeRepairBusy()||efhubCaptureBusy()||skillsBusy()||topicResearchBusy()||referenceBusy()||researchComparisonBusy()||autoNarration.busy}),changed:()=>showStatus(),generate:async(title)=>{$('brief').value=title;await runGeneration();}});
+initResearchComparison({api,getContext:()=>({project,projectId,blocked:running||exporting||saving||proxyBusy()||visualInspectionBusy()||sourceBusy()||creativeRepairBusy()||efhubCaptureBusy()||skillsBusy()||topicResearchBusy()||referenceBusy()||dataStoryBusy()||autoNarration.busy}),changed:()=>showStatus(),generate:async(title)=>{$('brief').value=title;await runGeneration();}});
 
 function setFollow(enabled){const b=$('followWorkers');b.setAttribute('aria-pressed',String(enabled));b.title=enabled?'Follow real worker edits in the composition':'Stay at your current playhead';}
 const followEnabled=()=>$('followWorkers').getAttribute('aria-pressed')==='true';
@@ -76,7 +78,7 @@ const framesnap=x=>Math.round(x*project.fps)/project.fps;
 const framecode=(t,fps)=>{const f=Math.max(0,Math.floor(t*fps+1e-6));return [Math.floor(f/(fps*60)),Math.floor(f/fps)%60,f%fps].map(n=>String(n).padStart(2,'0')).join(':')};
 function setTime(t,syncKey=true){if(!project)return;time=clamp(playing?t:framesnap(t),0,Math.max(0,project.duration-1/project.fps));const frame=Math.floor(time*project.fps+1e-6);if(frame!==displayFrame||!playing){displayFrame=frame;$('timecode').textContent=framecode(time,project.fps);$('previewTime').textContent=framecode(time,project.fps)+" / "+framecode(project.duration,project.fps);$('scrub').value=time;$('playhead').style.left=`${100*time/project.duration}%`;if(!playing&&selected){if(syncKey)syncKeyInspector();refreshDiagramLegibility(time,project.fps);}presence.requestedFrame(project,time);if(playing||(running&&followEnabled()))timelineNav.reveal(time);if(!exporting)requestPreview();}}
 function setPlaying(next){if(playing===next)return;playing=next;clockLast=performance.now();$('play').textContent=$('previewPlay').textContent=playing?'Ⅱ':'▶︎';if(playing){manualFocus();audioLast=0;playRaf=requestAnimationFrame(tick)}else{cancelAnimationFrame(playRaf);for(const e of audioCache.values())e.pause();}}
-function showStatus(){const proxy=proxyBusy(),inspection=visualInspectionBusy(),sourcing=sourceBusy(),heavy=proxy||inspection||sourcing||creativeRepairBusy()||efhubCaptureBusy()||skillsBusy()||topicResearchBusy()||referenceBusy()||dataStoryBusy();syncVoiceoverControls(!project||running||exporting||saving||heavy);const n=(running||exporting)?Object.entries(workerState).filter(([name,phase])=>Object.hasOwn(roles,name)&&['editing','planning','committed','validating','rendering'].includes(phase)).length:0;$('workCount').textContent=`${n} / 9`;$('run').disabled=running||exporting||saving||heavy;$('refine').disabled=running||exporting||saving||heavy||!project?.clips.length;$('stop').disabled=!running&&!autoNarration.canCancelNarration;$('export').disabled=$('exportQuality').disabled=running||exporting||saving||heavy;$('undo').disabled=$('redo').disabled=running||exporting||saving||heavy;$('newProject').disabled=$('projectPicker').disabled=running||exporting||saving||heavy;if(project)refreshAudioControls(project,running||exporting||saving);$('import').disabled=running||exporting||saving||heavy;syncProxyControls(project,projectId,running||exporting||saving||inspection||sourcing);syncVisualControls(project,projectId,running||exporting||saving||proxy||sourcing);syncSources();syncYoutubeReference();syncCreativeRepair();syncFootagePicker();syncSkills();syncTopicResearch();syncReferenceEdit();syncDataStory();syncAutoNarrationControl(!project||running||exporting||saving||heavy);}
+function showStatus(){const proxy=proxyBusy(),inspection=visualInspectionBusy(),sourcing=sourceBusy(),heavy=proxy||inspection||sourcing||creativeRepairBusy()||efhubCaptureBusy()||skillsBusy()||topicResearchBusy()||referenceBusy()||dataStoryBusy()||researchComparisonBusy();syncVoiceoverControls(!project||running||exporting||saving||heavy);const n=(running||exporting)?Object.entries(workerState).filter(([name,phase])=>Object.hasOwn(roles,name)&&['editing','planning','committed','validating','rendering'].includes(phase)).length:0;$('workCount').textContent=`${n} / 9`;$('run').disabled=running||exporting||saving||heavy;$('refine').disabled=running||exporting||saving||heavy||!project?.clips.length;$('stop').disabled=!running&&!autoNarration.canCancelNarration;$('export').disabled=$('exportQuality').disabled=running||exporting||saving||heavy;$('undo').disabled=$('redo').disabled=running||exporting||saving||heavy;$('newProject').disabled=$('projectPicker').disabled=running||exporting||saving||heavy;if(project)refreshAudioControls(project,running||exporting||saving);$('import').disabled=running||exporting||saving||heavy;syncProxyControls(project,projectId,running||exporting||saving||inspection||sourcing);syncVisualControls(project,projectId,running||exporting||saving||proxy||sourcing);syncSources();syncYoutubeReference();syncCreativeRepair();syncFootagePicker();syncSkills();syncTopicResearch();syncReferenceEdit();syncDataStory();syncResearchComparison();syncAutoNarrationControl(!project||running||exporting||saving||heavy);}
 function processEvents(events){
  let followTarget=null;
  for(const e of events.filter(e=>e.seq>seq)){
@@ -292,7 +294,7 @@ for(const id of ['undo','redo'])$(id).onclick=()=>saveChange('/api/history/'+id,
 // Refine uses the exact project/revision captured when the dialog opens.
 let revisionContext=null;
 $('refine').onclick=()=>{
- if(running||exporting||saving||!project?.clips.length)return;
+ if(running||exporting||saving||!project?.clips.length||project?.data_story||project?.research_comparison)return;
  revisionContext={project_id:projectId,revision:project.revision,clip_id:currentClip()?.id||null};
  $('revisionBrief').value='';
  const providers=$('revisionProvider');providers.replaceChildren(...[...$('provider').options].map(o=>o.cloneNode(true)));providers.value=$('provider').value;
@@ -301,7 +303,7 @@ $('refine').onclick=()=>{
 };
 $('revisionForm').onsubmit=async e=>{
  e.preventDefault();if(e.submitter?.value==='cancel'){$('revisionDialog').close();return}
- if(!revisionContext||running||exporting||saving)return;
+ if(!revisionContext||running||exporting||saving||project?.data_story||project?.research_comparison)return;
  const brief=$('revisionBrief').value.trim();if(!brief)return;
  let skillOptions;try{skillOptions=skillsPayload($('revisionProvider').value,'revision')}catch(e){toast(e.message,true);return}
  const payload={...skillOptions,project_id:revisionContext.project_id,revision:revisionContext.revision,brief,provider:$('revisionProvider').value,clip_id:$('revisionSelected').checked?revisionContext.clip_id:null};
@@ -319,22 +321,25 @@ async function runGeneration(visualAssetIds=null){
  let ownsAutoSubmission=false,armed=false;
  try{
   const dataStory=dataStoryActive()?dataStoryPayload():null;
+  const comparison=researchComparisonActive()?researchComparisonPayload():null;
   const reference=referenceEditActive()?referencePayload(project):null;
   if(reference&&visualAssetIds)throw Error("Reference Edit uses only its two selected local videos.");
+  if(comparison&&visualAssetIds)throw Error('Research Comparison uses only reviewed source entries and native visuals.');
   if(dataStory&&visualAssetIds)throw Error("Data Story uses only the exact reviewed values and native visuals.");
   const factPackId=factPackForGeneration();
-  const narrate=takeAutoNarrationIntent(!headlessMode&&$('provider').value==='local'&&$('localDesign').value==='fact_explainer'&&!!factPackId,!headlessMode&&!!dataStory);
+  const narrate=takeAutoNarrationIntent(!headlessMode&&$('provider').value==='local'&&$('localDesign').value==='fact_explainer'&&!!factPackId,!headlessMode&&!!dataStory,!headlessMode&&!!comparison);
   if(narrate){
    if(saving||running||exporting||autoNarration.busy)throw Error('Finish the existing workflow before auto-narrating.');
    saving=true;ownsAutoSubmission=true;showStatus();
    while(polling)await new Promise(r=>setTimeout(r,10));
    autoNarration.begin({projectId,project,seq,exportAfter:$('autoExport').checked,quality:$('exportQuality').value});armed=true;
   }
-  const common={brief:dataStory?dataStory.data_story.title:$('brief').value,provider:$('provider').value,duration:Number($('duration').value),local_design:$('provider').value==='local'?$('localDesign').value:'classic'};
+  const common={brief:comparison?researchComparisonTitle():dataStory?dataStory.data_story.title:$('brief').value,provider:$('provider').value,duration:Number($('duration').value),local_design:$('provider').value==='local'?$('localDesign').value:'classic'};
   // Data Story is a separate local-only reviewed workflow: do not send
   // selected skills, asset labels, audio roles, reference or visual scopes.
   let payload;
-  if(dataStory)payload={...common,...dataStory,share_asset_labels:false};
+  if(comparison)payload={...common,...comparison};
+  else if(dataStory)payload={...common,...dataStory,share_asset_labels:false};
   else{
    const skillOptions=skillsPayload($('provider').value),sportsDataset=sportsDatasetForGeneration(),sportsMedia=sportsMediaForGeneration();
    payload={...common,...skillOptions,...(factPackId?{topic_fact_pack_id:factPackId}:{}),share_asset_labels:reference?false:$('shareLabels').checked,...(reference?reference:{audio_roles:audioRoles(project),caption_mode:audioCaptionMode()}),...(!reference&&sportsDataset?{sports_dataset:sportsDataset,sports_build_mode:sportsBuildModeForGeneration(),sports_media:sportsMedia,sports_media_confirmed:Object.keys(sportsMedia).length>0}:{}),...(!reference&&visualAssetIds?{visual_asset_ids:visualAssetIds}:!reference&&$('footagePicker').value?{footage_asset_id:$('footagePicker').value}:{})};

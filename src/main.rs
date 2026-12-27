@@ -294,6 +294,9 @@ async fn reference_preview(State(a):State<App>,headers:HeaderMap,Json(r):Json<Re
 async fn fact_card_js_module() -> impl IntoResponse {
     ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/fact-card.mjs"))
 }
+async fn research_comparison_js_module() -> impl IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/research-comparison.mjs"))
+}
 async fn data_story_images_js_module() -> impl IntoResponse {
     ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/data-story-images.mjs"))
 }
@@ -3603,6 +3606,7 @@ async fn main() {
         .route("/topic-research.mjs", get(topic_research_js_module))
         .route("/data-story.mjs", get(data_story_js_module))
         .route("/data-story-images.mjs", get(data_story_images_js_module))
+        .route("/research-comparison.mjs", get(research_comparison_js_module))
         .route("/api/topic-research/search", post(topic_research::search).layer(DefaultBodyLimit::max(4096)))
         .route("/api/topic-research/resolve", post(topic_research::resolve).layer(DefaultBodyLimit::max(4096)))
         .route("/api/research-comparison/research", post(topic_research::research_comparison).layer(DefaultBodyLimit::max(4096)))

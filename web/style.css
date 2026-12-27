@@ -295,3 +295,11 @@
 .data-story-image-select{width:100%;min-width:0}.data-story-image-thumb{object-fit:contain;border-radius:5px}
 .data-story-image-row small{grid-column:1/-1;color:#d0bfdf;overflow-wrap:anywhere}
 #dataStoryImagesStatus{font-size:12px;color:#d0bfdf;margin-top:7px}
+
+#researchComparisonDialog{width:min(720px,94vw);max-height:88vh;overflow:auto}
+.comparison-id-row{display:grid;grid-template-columns:125px minmax(0,1fr) auto;gap:8px;align-items:center;margin:8px 0}
+.comparison-qid{width:100%;min-width:0}
+#comparisonProperties{display:grid;gap:8px;margin:12px 0}
+.comparison-source{display:grid;gap:5px;background:#2a1c46;border:1px solid #594476;border-radius:7px;padding:12px;margin:8px 0;overflow-wrap:anywhere}
+.comparison-source b{font-size:1.35rem;color:#c1e970}.comparison-source small{color:#d0bfdf}
+@media(max-width:520px){.comparison-id-row{grid-template-columns:1fr auto}.comparison-id-row input{grid-column:1}}
