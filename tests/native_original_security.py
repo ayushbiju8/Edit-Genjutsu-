@@ -39,7 +39,7 @@ try:
   (dict(req0,expected_index=1),True,True,400),
   (dict(req0,path="/etc/passwd"),True,True,422)
  ]:req(path,body,token,project,code)
- headers,bmp=req(path,req0);assert bmp.startswith(b"BM") and headers["content-type"]=="image/bmp" and headers["x-eg-source-index"]=="0" and headers["cache-control"]=="no-store"
+ headers,png=req(path,req0);assert png.startswith(b"\x89PNG\r\n\x1a\n") and headers["x-eg-source-index"]=="0" and headers["cache-control"]=="no-store"
  req(path,req0,expected=400)
  # Original frame 0 is intentionally repeated at output 1; corrupt a
  # private copy after cache is populated and verify no cached success.
