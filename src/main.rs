@@ -2851,12 +2851,14 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
     let mut spans=exact_video_spans.unwrap_or_else(||scene_spans(&plan,total_frames));
     let mut video_source_in=vec![0u32;visuals.len()];
     let mut video_verified_fit=vec![None;visuals.len()];
+    let mut video_closing_pair=vec![None;visuals.len()];
     if video_montage{
         for (k,asset) in visuals.iter().enumerate(){
             job_event(a,"Cut","planning","Measuring bounded original footage windows locally; no inferred action claim").await;
             let smart=g.scoped_subject_fit&&local_fit_override.is_none()&&visual::permits_automatic_fit(&g.brief);
             let hook=if smart&&k==0{model::scoped_short_hook_spans(&visuals,&spans,snapshot.fps)}else{None};
-            let mut analysed=footage::scoped_video_analysis(&a.root,asset,spans[k].1,snapshot.fps,&g.brief,smart,hook.as_ref().map(|h|h[0].1),&a.cancel).await?;
+            let middle=if smart&&k==1{model::scoped_middle_short_spans(&visuals,&spans,snapshot.fps)}else{None};
+            let mut analysed=footage::scoped_video_analysis(&a.root,asset,spans[k].1,snapshot.fps,&g.brief,smart,hook.as_ref().map(|h|h[0].1),middle.as_ref().map(|h|h[k].1),k>0,k+1==visuals.len(),&a.cancel).await?;
             if analysed.short_hook{
                 let revised=hook.as_ref().ok_or("Short opener has no verified exact duration allocation")?;
                 // Check the exact later clip mutation before accepting new
@@ -2873,18 +2875,30 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                     spans=hook.ok_or("Short opener has no verified exact duration allocation")?;
                     job_event(a,"Cut","planning","Verified a readable original opener and redistributed exact frames across the remaining distinct sources.").await;
                 }else{
-                    analysed=footage::scoped_video_analysis(&a.root,asset,spans[k].1,snapshot.fps,&g.brief,smart,None,&a.cancel).await?;
+                    analysed=footage::scoped_video_analysis(&a.root,asset,spans[k].1,snapshot.fps,&g.brief,smart,None,None,false,false,&a.cancel).await?;
                 }
             }
-            if smart{job_event(a,"QA","planning",analysed.framing_note).await;}
-            match analysed.window{
+            if !analysed.short_hook&&analysed.selected_frames!=spans[k].1{
+                let revised=middle.filter(|m|m[k].1==analysed.selected_frames).ok_or("Selected source interval lacks a verified frame allocation")?;
+                spans=revised;
+            }
+            if let Some(pair)=analysed.closing_pair{
+                if !smart||k+1!=visuals.len()||!footage::scoped_pair_valid(&pair,spans[k].1,(asset.duration*fps+1e-6).floor()as u32,snapshot.fps){
+                    return Err("Invalid verified distinct closing intervals before project mutation".into());
+                }
+                video_closing_pair[k]=Some(pair);
+                job_event(a,"Cut","planning","Selected two independently supported, non-overlapping original intervals for the final beat; exact duration retained.").await;
+            }
+            if analysed.subject_selection_note{job_event(a,"Cut","planning","Selected an alternate exact interval with sustained sampled subject/companion evidence; no source speed change.").await;}
+            if smart{for note in &analysed.selection_diagnostics{job_event(a,"QA","planning",note).await;}job_event(a,"QA","planning",analysed.framing_note).await;}
+            if video_closing_pair[k].is_none(){match analysed.window{
                 footage::ScopedWindow::Selected(start,before,after)=>{
                     video_source_in[k]=start;
                     job_event(a,"Cut","planning",&format!("Selected a continuous original window at {:.2}s (measured visual cue {:.3} to {:.3}); no retime or repeat.",start as f64/fps,before,after)).await;
                 }
                 footage::ScopedWindow::Original=>{},
                 footage::ScopedWindow::AnalysisUnavailable=>job_event(a,"QA","planning","Optional source window analysis unavailable; retained the validated original start").await,
-            }
+            }}
             video_verified_fit[k]=analysed.framing;
         }
     }
@@ -2956,6 +2970,21 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
     .await;
     for (k, s) in plan.scenes.iter().enumerate() {
         let (start, dur) = span(k);
+        if let Some(pair)=video_closing_pair.get(k).and_then(Option::as_ref){
+            let asset=visuals.get(k).ok_or("Missing final original video")?;
+            let mut timeline=spans[k].0;
+            for seg in pair{
+                let mut c=Clip::new("Media",timeline as f64/fps,seg.frames as f64/fps,"");
+                c.asset_id=asset.id.clone();c.style="media".into();c.color=s.creative.accent.clone();
+                c.source_in=seg.start as f64/fps;c.motion="none".into();c.effects=s.creative.effects.clone();
+                c.effects.fit="contain".into();c.effects.ambient=true;
+                let fitted=seg.framing.as_ref().is_some_and(|(v,companion)|scoped_fit::apply_verified_crop(&mut c,&asset.id,seg.start,seg.frames,snapshot.fps,false,*companion,Some(v)));
+                job_commit(a,"Assets",Command::Add{clip:c},&format!("Closing beat: original disjoint interval {:.2}s, {:.2}s; {}",seg.start as f64/fps,seg.frames as f64/fps,if fitted{"verified portrait crop"}else{"full source retained"})).await?;
+                timeline+=seg.frames;
+            }
+            if timeline!=spans[k].0+spans[k].1{return Err("Closing interval frame budget mismatch".into());}
+            continue;
+        }
         let mut c = Clip::new("Media", start, dur, "");
         let selected = match_visual(s, &visuals, k).and_then(|idx| visuals.get(idx));
         let usable = selected.filter(|asset| asset.kind != "video" || asset.duration >= 1. / fps);
@@ -3418,8 +3447,17 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
         media.sort_by(|a,b|a.start.total_cmp(&b.start));
         let expected=visuals.iter().map(|v|v.id.as_str()).collect::<std::collections::HashSet<_>>();
         let used=media.iter().map(|c|c.asset_id.as_str()).collect::<std::collections::HashSet<_>>();
-        if used!=expected||visuals.len()>1&&media.windows(2).any(|p|p[0].asset_id==p[1].asset_id)
-            ||video_montage&&(media.len()!=visuals.len()||!media.iter().map(|c|c.asset_id.as_str()).eq(visuals.iter().map(|v|v.id.as_str()))){
+        let exact_video_plan=if video_montage{
+            let mut expected_clips=Vec::new();
+            for (k,v) in visuals.iter().enumerate(){
+                if let Some(pair)=video_closing_pair[k].as_ref(){
+                    let mut t=spans[k].0;
+                    for seg in pair{expected_clips.push((v.id.as_str(),t,seg.frames,seg.start));t+=seg.frames;}
+                }else{expected_clips.push((v.id.as_str(),spans[k].0,spans[k].1,video_source_in[k]));}
+            }
+            media.len()==expected_clips.len()&&media.iter().zip(expected_clips).all(|(c,(id,start,n,source))|c.asset_id==id&&(c.start*fps-start as f64).abs()<1e-5&&(c.duration*fps-n as f64).abs()<1e-5&&(c.source_in*fps-source as f64).abs()<1e-5)
+        }else{true};
+        if used!=expected||!video_montage&&visuals.len()>1&&media.windows(2).any(|p|p[0].asset_id==p[1].asset_id)||!exact_video_plan{
             return Err("QA found missing, unselected, or repeated sourced visuals".into());
         }
     }

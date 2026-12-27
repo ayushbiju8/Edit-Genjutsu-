@@ -878,6 +878,20 @@ pub fn scoped_short_hook_spans(assets:&[Asset],spans:&[(u32,u32)],fps:u32)->Opti
     let mut start=0;let revised=lengths.into_iter().map(|n|{let old=start;start+=n;(old,n)}).collect::<Vec<_>>();
     (start==target).then_some(revised)
 }
+/// Allow the middle beat of a three-source montage to shorten modestly
+/// when a better continuous interval is found. The final source must
+/// supply every transferred frame, without exceeding seven seconds.
+pub fn scoped_middle_short_spans(assets:&[Asset],spans:&[(u32,u32)],fps:u32)->Option<Vec<(u32,u32)>>{
+    if assets.len()!=3||spans.len()!=3||!matches!(fps,24|25|30|60)||spans[0].0!=0||spans.iter().any(|(_,n)|*n==0)||spans.windows(2).any(|p|p[0].0.checked_add(p[0].1)!=Some(p[1].0)){return None}
+    let last=assets.get(2)?;
+    if last.kind!="video"||last.source.is_none()||!last.duration.is_finite()||last.duration<=0.||last.duration>120.{return None}
+    let cap=((last.duration*fps as f64+1e-6).floor()as u32).min(fps*7);
+    let room=cap.checked_sub(spans[2].1)?;
+    let take=room.min(fps*5/4).min(spans[1].1.checked_sub(fps*4)?);
+    if take<fps/2{return None}
+    let middle=spans[1].1-take;
+    Some(vec![spans[0],(spans[1].0,middle),(spans[1].0+middle,spans[2].1+take)])
+}
 pub fn rule_plan(brief: &str) -> Plan {
     rule_plan_with_defaults(brief, false)
 }
@@ -1000,7 +1014,10 @@ mod tests {
         let equal=scoped_video_spans(&long,450,30).unwrap();
         assert_eq!(equal,vec![(0,150),(150,150),(300,150)]);
         assert_eq!(scoped_short_hook_spans(&long,&equal,30),Some(vec![(0,75),(75,188),(263,187)]));
+        assert_eq!(scoped_middle_short_spans(&long,&[(0,75),(75,188),(263,187)],30),Some(vec![(0,75),(75,165),(240,210)]));
+
         let limited=vec![make("a",10.),make("b",5.),make("c",5.)];
+        assert!(scoped_middle_short_spans(&limited,&[(0,75),(75,188),(263,187)],30).is_none());
         assert!(scoped_short_hook_spans(&limited,&equal,30).is_none());
         assert!(scoped_short_hook_spans(&long,&[(0,150),(151,150),(301,150)],30).is_none());
         assert!(scoped_short_hook_spans(&long,&[(0,300),(300,300),(600,300)],30).is_none());

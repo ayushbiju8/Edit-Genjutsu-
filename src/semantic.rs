@@ -364,13 +364,46 @@ fn outdoor_activities(brief:&str)->Vec<&'static str>{
     }
     labels
 }
+fn scoped_activity_negation(brief:&str)->bool{
+    ["no","without","avoid","exclude"].iter().any(|prefix|["surf","surfing","surfers","surfboard","cycling","biking","bicycles","mountain biking","bikes","bicycle","climbing","ice climbing","hiking","running","skiing","snowboarding","kayaking"].iter().any(|word|phrase(brief,&format!("{prefix} {word}"))))
+}
+/// Source titles are untrusted display metadata. For a requested outdoor
+/// activity only, a unique fixed title token may route a local equipment
+/// detector. It is not evidence of a subject, action, or crop safety; the
+/// downstream exact dense detector must establish positive geometry.
+pub fn scoped_equipment_route(brief:&str,title:&str)->Option<(crate::detection::SubjectClass,Option<crate::detection::SubjectClass>)>{
+    use crate::detection::SubjectClass;
+    if title.len()>512{return None}
+    let brief=normalized(brief);let label=normalized(title);let outdoors=outdoor_activities(&brief);
+    if scoped_activity_negation(&brief){return None}
+    if ["birthday","crowd","group","herd","family gathering","no rider","without rider"].iter().any(|p|phrase(&brief,p)){return None}
+    let excluded=|words:&[&str]|["no","without","avoid","exclude"].iter().any(|prefix|words.iter().any(|word|phrase(&brief,&format!("{prefix} {word}"))));
+    let surf=!excluded(&["surf","surfing","surfers","surfboard"])&&outdoors.contains(&"surfing")&&["surf","surfing","surfer","surfboard"].iter().any(|p|phrase(&label,p));
+    let bike=!excluded(&["cycling","biking","bicycles","mountain biking","bikes","bicycle"])&&(outdoors.contains(&"cycling")||outdoors.contains(&"mountain biking"))&&["cycling","cyclist","mountain bike","mountain biking","dirt jump biking","dirt jump cycling","dirt biking","bicycle","bmx"].iter().any(|p|phrase(&label,p));
+    match(surf,bike){(true,false)=>Some((SubjectClass::Person,Some(SubjectClass::Surfboard))),(false,true)=>Some((SubjectClass::Person,Some(SubjectClass::Bicycle))),_=>None}
+}
+/// Pexels' API presents a generic display title, but its already validated
+/// public video page may have an ASCII descriptive slug. Parse only that
+/// fixed host/path/ID pattern locally; never retrieve the page or send the
+/// title/slug to any model. Other reviewed sources have bounded titles.
+pub fn scoped_source_equipment_route(brief:&str,p:&crate::sources::Provenance)->Option<(crate::detection::SubjectClass,Option<crate::detection::SubjectClass>)>{
+    if let Some(id)=p.source_id.strip_prefix("pexels:"){
+        if id.parse::<u64>().ok().filter(|&n|n>0).is_none(){return None}
+        let page=crate::sources::https_host(&p.page,"www.pexels.com")?;
+        let slug=page.path().strip_prefix("/video/")?.trim_end_matches('/');
+        if slug.len()>256||!slug.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'){return None}
+        let prefix=slug.strip_suffix(id)?.strip_suffix('-')?;
+        return scoped_equipment_route(brief,prefix);
+    }
+    scoped_equipment_route(brief,&p.title)
+}
 /// A controlled local visual label may suggest which fixed detector to
 /// run on an exact montage window. It never proves identity or activity.
 pub fn scoped_crop_hint(brief:&str,report:Option<&Report>,start:f64,end:f64)->Option<(crate::detection::SubjectClass,Option<crate::detection::SubjectClass>)>{
     use crate::detection::{class_for_brief,companion_for_brief,SubjectClass};
     if !start.is_finite()||!end.is_finite()||start<0.||end<=start{return None}
     let brief=normalized(brief);
-    if ["birthday","crowd","group","herd","family gathering"].iter().any(|p|phrase(&brief,p)){return None}
+    if scoped_activity_negation(&brief)||["birthday","crowd","group","herd","family gathering"].iter().any(|p|phrase(&brief,p)){return None}
     let outdoors=outdoor_activities(&brief);
     let hint=|label:&str|{
         let class=class_for_brief(label)?;
@@ -388,7 +421,7 @@ pub fn scoped_crop_hint(brief:&str,report:Option<&Report>,start:f64,end:f64)->Op
 fn scoped_crop_hint_from_evidence(brief:&str,outdoors:&[&str],evidence:&[Observed],start:f64,end:f64)->Option<(crate::detection::SubjectClass,Option<crate::detection::SubjectClass>)>{
     use crate::detection::{class_for_brief,companion_for_brief,SubjectClass};
     if !start.is_finite()||!end.is_finite()||start<0.||end<=start||outdoors.is_empty(){return None}
-    if ["birthday","crowd","group","herd","family gathering"].iter().any(|p|phrase(brief,p)){return None}
+    if scoped_activity_negation(brief)||["birthday","crowd","group","herd","family gathering"].iter().any(|p|phrase(brief,p)){return None}
     let hint=|label:&str|{let class=class_for_brief(label)?;(class!=SubjectClass::Bovine).then_some((class,companion_for_brief(label)))};
     let mut result=None;
     for e in evidence{
@@ -461,6 +494,19 @@ pub struct Ranked {
     scoped_activity_evidence:Vec<Observed>,
 }
 impl Ranked {
+    /// Unlike the display hint, this distinguishes absent evidence from
+    /// any contradictory accepted visual activity over the exact interval.
+    pub fn scoped_route_conflicts(&self,brief:&str,start:f64,end:f64,route:(crate::detection::SubjectClass,Option<crate::detection::SubjectClass>))->bool{
+        if !start.is_finite()||!end.is_finite()||start<0.||end<=start{return true}
+        let text=normalized(brief);let outdoors=outdoor_activities(&text);
+        if scoped_activity_negation(&text){return true}
+        self.scoped_activity_evidence.iter().any(|e|{
+            let label=normalized(&e.label);
+            let overlap=(end.min(e.end)-start.max(e.start)).max(0.);
+            e.used&&outdoors.contains(&label.as_str())&&overlap>=0.60_f64.max((end-start)*0.25)
+                &&crate::detection::class_for_brief(&label).map(|class|(class,crate::detection::companion_for_brief(&label)))!=Some(route)
+        })
+    }
     pub fn scoped_hint(&self,brief:&str,start:f64,end:f64)->Option<(crate::detection::SubjectClass,Option<crate::detection::SubjectClass>)>{
         let text=normalized(brief);
         let outdoors=outdoor_activities(&text);
@@ -603,12 +649,31 @@ mod tests {
     let conflict=report(vec![mk("surfing",0.,5.,true),mk("cycling",0.,5.,true)]);
     assert_eq!(scoped_crop_hint("Outdoor adventures",Some(&conflict),0.,5.),None);
  }
+ #[test]fn untrusted_source_title_can_only_route_fixed_detector_for_matching_topic(){
+    use crate::detection::SubjectClass;
+    assert_eq!(scoped_equipment_route("Outdoor adventures","UCF Surf Team"),Some((SubjectClass::Person,Some(SubjectClass::Surfboard))));
+    assert_eq!(scoped_equipment_route("Outdoor adventures","Dirt jump biking"),Some((SubjectClass::Person,Some(SubjectClass::Bicycle))));
+    assert_eq!(scoped_equipment_route("mountain biking","surf competition"),None);
+    assert_eq!(scoped_equipment_route("Outdoor adventures","Surfing and mountain biking"),None);
+    assert_eq!(scoped_equipment_route("birthday","surf competition"),None);
+    assert_eq!(scoped_equipment_route("Outdoor adventures group","surf competition"),None);
+    assert_eq!(scoped_equipment_route("Outdoor adventures no surfing","surf competition"),None);
+    assert_eq!(scoped_equipment_route("Outdoor adventures avoid mountain biking","dirt biking"),None);
+    let mut p=crate::sources::Provenance{source_id:"pexels:123".into(),title:"Pexels video 123".into(),author:"fixture".into(),page:"https://www.pexels.com/video/surfing-waves-123/".into(),license:"Pexels License".into(),license_url:"https://www.pexels.com/license/".into()};
+    assert_eq!(scoped_source_equipment_route("Outdoor adventures",&p),Some((SubjectClass::Person,Some(SubjectClass::Surfboard))));
+    p.page="https://example.invalid/video/surfing-waves-123/".into();assert_eq!(scoped_source_equipment_route("Outdoor adventures",&p),None);
+    p.page="https://www.pexels.com/video/123/".into();assert_eq!(scoped_source_equipment_route("Outdoor adventures",&p),None);
+
+ }
  #[test]fn scoped_full_ranked_evidence_not_display_report(){
     use crate::detection::SubjectClass;
     let ranked=Ranked{values:vec![0.5],protected:vec![],subject_support:vec![],activity_spans:vec![],report:Report::Inferred{backend:Backend::Clip,model:"fixture".into(),windows:8,sampled_frames:16,relevant:7,evidence:vec![]},scoped_activity_evidence:vec![Observed{start:0.,end:4.,label:"ice climbing".into(),score:0.3,used:true}]};
     assert_eq!(scoped_crop_hint("Outdoor adventures",Some(&ranked.report),0.,2.5),None);
     assert_eq!(ranked.scoped_hint("Outdoor adventures",0.,2.5),Some((SubjectClass::Person,None)));
     assert_eq!(ranked.scoped_hint("Outdoor adventures",10.,12.5),None);
+    assert!(ranked.scoped_route_conflicts("Outdoor adventures",0.,2.5,(SubjectClass::Person,Some(SubjectClass::Surfboard))));
+    assert!(!ranked.scoped_route_conflicts("Outdoor adventures",10.,12.5,(SubjectClass::Person,Some(SubjectClass::Surfboard))));
+
  }
  #[cfg(target_os="linux")]
  #[tokio::test]
