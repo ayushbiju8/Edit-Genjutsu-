@@ -16,17 +16,27 @@ function envelope(c,t,fps){
 }
 function pose(c,t,fps,spec){
  const W=spec.canvasW||1080,H=spec.canvasH||1920,wide=W>H,m=motion(c,t,fps);
- const width=Math.min(W*.86,H*(wide?1.36:.72)),height=width*(wide?.325:.39);
+ // Old editorial projects keep the original lower-third exactly. New
+ // layouts reserve different portions of the actual canvas for a complete
+ // foreground photo; their matching native MediaInsets are authored in Rust.
+ const variant=['hero','poster'].includes(c.layout)?c.layout:'editorial';
+ let width=Math.min(W*.86,H*(wide?1.36:.72)),height=width*(wide?.325:.39),x=W*.5,y=H*(wide?.70:.68);
+ if(variant!=='editorial'){
+  width=W*(wide?.43:.86);
+  height=H*(wide?.64:variant==='hero'?.25:.22);
+  x=W*(wide?(variant==='hero'?.24:.76):.5);
+  y=H*(wide?.50:variant==='hero'?.27:.74);
+ }
  const [plate,rule,label,value,source]=envelope(c,t,fps);
- return {W,H,width,height,wide,x:W*.5+m.x,y:H*(wide?.70:.68)+m.y+(1-plate)*height*.077,
+ return {W,H,width,height,wide,variant,x:x+m.x,y:y+m.y+(1-plate)*height*.077,
   angle:m.rotation,scale:m.s,alpha:m.alpha,plate,rule,label,value,source};
 }
 // Fit actual glyphs without eliding, reformatting or interpreting factual data.
 // Canvas maxWidth is only an emergency guard against font metric rounding.
-function fit(ctx,text,weight,size,w,h){
+function fit(ctx,text,weight,size,w,h,family='system-ui, sans-serif'){
  const words=text.split(/\s+/u), cp=s=>Array.from(s);
  for(let z=Math.floor(size);z>=1;z=Math.max(1,Math.floor(z*.91))){
-  ctx.font=`${weight} ${z}px system-ui, sans-serif`;
+  ctx.font=`${weight} ${z}px ${family}`;
   const step=z*1.10,lines=[];
   let row='';
   for(const word of words){
@@ -48,11 +58,52 @@ function round(ctx,x,y,w,h,r){
  if(ctx.roundRect)ctx.roundRect(x,y,w,h,r);
  else ctx.rect(x,y,w,h);
 }
+// Non-overlapping editorial variants. The text remains the exact source
+// label/value/source strings; layout and hierarchy alone change. No invented
+// charts, rankings, labels or factual illustrations.
+function drawEditorialVariant(ctx,words,p,accent){
+ const w=p.width,h=p.height,x=-w/2,y=-h/2,hero=p.variant==='hero';
+ const pad=w*(hero?.055:.078),usable=w-2*pad;
+ ctx.save();ctx.translate(p.x,p.y);ctx.rotate(p.angle);ctx.scale(p.scale,p.scale);
+ try{
+  ctx.globalAlpha=p.alpha*p.plate;
+  const bg=ctx.createLinearGradient(x,y,x+w,y+h);
+  if(hero){bg.addColorStop(0,'rgba(15,24,36,.90)');bg.addColorStop(1,'rgba(11,18,29,.76)');}
+  else{bg.addColorStop(0,'rgba(17,30,43,.98)');bg.addColorStop(1,'rgba(12,21,32,.95)');}
+  // Architectural square corners instead of a repeated floating UI card.
+  ctx.fillStyle=bg;ctx.fillRect(x,y,w,h);
+  ctx.fillStyle=accent;
+  if(hero)ctx.fillRect(x+pad,y+h*.085,usable*.18*p.rule,Math.max(2,h*.009));
+  else ctx.fillRect(x,y+h*.09,Math.max(3,w*.007),h*.82*p.rule);
+  ctx.textAlign='left';ctx.textBaseline='top';
+  function block(content,start,maxH,initial,weight,color,phase,family){
+   if(!content||phase<=0)return;
+   const f=fit(ctx,content,weight,initial,usable,maxH,family);
+   ctx.font=f.font;ctx.fillStyle=color;ctx.globalAlpha=p.alpha*p.plate*phase;
+   f.lines.forEach((row,i)=>ctx.fillText(row,x+pad,y+start+i*f.step+(1-phase)*h*.025,usable));
+  }
+  // Short quantities/dates get breathing room and a serif-led focal value;
+  // long values wrap intact instead of abbreviating the underlying statement.
+  block(words.label,h*(hero?.145:.125),h*.16,w*(hero?.043:.042),'650',hero?accent:'#b9cbdc',p.label);
+  block(words.value,h*(hero?.315:.285),h*(hero?.43:.46),w*(hero?.125:.082),hero?'700':'800','#fff8ef',p.value,hero?'Georgia, serif':undefined);
+  if(words.source&&p.source>0){
+   ctx.globalAlpha=p.alpha*p.plate*p.source;
+   ctx.fillStyle='rgba(155,178,199,.45)';ctx.fillRect(x+pad,y+h*.795,usable,h*.004);
+   block(words.source,h*.83,h*.11,w*.027,'600','#c9d9e9',p.source);
+  }
+ }finally{ctx.restore();}
+}
+export function factCardBounds(c,t,fps,spec={}){
+ const p=pose(c,t,fps,spec),co=Math.abs(Math.cos(p.angle)),si=Math.abs(Math.sin(p.angle));
+ const w=p.scale*(p.width*co+p.height*si),h=p.scale*(p.height*co+p.width*si);
+ return{x:(p.x-w/2)/p.W,y:(p.y-h/2)/p.H,width:w/p.W,height:h/p.H};
+}
 export function drawFactCard(ctx,c,t,fps,spec={}){
  const words=factCardText(c.text),p=pose(c,t,fps,spec);
  if(!words.value||p.plate*p.alpha<=.001)return;
  const w=p.width,h=p.height,x=-w/2,y=-h/2,inset=w*.072,ink='#f7fbff',mute='#c0ccdc';
  const accent=/^#[0-9a-f]{6}$/iu.test(c.color||'')?c.color:'#69e7ce';
+ if(p.variant!=='editorial'){drawEditorialVariant(ctx,words,p,accent);return;}
  ctx.save();ctx.translate(p.x,p.y);ctx.rotate(p.angle);ctx.scale(p.scale,p.scale);
  ctx.globalAlpha=p.alpha*p.plate;
  const back=ctx.createLinearGradient(x,y,x+w,y+h);

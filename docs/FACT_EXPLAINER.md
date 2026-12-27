@@ -33,8 +33,11 @@ The native plan creates an opening and selected factual beats timed from
 the reviewed data and an estimated speech budget. The chosen duration is
 a target, capped when the pack is small to avoid invented filler. Exact
 fact labels and values appear on editable animated cards with Wikidata
-item attribution. Existing relevant/explicitly scoped local photos may
-illustrate the topic; they are not evidence for a particular statement.
+item attribution. The native editorial layouts vary the label/value hierarchy
+and photo placement; source images occupy separate contain-fit apertures
+with modest push/pull motion, not behind the factual text plate. Existing
+relevant/explicitly scoped local photos may illustrate the topic; they are
+not evidence for a particular statement.
 Source provenance including entity revision, statement IDs and available
 reference URLs is saved with the project and included in the export
 credits sidecar. Later edits require rechecking claims against those

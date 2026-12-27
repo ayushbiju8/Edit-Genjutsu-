@@ -9,9 +9,9 @@ export EG_PIPER_MODEL=/absolute/path/to/en_US-voice.onnx
 
 The corresponding `en_US-voice.onnx.json` must already exist. This initial implementation intentionally supports installed English eSpeak voices only; other languages and model types may require additional phonemizers and are not claimed offline. Use a trusted executable; the editor never accepts a binary path, shell command or arbitrary argument from a browser/API request. Its fixed Piper invocation reads only the user-provided text on stdin and emits PCM WAV to stdout. Local Piper mode performs no network request. The environment-configured executable/model and their libraries must themselves be trusted and fully installed.
 
-Click **Voiceover** in the Assets panel. The dialog shows availability, accepts one exact short plain-text paragraph (up to 500 characters and 1000 UTF-8 bytes, punctuation rather than newlines) and an explicit start/end frame range, initially the selected Scene interval or playhead to the project end. Click Generate locally. It does not automatically run when text changes or contact an external provider. The resulting original synthetic audio becomes a locally generated Asset plus a real **Voice** clip, inserted at the selected start with measured duration and at most one timeline frame of trailing silence. Existing speech, Music and SFX are untouched. Overlap with an existing Voice clip is refused; choose a different start or explicitly edit/remove the existing clip yourself. If the generated speech will not fit, shorten the text or select additional time; no automatic speech truncation or tempo/pitch change. Cancel requests are scoped to the exact local job and accepted only before the atomic commit.
+Click **Voiceover** in the Assets panel. The dialog shows availability, accepts one exact short plain-text paragraph (up to 500 characters and 1000 UTF-8 bytes, punctuation rather than newlines) and an explicit start/end frame range, initially the selected Scene interval or playhead to the project end. Click Generate locally. It does not automatically run when text changes or contact an external provider. The resulting original synthetic audio becomes a locally generated Asset plus a real **Voice** clip, inserted at the selected start with measured retained PCM duration and at most one timeline frame of trailing silence. Existing speech, Music and SFX are untouched. Overlap with an existing Voice clip is refused; choose a different start or explicitly edit/remove the existing clip yourself. If the generated speech will not fit, shorten the text or select additional time; no automatic speech truncation or tempo/pitch change. Cancel requests are scoped to the exact local job and accepted only before the atomic commit.
 
-The app caps the body (4 KiB), text, actual decoded mono/stereo PCM16 WAV (8 MiB, 8–48 kHz, 0.05–60 seconds), and subprocess execution (75 s). It validates actual PCM samples and refuses silent or malformed output. The original audible samples are preserved, only silence appended to align the frame grid. A synthetic Piper provenance record stores sample-rate/channel/original/padded counts but never the executable/model path. Generated media remains available for ordinary undo/redo. Asset and Voice clip are saved together in one durable project mutation and one undo; a cancelled, stale or failed request does not commit a project change. A private per-job scratch directory is removed on normal completion, cancellation or failure. Abnormal process/machine termination may leave a generated scratch folder or unreferenced media file; the editor does not delete arbitrary workspace files.
+The app caps the body (4 KiB), text, actual decoded mono/stereo PCM16 WAV (8 MiB, 8–48 kHz, 0.05–60 seconds), and subprocess execution (75 s). It validates actual PCM samples and refuses silent or malformed output. All original audible sample frames and internal pause timing are retained, with bounded local Piper speech preparation described below; silence is appended to align the frame grid. A synthetic Piper provenance record stores sample-rate/channel/retained/padded counts and optional preparation measurements, but never the executable/model path. Generated media remains available for ordinary undo/redo. Asset and Voice clip are saved together in one durable project mutation and one undo; a cancelled, stale or failed request does not commit a project change. A private per-job scratch directory is removed on normal completion, cancellation or failure. Abnormal process/machine termination may leave a generated scratch folder or unreferenced media file; the editor does not delete arbitrary workspace files.
 
 The same audio waveform, preview and FFmpeg mix paths used for imported audio handle this voice clip. Captions are not automatically fabricated. Use actual local Whisper recognition if desired, or author separate captions. A whole-project Generate edit is a separate operation and can reset the timeline as documented; existing voiceovers are assets you can select in Audio roles.
 
@@ -31,6 +31,41 @@ Actual end-to-end integration test using already configured local Piper and Chro
 EG_PIPER_BIN=/absolute/piper EG_PIPER_MODEL=/absolute/en_US-voice.onnx EG_BINARY=target/release/edit-genjutsu EG_CHROMIUM=/path/to/chromium python3 tests/theme_narration_browser.py
 ```
 Original synthetic sports scripts only. Tests persisted exact scene text, all audible clips and waveforms, one undo/redo, 180-frame AAC/H.264 export, later-scene fit failure, exact job progress/cancellation and stale-project rollback after staged scene files.
+
+## Local Piper speech preparation
+
+New locally generated Piper narration is prepared consistently before its
+duration is checked against the scene. Imported recordings, existing
+Voice/Music/SFX clips and user-selected ElevenLabs audio are **not** changed
+by this preparation. No music is created.
+
+Only leading/trailing digital near-silence (every channel within two
+signed PCM16 LSBs of zero) may be removed, and only outside 60 ms onset
+and 100 ms tail guards, with at most one second removed per edge. A sample
+above this very low threshold is never cut; internal pauses and all
+retained sample timing remain intact. The speech is not sped up, pitch
+shifted, compressed dynamically or rewritten to fit a scene. When the
+raw model has non-silent outer edges, no edge trimming occurs.
+
+The editor measures an active-speech RMS amplitude proxy over 20 ms
+blocks (relative and absolute quiet-block gates), and applies one static
+gain toward **−18 dBFS active RMS** with a maximum boost of +6.02 dB
+and a **−2 dBFS sample-peak ceiling**. The peak constraint takes
+precedence; high crest-factor or very quiet cues may remain below the
+RMS target. This is not a true-peak limiter, integrated LUFS
+normalizer, denoiser or guarantee that every source has identical
+perceived loudness. Static gain avoids dynamic pumping, and the
+existing export mix/limiter still controls combined tracks.
+
+New synthetic provenance records the raw input sample-frame count,
+leading/trailing near-silence removed, active RMS before/after,
+sample peak before/after and gain in centi-dBFS / centi-dB. For prepared
+assets `original_samples` is the retained unpadded frame count and
+`padded_samples` includes only final frame-grid silence. The validator
+requires raw count = retained count + both removed edge counts; old
+assets without processing metadata retain their previous semantics and
+are not reprocessed. The resulting speech must still fit its authored
+scene or the atomic operation fails without mutating any clips.
 
 ## Optional ElevenLabs BYOK cloud narration
 

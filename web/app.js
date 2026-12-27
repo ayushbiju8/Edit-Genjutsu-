@@ -17,7 +17,7 @@ import {transitionAt,drawSceneTransition,drawCompositeTransition,isCompositeTran
 import {initVisualControls,syncVisualControls,visualInspectionBusy} from "./visual.mjs";
 import {initYoutubeReference,syncYoutubeReference} from "./youtube.mjs";
 import {initSources,syncSources,sourceBusy,syncSourceExport} from "./sources.mjs";
-import {initProxyControls,syncProxyControls,proxyBusy,loadVisualAsset,seekVideo} from "./proxy.mjs";
+import {initProxyControls,syncProxyControls,proxyBusy,loadVisualAsset,seekVideo,releaseVisualCache} from "./proxy.mjs";
 import {initAudioControls, refreshAudioControls, audioRoles, audioCaptionMode, trackForAsset, attachWaveform, syncAudioFades, readAudioFades, audioGainAt} from "./audio.mjs";
 import {drawSource,mediaLayers,fadeKeys,installMediaEffectsInspector,syncMediaEffectsInspector,readMediaEffects} from "./effects.mjs";
 import {TimelineNavigator,clipFrames,snapFrames,dragClipFrames} from "./timeline.mjs";
@@ -28,7 +28,7 @@ const headlessMode=location.hash==='#eg-headless';
 const roles={Director:'#e6c4ff',Script:'#a994ff',Assets:'#f5bf64',Cut:'#fb668d',Captions:'#69d4fd',Motion:'#bded45',Colour:'#f58c62',Sound:'#70e5b9',QA:'#d5a1ee'};
 const trackColors={Scenes:'#bda0f7',Media:'#8fd8ea',Graphics:'#efbf61',Captions:'#c0eb66',Voice:'#f59694',Music:'#96d3ad',SFX:'#d875b8'};
 let token='',projectId='',project=null,running=false,seq=0,selected=null,time=0,playing=false,exporting=false,exportCancelled=false,saving=false,activeTab='Elements',widgets={},polling=false,previousRunning=false,lastFailure=false,hasSnapshot=false,drag=null,scrubbing=false,dragRaf=0;
-const cache=new Map(),audioCache=new Map();let workerState={},previewBusy=false,previewPending=false,clockLast=0,renderSerial=0,playRaf=0,audioLast=0,displayFrame=-1,exportId=null,cancelRequest=null;
+const cache=new Map(),audioCache=new Map();let strictVideoCache=null,exportVideoTiming=null;let workerState={},previewBusy=false,previewPending=false,clockLast=0,renderSerial=0,playRaf=0,audioLast=0,displayFrame=-1,exportId=null,cancelRequest=null;
 for(const [name,color] of Object.entries(roles)){const d=document.createElement('i');d.style.background=color;d.title=name;d.dataset.worker=name;$('workerDots').append(d);const row=document.createElement('div');row.className='worker';row.style.setProperty('--w',color);row.innerHTML='<i class="mark"></i><strong></strong><span class="state">IDLE</span><span class="desc">Awaiting task</span>';row.querySelector('strong').textContent=name;$('workerList').append(row);widgets[name]=row;}
 // UI overlays are independent of Canvas capture: only real committed clip events
 // drive presence, and off-scene targets retain a timeline pointer, not a fake preview one.
@@ -361,7 +361,13 @@ function paper(ctx,ink,accent){ctx.fillStyle=ink?'#25164a':'#f4c983';ctx.fillRec
 const paperCache=new Map();
 function paperCached(ctx,canvas,ink,accent){const id=`${canvas.width}x${canvas.height}:${ink}:${accent}`;let bg=paperCache.get(id);if(bg){paperCache.delete(id);paperCache.set(id,bg)}else{bg=document.createElement('canvas');bg.width=canvas.width;bg.height=canvas.height;const b=bg.getContext('2d',{alpha:false});b.setTransform(bg.width/1080,0,0,bg.height/1920,0,0);paper(b,ink,accent);paperCache.set(id,bg);if(paperCache.size>3)paperCache.delete(paperCache.keys().next().value)}ctx.drawImage(bg,0,0,1080,1920)}
 function shape(ctx,c,t,accent,fps,spec){const m=motion(c,t,fps),style=c.style||'orbit';ctx.save();ctx.translate(540+m.x,spec.mediaY+m.y);ctx.scale(m.s*spec.mediaScale,m.s*spec.mediaScale);ctx.globalAlpha=m.alpha;ctx.fillStyle=accent;ctx.strokeStyle=accent;ctx.lineJoin='round';let a=(t-c.start+(c.motion_offset||0))*.4;ctx.rotate(Math.sin(a)*.07+m.rotation);ctx.fillStyle='#36224f';round(ctx,-383,-320,766,640,12);ctx.fill();ctx.fillStyle=accent;ctx.save();ctx.rotate(-.07);ctx.fillRect(-355,-291,710,582);ctx.restore();ctx.fillStyle='#ead4a8';ctx.strokeStyle='#3f2652';ctx.lineWidth=10;round(ctx,-275,-214,550,428,18);ctx.fill();ctx.stroke();ctx.strokeStyle='#382247';ctx.fillStyle='#382247';if(style==='rings'||style==='orbit'){for(let r=200;r>=55;r-=48){ctx.beginPath();ctx.ellipse(0,0,r,r*.63,a+r/200,0,Math.PI*2);ctx.stroke()}ctx.fillStyle=accent;ctx.beginPath();ctx.arc(Math.cos(a)*174,Math.sin(a)*123,34,0,Math.PI*2);ctx.fill();ctx.stroke()}else if(style==='steps'){for(let k=0;k<5;k++){ctx.fillStyle=k%2?accent:'#412b58';ctx.fillRect(-230+k*86,130-k*64,70,50+k*54)}ctx.strokeStyle='#3f2652';ctx.lineWidth=16;ctx.beginPath();ctx.moveTo(-210,133);ctx.lineTo(204,-135);ctx.lineTo(134,-132);ctx.moveTo(204,-135);ctx.lineTo(192,-63);ctx.stroke()}else if(style==='cards'){for(let k=0;k<3;k++){ctx.save();ctx.translate(-130+k*130,(-1)**k*36);ctx.rotate((-1)**k*.15);ctx.fillStyle=k%2?accent:'#593d78';round(ctx,-82,-130,164,260,10);ctx.fill();ctx.stroke();ctx.fillStyle='#f9dfb1';ctx.fillRect(-58,-104,116,112);ctx.restore()}}else{ctx.beginPath();for(let i=0;i<16;i++){const r=i%2?80:180,th=i*Math.PI/8+a;const x=Math.cos(th)*r,y=Math.sin(th)*r;i?ctx.lineTo(x,y):ctx.moveTo(x,y)}ctx.closePath();ctx.fill();ctx.stroke();ctx.fillStyle=accent;ctx.beginPath();ctx.arc(0,0,50,0,Math.PI*2);ctx.fill()}ctx.restore()}
-async function loadAsset(a,strict=false){return loadVisualAsset(a,strict,cache)}
+async function loadAsset(a,strict=false){
+ if(strict&&a.kind==='video'){
+  if(!strictVideoCache)throw Error('Strict video export cache is unavailable');
+  return loadVisualAsset(a,true,strictVideoCache);
+ }
+ return loadVisualAsset(a,strict,cache);
+}
 // All composition profiles use the same 1080×1920 coordinates in preview and export.
 const layouts={
  editorial:{labelY:285,titleY:405,titleX:540,align:'center',size:125,lines:3,width:850,mediaY:1060,mediaScale:1,graphicY:1450,captionY:1610,underline:700},
@@ -381,7 +387,7 @@ function resolvePreviewAnchor(c,p,t){
  else return null;
  return {x:(x+m.x+scale*(offX*Math.cos(angle)-offY*Math.sin(angle)))/(spec.canvasW||1080),y:(y+m.y+scale*(offX*Math.sin(angle)+offY*Math.cos(angle)))/(spec.canvasH||1920)};
 }
-let mediaPreviewBuffer=null,transitionCurrentBuffer=null,transitionOppositeBuffer=null,transitionCache=null;
+let previewOutputBuffer=null,transitionCurrentBuffer=null,transitionOppositeBuffer=null,transitionCache=null;
 function sizedBuffer(buffer,canvas){buffer||=document.createElement('canvas');if(buffer.width!==canvas.width||buffer.height!==canvas.height){buffer.width=canvas.width;buffer.height=canvas.height}return buffer}
 async function renderComposition(canvas,p,t,strict=false){
  const layers=mediaLayers(p.clips,t);let valid=true;
@@ -395,7 +401,7 @@ async function renderComposition(canvas,p,t,strict=false){
  // Seek and paint each layer in order, so overlapping clips of the same
  // video source cannot accidentally use the last clip's seek position.
  for(const media of layers){
-  if(media.asset_id){try{const asset=p.assets.find(x=>x.id===media.asset_id);if(!asset)throw Error('Unknown source');const loaded=await loadAsset(asset,strict);if(asset.kind==='video')await seekVideo(loaded,media.source_in+t-media.start);if(loaded){drawSource(ctx,loaded,media,t,p.fps,spec,accent,canvas.width);continue}valid=false}catch(e){if(strict)throw e;valid=false;console.warn(e.message)}}
+  if(media.asset_id){try{const asset=p.assets.find(x=>x.id===media.asset_id);if(!asset)throw Error('Unknown source');const loaded=await loadAsset(asset,strict);if(asset.kind==='video'){const timing=strict?exportVideoTiming?.[asset.id]:null;if(strict&&!timing)throw Error('Original video presentation index missing; start a new export');await seekVideo(loaded,media.source_in+t-media.start,timing);}if(loaded){drawSource(ctx,loaded,media,t,p.fps,spec,accent,canvas.width);continue}valid=false}catch(e){if(strict)throw e;valid=false;console.warn(e.message)}}
   if(spec.fullBleed)drawCinemaShape(ctx,media,t,p.fps,media.color||accent,scene,spec);else shape(ctx,media,t,media.color||accent,p.fps,spec);
  }
  if(!layers.length&&!scene&&!spec.fullBleed){shape(ctx,{style:'orbit',start:0,motion:'drift',scale:1},t,accent,p.fps,spec)}
@@ -406,7 +412,7 @@ async function renderComposition(canvas,p,t,strict=false){
  return valid;
 }
 async function render(canvas,p,t,strict=false){
- const display=canvas,resourceSerial=renderSerial,b=transitionAt(p,t);
+ const resourceSerial=renderSerial,b=transitionAt(p,t);
  const composite=isCompositeTransition(b);
  // Keep actual source seeks serialized and publish a complete composition only.
  // The opposing frame is held at the exact boundary; no source trim overrun,
@@ -415,30 +421,111 @@ async function render(canvas,p,t,strict=false){
   transitionCurrentBuffer=sizedBuffer(transitionCurrentBuffer,canvas);
   transitionOppositeBuffer=sizedBuffer(transitionOppositeBuffer,canvas);
   const opposite=opposingBoundaryFrame(b);
-  await renderComposition(transitionCurrentBuffer,p,t,strict);
+  const currentValid=await renderComposition(transitionCurrentBuffer,p,t,strict);
   const cached=transitionCache;
+  let oppositeValid=true;
   if(!(cached&&cached.project===p&&cached.frame===opposite&&cached.width===canvas.width&&cached.height===canvas.height&&cached.serial===resourceSerial&&cached.strict===strict)){
    transitionCache=null;
-   const valid=await renderComposition(transitionOppositeBuffer,p,opposite/p.fps,strict);
-   if(valid&&resourceSerial===renderSerial)transitionCache={project:p,frame:opposite,width:canvas.width,height:canvas.height,serial:resourceSerial,strict};
+   oppositeValid=await renderComposition(transitionOppositeBuffer,p,opposite/p.fps,strict);
+   if(oppositeValid&&resourceSerial===renderSerial)transitionCache={project:p,frame:opposite,width:canvas.width,height:canvas.height,serial:resourceSerial,strict};
   }
   if(!strict&&(project!==p||resourceSerial!==renderSerial))return false;
+  if(!strict&&(!currentValid||!oppositeValid))return 'unavailable';
   const ctx=canvas.getContext('2d',{alpha:false});
   const before=b.frame<b.cut;
   drawCompositeTransition(ctx,canvas,b,before?transitionCurrentBuffer:transitionOppositeBuffer,before?transitionOppositeBuffer:transitionCurrentBuffer);
   return true;
  }
- if(!strict&&mediaLayers(p.clips,t).some(c=>c.asset_id)){
-  mediaPreviewBuffer=sizedBuffer(mediaPreviewBuffer,canvas);canvas=mediaPreviewBuffer;
- }
- await renderComposition(canvas,p,t,strict);
+ // Preview is already rendered into a private reusable target. A failed
+ // local source must not publish a synthetic fallback as its real preview.
+ const valid=await renderComposition(canvas,p,t,strict);
+ if(!strict&&(project!==p||resourceSerial!==renderSerial))return false;
+ if(!strict&&!valid)return 'unavailable';
  drawSceneTransition(canvas.getContext('2d',{alpha:false}),canvas,p,t);
- if(canvas!==display){if(!strict&&(project!==p||resourceSerial!==renderSerial))return false;const dc=display.getContext('2d',{alpha:false});dc.save();dc.setTransform(1,0,0,1,0,0);dc.globalAlpha=1;dc.globalCompositeOperation='source-over';if('filter' in dc)dc.filter='none';dc.drawImage(canvas,0,0,display.width,display.height);dc.restore()}
  return true;
 }
-let lastPreviewKey='';
+let lastPreviewKey='',presentedPreview=null;
+const previewNotice=document.createElement('div');
+previewNotice.id='previewNotice';previewNotice.setAttribute('role','status');
+previewNotice.setAttribute('aria-live','polite');previewNotice.hidden=true;
+$('previewFrame').append(previewNotice);
+function previewIntent(){
+ if(!project)return null;
+ const p=project,frame=Math.floor(time*p.fps+1e-6),shortEdge=Number($('previewQuality').value);
+ const landscape=p.width===1920&&p.height===1080,w=landscape?shortEdge*16/9:shortEdge,h=landscape?shortEdge:shortEdge*16/9;
+ return {p,projectId,frame,w,h,landscape,serial:renderSerial,key:projectId+':'+p.revision+':'+frame+':'+w+':'+renderSerial};
+}
+function samePreviewProject(a,b){
+ return !!a&&!!b&&a.projectId===b.projectId&&a.p.revision===b.p.revision&&a.landscape===b.landscape;
+}
+function previewState(intent,state){
+ const frame=$('previewFrame'),hasPrevious=samePreviewProject(presentedPreview,intent);
+ frame.dataset.previewState=state;
+ frame.dataset.previewRequestedFrame=String(intent.frame);
+ frame.setAttribute('aria-busy',String(state==='loading'));
+ if(state==='ready'){
+  frame.dataset.previewFrame=String(intent.frame);
+  frame.dataset.previewRevision=String(intent.p.revision);
+  previewNotice.hidden=true;
+  return;
+ }
+ // While playing, keep prior fully rendered frames flowing without a
+ // seeking overlay each frame. Stopped seeks and cold loads remain explicit.
+ previewNotice.hidden=state==='loading'&&playing&&hasPrevious;
+ previewNotice.classList.toggle('cover',!hasPrevious);
+ if(!hasPrevious){
+  frame.classList.toggle('preview-landscape',intent.landscape);
+  $('previewAspect').textContent=intent.landscape?'16:9':'9:16';
+ }
+ const requested=framecode(intent.frame/intent.p.fps,intent.p.fps);
+ const previous=hasPrevious?' · Showing '+framecode(presentedPreview.frame/intent.p.fps,intent.p.fps):'';
+ previewNotice.textContent=state==='error'
+  ?'Preview source unavailable. Try a preview proxy or compatible original.'+previous
+  :(hasPrevious?'Seeking '+requested+previous:'Preparing local preview · '+requested);
+}
+function publishPreview(target,intent){
+ const canvas=$('canvas');
+ // Resize and publish in one synchronous task, never expose the cleared
+ // backing canvas while the slower video/image decoder is in flight.
+ if(canvas.width!==intent.w||canvas.height!==intent.h){
+  canvas.width=intent.w;canvas.height=intent.h;
+  canvas.closest('.preview-frame').classList.toggle('preview-landscape',intent.landscape);
+  $('previewAspect').textContent=intent.landscape?'16:9':'9:16';
+ }
+ const ctx=canvas.getContext('2d',{alpha:false});ctx.save();ctx.setTransform(1,0,0,1,0,0);
+ ctx.globalAlpha=1;ctx.globalCompositeOperation='source-over';if('filter' in ctx)ctx.filter='none';
+ ctx.drawImage(target,0,0,canvas.width,canvas.height);ctx.restore();
+ presentedPreview=intent;lastPreviewKey=intent.key;previewState(intent,'ready');
+ presence.renderedFrame(intent.p,intent.frame/intent.p.fps);
+}
 $('previewQuality').onchange=()=>{lastPreviewKey='';requestPreview()};
-async function requestPreview(){if(!project||exporting)return;const p=project,frame=Math.floor(time*p.fps+1e-6),shortEdge=Number($('previewQuality').value),landscape=p.width===1920&&p.height===1080,w=landscape?shortEdge*16/9:shortEdge,h=landscape?shortEdge:shortEdge*16/9,resourceSerial=renderSerial,key=projectId+':'+p.revision+':'+frame+':'+w+':'+resourceSerial;if(key===lastPreviewKey&&!previewBusy)return;if(previewBusy){previewPending=true;return;}previewBusy=true;previewPending=false;try{const canvas=$('canvas');if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;canvas.closest('.preview-frame').classList.toggle('preview-landscape',landscape);$('previewAspect').textContent=landscape?'16:9':'9:16'}const shown=await render(canvas,p,frame/p.fps,false);if(shown===false||project!==p||resourceSerial!==renderSerial){previewPending=true;presence.invalidatePreview();return}lastPreviewKey=key;presence.renderedFrame(p,frame/p.fps)}catch(e){console.log(e)}finally{previewBusy=false;if(previewPending&&!exporting)requestAnimationFrame(requestPreview)}}
+async function requestPreview(){
+ if(!project||exporting)return;
+ const intent=previewIntent();
+ if(intent.key===lastPreviewKey&&!previewBusy)return;
+ if(previewBusy){previewPending=true;previewState(intent,'loading');return;}
+ previewBusy=true;previewPending=false;previewState(intent,'loading');
+ try{
+  previewOutputBuffer=sizedBuffer(previewOutputBuffer,{width:intent.w,height:intent.h});
+  const shown=await render(previewOutputBuffer,intent.p,intent.frame/intent.p.fps,false);
+  const current=previewIntent();
+  if(shown===false||!samePreviewProject(intent,current)||project!==intent.p||intent.serial!==current.serial||intent.w!==current.w||intent.h!==current.h||(!playing&&intent.frame!==current.frame)){
+   previewPending=true;presence.invalidatePreview();return;
+  }
+  if(shown==='unavailable'){
+   // Do not retry a broken source in a tight loop. A different seek,
+   // quality selection or proxy update may trigger a new request.
+   lastPreviewKey=intent.key;previewState(intent,'error');presence.invalidatePreview();return;
+  }
+  publishPreview(previewOutputBuffer,intent);
+ }catch(e){
+  console.log(e);const current=previewIntent();
+  if(current&&current.key===intent.key){lastPreviewKey=intent.key;previewState(intent,'error');presence.invalidatePreview();}
+  else previewPending=true;
+ }finally{
+  previewBusy=false;if(previewPending&&!exporting)requestAnimationFrame(requestPreview);
+ }
+}
 function syncAudio(syncSeek){
  if(!project)return;const playingIds=new Set();
  if(playing){for(const c of project.clips.filter(c=>['Voice','Music','SFX'].includes(c.track)&&frameContains(c,time))){
@@ -454,7 +541,7 @@ function tick(now){if(!playing||exporting||!project)return;let dt=Math.min(.2,(n
 $('export').onclick=()=>doExport($('exportQuality').value);
 function cancelCurrentExport(){exportCancelled=true;$('cancelExport').disabled=true;$('exportProgress').textContent='Cancelling…';if(exportId&&!cancelRequest)cancelRequest=api(`/api/export/${exportId}/abort`,{}).catch(()=>{})}
 $('cancelExport').onclick=cancelCurrentExport;
-async function doExport(quality,started=null){if(exporting||!project?.clips.length){toast('Generate or edit a project first');return null}exporting=true;presence.invalidatePreview();lastPreviewKey='';exportCancelled=false;exportId=started?.id||null;cancelRequest=null;showStatus();setPlaying(false);$('exportBox').hidden=false;$('resultLink').hidden=true;syncSourceExport();showCreativeReview(null);$('cancelExport').disabled=false;$('renderProgress').value=0;try{while(previewBusy)await new Promise(r=>setTimeout(r,20));if(exportCancelled)throw Error('Export cancelled');let x=started??await api('/api/export',{revision:project.revision,quality});exportId=x.id;const c=document.createElement('canvas');c.width=x.width;c.height=x.height;for(let i=0;i<x.frames;i++){if(exportCancelled)throw Error('Export cancelled');await render(c,x.project,i/x.project.fps,true);let blob=await new Promise(resolve=>c.toBlob(resolve,'image/jpeg',.93));if(!blob)throw Error('Frame encoding failed');if(exportCancelled)throw Error('Export cancelled');await api(`/api/export/${exportId}/frame/${i}`,blob,'POST','image/jpeg');$('renderProgress').value=95*(i+1)/x.frames;$('exportProgress').textContent=`${i+1} / ${x.frames} frames`;if(i%15===0){await new Promise(r=>setTimeout(r,0))}}if(exportCancelled)throw Error('Export cancelled');$('exportProgress').textContent='Finalizing MP4…';let result=await api(`/api/export/${exportId}/finish`,{});$('renderProgress').value=100;$('exportProgress').textContent=`${result.width} × ${result.height} · verified`;$('resultLink').href=result.url;$('resultLink').download='edit-genjutsu.mp4';$('resultLink').hidden=false;syncSourceExport(result);showCreativeReview(result);toast('Video exported and frame count verified');return result}catch(e){if(exportId&&!cancelRequest)cancelRequest=api(`/api/export/${exportId}/abort`,{}).catch(()=>{});if(cancelRequest)await cancelRequest;const msg=exportCancelled?'Export cancelled':e.message;$('exportProgress').textContent=msg;toast(msg,!exportCancelled);return null}finally{exporting=false;exportId=null;cancelRequest=null;$('cancelExport').disabled=true;showStatus();syncInspector();requestPreview()}}
+async function doExport(quality,started=null){if(exporting||!project?.clips.length){toast('Generate or edit a project first');return null}exporting=true;presence.invalidatePreview();lastPreviewKey='';exportCancelled=false;exportId=started?.id||null;cancelRequest=null;showStatus();setPlaying(false);$('exportBox').hidden=false;$('resultLink').hidden=true;syncSourceExport();showCreativeReview(null);$('cancelExport').disabled=false;$('renderProgress').value=0;try{while(previewBusy)await new Promise(r=>setTimeout(r,20));if(exportCancelled)throw Error('Export cancelled');let x=started??await api('/api/export',{revision:project.revision,quality});exportId=x.id;strictVideoCache=new Map();exportVideoTiming=x.video_timing||{};const c=document.createElement('canvas');c.width=x.width;c.height=x.height;for(let i=0;i<x.frames;i++){if(exportCancelled)throw Error('Export cancelled');await render(c,x.project,i/x.project.fps,true);let blob=await new Promise(resolve=>c.toBlob(resolve,'image/jpeg',.93));if(!blob)throw Error('Frame encoding failed');if(exportCancelled)throw Error('Export cancelled');await api(`/api/export/${exportId}/frame/${i}`,blob,'POST','image/jpeg');$('renderProgress').value=95*(i+1)/x.frames;$('exportProgress').textContent=`${i+1} / ${x.frames} frames`;if(i%15===0){await new Promise(r=>setTimeout(r,0))}}if(exportCancelled)throw Error('Export cancelled');$('exportProgress').textContent='Finalizing MP4…';let result=await api(`/api/export/${exportId}/finish`,{});$('renderProgress').value=100;$('exportProgress').textContent=`${result.width} × ${result.height} · verified`;$('resultLink').href=result.url;$('resultLink').download='edit-genjutsu.mp4';$('resultLink').hidden=false;syncSourceExport(result);showCreativeReview(result);toast('Video exported and frame count verified');return result}catch(e){if(exportId&&!cancelRequest)cancelRequest=api(`/api/export/${exportId}/abort`,{}).catch(()=>{});if(cancelRequest)await cancelRequest;const msg=exportCancelled?'Export cancelled':e.message;$('exportProgress').textContent=msg;toast(msg,!exportCancelled);return null}finally{releaseVisualCache(strictVideoCache);strictVideoCache=null;exportVideoTiming=null;exporting=false;exportId=null;cancelRequest=null;$('cancelExport').disabled=true;showStatus();syncInspector();requestPreview()}}
 installSports();
 installSportsResearch(api,toast);
 installSportsCapture({api,toast,changed:()=>showStatus(),refresh:async()=>{while(polling)await new Promise(r=>setTimeout(r,10));const s=await api('/api/state');acceptProjectSnapshot(s,true);processEvents(s.events);showStatus();}});

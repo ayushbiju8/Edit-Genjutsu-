@@ -21,3 +21,17 @@ When the timeline completes, the QA worker emits a concise review and up to thre
 ## Checks
 
 `cargo test --release creative_qa` covers repeated base still with animated video overlay, varied image/video scenes, repeated source runs, scheduled versus actual movement distinction, caption reading load/explicit contrast, and valid/invalid transition windows. `cargo test --release quality` tests sample statistics and dip-near black counts. After a native build, `EG_TEST_BINARY=... EG_CHROMIUM=... python tests/creative_review_browser.py` checks actual local generation QA event, repeated versus varied native export, decoded motion statistics, and real read-only review panel through Chromium using original generated patterns/video.
+
+### Decoded final audio (advisory)
+
+The export also returns `audio_quality` and `audio_advisories`. A bounded
+local FFmpeg pass streams native decoded sample-rate PCM from the completed
+encoded AAC, without storing samples. It reports channel count, decoded
+duration (including codec padding), sample peak, samples at or above full
+scale, and active versus near-silent quarter-second RMS windows (−50 dBFS
+threshold). A project with no scheduled audible audio and no encoded audio
+stream is intentionally silent, not a warning. If audible audio was scheduled
+and the decoder sees no stream or only near-silent windows, review the source
+and levels. Sample peak is not measured true peak, integrated LUFS, or proof
+of audible distortion. The pass does not modify audio, and the advisories do
+not invalidate otherwise valid exports.

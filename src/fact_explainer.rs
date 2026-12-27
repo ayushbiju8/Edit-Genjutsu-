@@ -85,6 +85,59 @@ fn relevant_visuals<'a>(p:&'a Project,pack:&FactPack,scope:Option<&[String]>)->R
     }).collect::<Vec<_>>();
     scored.sort_by(|a,b|b.1.cmp(&a.1));Ok(scored.into_iter().take(3).map(|x|x.0).collect())
 }
+/// Presentation choices describe the visual composition, not the meaning
+/// of a source statement. All factual text remains unchanged.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum FactLayout{Hero,Poster}
+impl FactLayout{
+    fn name(self)->&'static str{match self{Self::Hero=>"hero",Self::Poster=>"poster"}}
+}
+fn fact_layout(fact:&Fact,previous:Option<FactLayout>,index:usize)->FactLayout{
+    let preferred=match fact.value_kind{
+        ValueKind::Date|ValueKind::Quantity=>FactLayout::Hero,
+        ValueKind::Entity=>if index%2==1{FactLayout::Poster}else{FactLayout::Hero},
+    };
+    // Switch layout after another beat of the same design; repeated long
+    // source lists do not become one identical plate after another.
+    if previous==Some(preferred){match preferred{FactLayout::Hero=>FactLayout::Poster,FactLayout::Poster=>FactLayout::Hero}}else{preferred}
+}
+fn photo_aperture(wide:bool,layout:Option<FactLayout>)->crate::effects::MediaInset{
+    use crate::effects::MediaInset;
+    // Matched to fact-card.mjs normalized card bounds. No photo foreground
+    // shares the title or card area, regardless of image aspect ratio.
+    match (wide,layout){
+        (true,None)=>MediaInset{x:0.51,y:0.10,width:0.45,height:0.80},
+        (true,Some(FactLayout::Hero))=>MediaInset{x:0.51,y:0.10,width:0.45,height:0.80},
+        (true,Some(FactLayout::Poster))=>MediaInset{x:0.04,y:0.10,width:0.45,height:0.80},
+        (false,None)=>MediaInset{x:0.07,y:0.29,width:0.86,height:0.50},
+        (false,Some(FactLayout::Hero))=>MediaInset{x:0.07,y:0.46,width:0.86,height:0.46},
+        (false,Some(FactLayout::Poster))=>MediaInset{x:0.07,y:0.07,width:0.86,height:0.49},
+    }
+}
+fn photo_motion(media:&mut Clip,count:u32,index:usize){
+    use crate::keyframes::{Keyframe,Property,LINEAR};
+    let last=count.saturating_sub(1);
+    let (from,to)=if index%2==0{(0.96,1.)}else{(1.,0.96)};
+    media.motion="none".into();
+    if last>0{
+        media.keyframes=vec![
+            Keyframe::new(Property::Scale,0,from,[0.42,0.,0.58,1.]),
+            Keyframe::new(Property::Scale,last,to,LINEAR),
+        ];
+    }
+}
+fn opening_title(pack:&FactPack,wide:bool,at:f64,dur:f64)->Clip{
+    let mut c=Clip::new("Graphics",at,dur,&pack.label);
+    c.motion="none".into();c.style="paper".into();c.rotation=0.05_f64.to_degrees();
+    // Native Graphics typography uses an 860px text box. Explicit x/y
+    // offsets put the title into the reserved matte, not onto the photo.
+    c.x=if wide{-480.}else{0.};
+    c.y=if wide{-280.}else{-1120.}; // editorial baseline 704 / 1450
+    c.typography=Some(Typography{font:"serif".into(),size:if wide{82}else{78},weight:700,
+        color:"#f6f4ec".into(),plate:false,shadow:true,max_lines:if pack.label.chars().count()>65{4}else{2},
+        enter:"rise".into(),enter_frames:14,exit:"fade".into(),exit_frames:6,..Typography::default()});
+    c
+}
 pub struct FactTimeline{pub project:Project,pub selected_facts:usize,pub visual_count:usize,pub requested:f64}
 pub fn compose(snapshot:&Project,pack:&FactPack,requested:f64,scope:Option<&[String]>)->Result<FactTimeline,String>{
     validate_pack(pack)?;
@@ -102,14 +155,23 @@ pub fn compose(snapshot:&Project,pack:&FactPack,requested:f64,scope:Option<&[Str
         used+=n;selected.push(fact.clone());lengths.push(n);
     }
     if selected.is_empty(){return Err("The available fact text does not fit the selected duration; choose a longer duration".into());}
-    // A small pack cannot justify a padded 60-second video. Cap surplus time
-    // across the actual source-backed beats, with no filler or invented facts.
-    let per_scene=(8.*f)as u32;
-    let max_total=lengths.iter().map(|n|(*n).max(per_scene)).sum::<u32>();
+    // Let the actual facts breathe rather than holding the introduction for
+    // as long as each source value. Allocate surplus in proportion to each
+    // beat's remaining reading budget; never add fictional filler.
+    let core=lengths.clone();
+    let mut caps=vec![core_intro.max((4.8*f).round()as u32)];
+    for (k,fact) in selected.iter().enumerate(){
+        let seconds=match fact.value_kind{ValueKind::Entity=>8.,ValueKind::Date=>7.5,ValueKind::Quantity=>7.5};
+        caps.push(core[k+1].max((seconds*f).round()as u32));
+    }
+    let max_total=caps.iter().sum::<u32>();
     let total=target.min(max_total);
     let mut remaining=total-used;
     while remaining>0{
-        let Some(k)=lengths.iter().enumerate().filter(|(_,n)|**n<per_scene).min_by_key(|(_,n)|**n).map(|(k,_)|k)else{break};
+        let Some(k)=(0..lengths.len()).filter(|&k|lengths[k]<caps[k]).min_by(|&a,&b|{
+            let progress=|i:usize|(lengths[i]-core[i])as f64/(caps[i]-core[i]).max(1)as f64;
+            progress(a).total_cmp(&progress(b))
+        })else{break};
         lengths[k]+=1;remaining-=1;
     }
     if remaining!=0{return Err("Fact scene duration could not be allocated".into());}
@@ -121,47 +183,75 @@ pub fn compose(snapshot:&Project,pack:&FactPack,requested:f64,scope:Option<&[Str
     if snapshot.is_landscape(){(next.width,next.height)=(1920,1080);}
     let mut used_pack=pack.clone();used_pack.facts=selected.clone();next.fact_research=Some(used_pack);
     let palette=["#69e7ce","#8ab9ff","#e4bd82"];
-    let shapes=["orbit","rings","spark","cards","steps"];
-    let mut start=0u32;
+    let has_photos=!visual_ids.is_empty();let wide=next.is_landscape();
+    let mut start=0u32;let mut prior_layout=None;let mut photo_index=0usize;
     for (k,&count) in lengths.iter().enumerate(){
         let at=start as f64/f;let dur=count as f64/f;let fact=if k==0{None}else{Some(&selected[k-1])};
-        let accent=palette[k%palette.len()];
+        let layout=fact.map(|fact|fact_layout(fact,prior_layout,k));
+        if layout.is_some(){prior_layout=layout;}
+        let accent=if let Some(f)=fact{match f.value_kind{ValueKind::Entity=>palette[0],ValueKind::Date=>palette[1],ValueKind::Quantity=>palette[2]}}else{palette[2]};
         let title=if let Some(f)=fact{f.label.clone()}else{pack.label.clone()};
         let narration=if let Some(f)=fact{script(f)}else{intro_script.clone()};
         let mut scene=Clip::new("Scenes",at,dur,&title);
         scene.style="ink".into();scene.color=accent.into();scene.motion="none".into();
-        scene.presentation=if k==0{ScenePresentation::Cinema}else{ScenePresentation::Clean};scene.narration=Some(narration);
-        if k==0{
+        scene.presentation=if k==0&&!has_photos{ScenePresentation::Cinema}else{ScenePresentation::Clean};
+        scene.narration=Some(narration);
+        if k==0&&!has_photos{
             scene.layout="hero".into();
-            scene.typography=Some(Typography{font:"serif".into(),size:if next.is_landscape(){88}else{96},
-                weight:800,color:"#f6f4ec".into(),shadow:true,enter:"rise".into(),enter_frames:14,
-                exit_frames:6,max_lines:2,..Typography::default()});
+            scene.typography=Some(Typography{font:"serif".into(),size:if wide{88}else{96},
+                weight:800,color:"#f6f4ec".into(),shadow:true,plate:false,enter:"rise".into(),enter_frames:14,
+                exit_frames:6,max_lines:if pack.label.chars().count()>65{4}else{2},..Typography::default()});
         }
-        if k==1||k==lengths.len().saturating_sub(1)&&k>1{
-            scene.transition=SceneTransition{kind:if k==1{TransitionKind::WipeLeft}else{TransitionKind::SplitReveal},frames:(fps/6).max(1)};
+        if k==1{
+            scene.transition=SceneTransition{kind:TransitionKind::DipBlack,frames:(fps/8).max(1)};
         }
         next.clips.push(scene);
-        let mut media=Clip::new("Media",at,dur,"");media.color=accent.into();media.motion="drift".into();
-        if visual_ids.is_empty(){
-            media.style=shapes[k%shapes.len()].into();
-        }else{
-            media.asset_id=visual_ids[k%visual_ids.len()].clone();media.style="media".into();
-            media.effects.fit="contain".into();media.effects.frame=false;media.effects.ambient=true;media.motion="none".into();
-            let last=count.saturating_sub(1);
-            if last>0{use crate::keyframes::{Keyframe,Property,LINEAR};
-                media.keyframes=vec![Keyframe::new(Property::Scale,0,0.96,[0.42,0.,0.58,1.]),Keyframe::new(Property::Scale,last,1.,LINEAR)];
+        if has_photos{
+            // The sole edge case (three reviewed photos and only two
+            // available narrative beats) uses two sequential opening views,
+            // not a hidden/unused selected asset or an extra factual scene.
+            let views=if k==0&&visual_ids.len()>lengths.len(){2}else{1};
+            let mut part=0u32;
+            for j in 0..views{
+                let end=count*(j as u32+1)/views as u32;
+                let n=end-part;
+                let mut media=Clip::new("Media",(start+part)as f64/f,n as f64/f,"");
+                media.asset_id=visual_ids[photo_index%visual_ids.len()].clone();media.style="media".into();
+                media.color=accent.into();media.effects.fit="contain".into();media.effects.frame=false;
+                media.effects.inset=Some(photo_aperture(wide,layout));
+                photo_motion(&mut media,n,photo_index);
+                next.clips.push(media);
+                photo_index+=1;part=end;
             }
+        }else{
+            let mut media=Clip::new("Media",at,dur,"");media.color=accent.into();media.motion="none".into();
+            // Decorative, original motion motifs, not fake charts or maps.
+            media.style=match fact.map(|f|f.value_kind){Some(ValueKind::Entity)=>if k%2==0{"rings"}else{"orbit"},
+                Some(ValueKind::Date)=>"rings",Some(ValueKind::Quantity)=>"spark",None=>"orbit"}.into();
+            next.clips.push(media);
         }
-        next.clips.push(media);
         if let Some(fact)=fact{
             let mut card=Clip::new("Graphics",at,dur,&format!("{}\n{}\nWikidata · {}",fact.label,display_value(fact),pack.entity_id));
             card.style="fact_card".into();card.color=accent.into();card.motion="none".into();
+            let layout=layout.unwrap();card.layout=layout.name().into();
+            if !has_photos&&layout==FactLayout::Hero{
+                // With no image to protect, make the exact value an actual
+                // typographic centrepiece over the original abstract motion.
+                if wide{card.x=0.26*1920.;card.scale=1.22;}else{card.y=0.23*1920.;card.scale=1.08;}
+            }
             next.clips.push(card);
         }else{
+            if has_photos{next.clips.push(opening_title(pack,wide,at,dur));}
             let mut opening=Clip::new("Graphics",at,dur,&format!("SELECTED WIKIDATA ENTRIES · {}",pack.entity_id));
             opening.style="paper".into();opening.color=accent.into();opening.motion="none".into();
-            opening.y=if next.is_landscape(){115.}else{250.};
-            opening.typography=Some(Typography{font:"sans".into(),size:if next.is_landscape(){34}else{38},
+            opening.rotation=0.05_f64.to_degrees();
+            if has_photos{
+                opening.x=if wide{-480.}else{0.};
+                opening.y=if wide{0.}else{245.};
+            }else{
+                opening.y=if wide{115.}else{250.};
+            }
+            opening.typography=Some(Typography{font:"sans".into(),size:if wide{34}else{38},
                 weight:600,color:"#dce8e8".into(),plate:true,plate_color:"#142331".into(),
                 enter:"fade".into(),enter_frames:12,max_lines:2,..Typography::default()});
             next.clips.push(opening);
@@ -224,6 +314,97 @@ mod tests{
         // One short source pack cannot silently pad a full minute.
         let longer=compose(&snapshot,&pack,60.,None).unwrap();assert!(longer.project.duration<60.);
         let mut wide=Project::default();wide.width=1920;wide.height=1080;let landscape=compose(&wide,&pack,15.,None).unwrap();assert!(landscape.project.is_landscape());
+    }
+    fn extended_fixture()->FactPack{
+        let mut p=fixture();
+        let mut date=p.facts[0].clone();
+        date.id="fact_3".into();date.property_id="P571".into();date.label="Inception".into();date.value="1984".into();
+        date.source_url="https://www.wikidata.org/wiki/Q123#P571".into();date.statement_id="Q123$98765432-abcd".into();
+        date.value_kind=ValueKind::Date;date.value_entity_id=None;
+        let mut entity=p.facts[0].clone();
+        entity.id="fact_4".into();entity.property_id="P17".into();entity.label="Country".into();entity.value="Fixture country".into();
+        entity.source_url="https://www.wikidata.org/wiki/Q123#P17".into();entity.statement_id="Q123$12349876-abcd".into();
+        p.facts.extend([date,entity]);p
+    }
+    fn photo_fixture(wide:bool)->(Project,Vec<String>){
+        let mut p=Project::default();
+        if wide{p.width=1920;p.height=1080;}
+        let mut ids=Vec::new();
+        for (i,letter)in ["a","b","c"].into_iter().enumerate(){
+            let id=letter.repeat(32);
+            let name=format!("Synthetic Observatory — QA photo {}",i+1);
+            p.assets.push(Asset{id:id.clone(),name:name.clone(),kind:"image".into(),url:format!("/media/{id}.png"),
+                duration:0.,source:Some(crate::sources::Provenance{source_id:format!("synthetic-fixture-{i}"),title:name,
+                    author:"Original synthetic QA fixture".into(),page:format!("https://commons.wikimedia.org/wiki/File:Synthetic_fixture_{i}.png"),
+                    license:"CC0".into(),license_url:"https://creativecommons.org/publicdomain/zero/1.0/".into()}),
+                voiceover:None,efhub_capture:None});
+            ids.push(id);
+        }
+        (p,ids)
+    }
+    #[test]
+    fn varied_factual_layouts_keep_selected_photo_and_text_apertures_separate(){
+        let pack=extended_fixture();
+        for wide in [false,true]{
+            let (snapshot,ids)=photo_fixture(wide);
+            for duration in [15.,30.,60.]{
+                let timeline=compose(&snapshot,&pack,duration,Some(&ids)).unwrap();
+                let p=&timeline.project;
+                assert!(p.duration<=duration+1e-6);
+                let cards=p.clips.iter().filter(|c|c.style=="fact_card").collect::<Vec<_>>();
+                assert_eq!(cards.len(),timeline.selected_facts);
+                assert!(cards.windows(2).all(|w|w[0].layout!=w[1].layout));
+                assert!(cards.iter().all(|c|matches!(c.layout.as_str(),"poster"|"hero")));
+                assert!(cards.iter().zip(&p.fact_research.as_ref().unwrap().facts).all(|(c,f)|c.text==format!("{}\n{}\nWikidata · {}",f.label,display_value(f),pack.entity_id)));
+                let media=p.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
+                let used=media.iter().map(|c|c.asset_id.clone()).collect::<HashSet<_>>();
+                assert_eq!(used,ids.iter().cloned().collect());
+                assert!(media.windows(2).all(|w|(w[0].start+w[0].duration-w[1].start).abs()<1e-8&&w[0].asset_id!=w[1].asset_id));
+                assert!(media.iter().all(|c|c.effects.fit=="contain"&&!c.effects.frame&&!c.effects.ambient
+                    &&c.keyframes.iter().all(|k|k.property==crate::keyframes::Property::Scale&&k.value<=1.)));
+                for card in cards{
+                    let image=media.iter().find(|m|(m.start-card.start).abs()<1e-8).unwrap();
+                    let a=image.effects.inset.as_ref().unwrap();
+                    // Same normalized bounds as fact-card.mjs; include its
+                    // entire entrance rise in the separation check.
+                    let hero=card.layout=="hero";
+                    if wide{
+                        let x=if hero{0.24}else{0.76};
+                        let lo=x-0.43/2.;let hi=x+0.43/2.;
+                        assert!(hi<a.x||lo>a.x+a.width);
+                    }else{
+                        let (y,h)=if hero{(0.27,0.25)}else{(0.74,0.22)};
+                        let lo=y-h/2.;let hi=y+h/2.+h*0.077;
+                        assert!(hi<a.y||lo>a.y+a.height);
+                    }
+                }
+                p.validate().unwrap();
+                let scenes=p.clips.iter().filter(|c|c.track=="Scenes").collect::<Vec<_>>();
+                assert!(scenes.windows(2).all(|w|(w[0].start+w[0].duration-w[1].start).abs()<1e-8));
+                assert_eq!(scenes.iter().map(|c|(c.duration*p.fps as f64).round()as u32).sum::<u32>(),(p.duration*p.fps as f64).round()as u32);
+                assert!(scenes[0].duration<=(4.8_f64.max(spoken_frames(scenes[0].narration.as_deref().unwrap(),p.fps,3.)as f64/p.fps as f64))+1e-6);
+            }
+            // One factual beat still places every explicitly selected image,
+            // with two real opening image views rather than an omitted source.
+            let mut one=pack.clone();one.facts.truncate(1);
+            let short=compose(&snapshot,&one,15.,Some(&ids)).unwrap();
+            assert_eq!(short.project.clips.iter().filter(|c|c.track=="Media").count(),3);
+            assert_eq!(short.project.clips.iter().filter(|c|c.track=="Scenes").count(),2);
+        }
+    }
+    #[test]
+    #[ignore="explicit synthetic project fixture export for browser/package QA"]
+    fn emit_native_browser_fixtures(){
+        let root=std::path::PathBuf::from(std::env::var("EG_FACT_FIXTURE_DIR").expect("set EG_FACT_FIXTURE_DIR"));
+        let pack=extended_fixture();
+        let duration=std::env::var("EG_FACT_FIXTURE_DURATION").ok().and_then(|s|s.parse::<f64>().ok()).unwrap_or(15.);
+        for (name,wide,photos) in [("portrait-photo",false,true),("landscape-photo",true,true),("portrait-abstract",false,false),("landscape-abstract",true,false)]{
+            let (mut p,ids)=photo_fixture(wide);if !photos{p.assets.clear();}
+            let timeline=compose(&p,&pack,duration,if photos{Some(ids.as_slice())}else{None}).unwrap();
+            let target=root.join(name);std::fs::create_dir_all(target.join("media")).unwrap();
+            std::fs::write(target.join("project.json"),serde_json::to_vec_pretty(&timeline.project).unwrap()).unwrap();
+            println!("Fixture {name}: {} selected facts, {} visual sources, {:.2}s",timeline.selected_facts,timeline.visual_count,timeline.project.duration);
+        }
     }
     #[test]
     fn rejects_bad_provenance_and_unrelated_assets(){

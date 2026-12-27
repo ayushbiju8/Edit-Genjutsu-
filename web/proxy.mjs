@@ -99,9 +99,15 @@ export function seekTarget(duration,t){
  // rational timestamp can otherwise select the previous frame.
  return Math.max(0,Math.min(t<0?0:t+.001,Math.max(0,duration-Math.min(.001,duration/2))));
 }
-function dispose(element){if(element?.tagName==='VIDEO'){element.pause();element.removeAttribute('src');element.load()}}
-async function loadVideo(url,name){
+// Strict original export uses a separate video cache and independently
+// confirmed presentation timestamp. A preview seek can never reuse it.
+const strictInitial=new WeakMap(),strictConfirmed=new WeakMap(),initialHandles=new WeakMap();
+function clearInitial(video){const h=initialHandles.get(video);if(h!==undefined)video.cancelVideoFrameCallback?.(h);initialHandles.delete(video);strictInitial.delete(video)}
+function dispose(element){if(element?.tagName==='VIDEO'){clearInitial(element);strictConfirmed.delete(element);element.pause();element.removeAttribute('src');element.load()}}
+export function releaseVisualCache(cache){if(!cache)return;for(const element of cache.values())dispose(element);cache.clear()}
+async function loadVideo(url,name,strict=false){
  const element=document.createElement('video');element.muted=true;element.playsInline=true;element.preload='auto';
+ if(strict&&typeof element.requestVideoFrameCallback!=='function')throw Error('Strict video export requires browser frame-presentation callbacks');
  try{
   await new Promise((resolve,reject)=>{
    const cleanup=()=>{clearTimeout(timer);element.removeEventListener('loadeddata',ready);element.removeEventListener('error',bad)};
@@ -110,12 +116,18 @@ async function loadVideo(url,name){
    const timer=setTimeout(()=>{cleanup();reject(Error('Video load timeout: '+name))},8000);
    // Register listeners before setting src, including when data is cached.
    element.addEventListener('loadeddata',ready,{once:true});element.addEventListener('error',bad,{once:true});
+   if(strict){
+    const h=element.requestVideoFrameCallback((_now,m)=>{initialHandles.delete(element);if(Number.isFinite(m.mediaTime)&&Number.isFinite(m.presentationTime))strictInitial.set(element,m.mediaTime)});
+    initialHandles.set(element,h);
+   }
    element.src=url;if(element.readyState>=2)ready();
   });
   return element;
  }catch(e){dispose(element);throw e}
 }
 export async function loadVisualAsset(asset,strict,cache){
+ if(strict&&asset.kind==='video'&&(typeof HTMLVideoElement.prototype.requestVideoFrameCallback!=='function'||typeof HTMLVideoElement.prototype.cancelVideoFrameCallback!=='function'))
+  throw Error('Strict video export requires browser frame-presentation callbacks; use a supported browser');
  let choice=sourceFor(asset,strict);
  for(let attempt=0;attempt<2;attempt++){
   const key=asset.id+':'+choice.url;
@@ -123,7 +135,7 @@ export async function loadVisualAsset(asset,strict,cache){
   let element=null;
   try{
    if(asset.kind==='image'){element=new Image();element.src=choice.url;await element.decode()}
-   else if(asset.kind==='video')element=await loadVideo(choice.url,asset.name);
+   else if(asset.kind==='video')element=await loadVideo(choice.url,asset.name,strict);
    else return null;
   }catch(e){
    if(choice.proxy){failedProxy.add(choice.url);controls();choice={url:asset.url,proxy:false};continue}
@@ -141,8 +153,112 @@ export async function loadVisualAsset(asset,strict,cache){
 // can still read the previous frame, despite currentTime already being correct.
 // Observe presentation before drawing. The rAF fallback covers seeks inside
 // the same VFR/source-frame interval (which may emit no new-frame callback).
+// FFprobe's sorted local original packet presentation index lets strict
+// export distinguish an intentional same source frame (VFR/low FPS) from
+// a stale previous texture. Never infer this from the output frame rate.
+const validatedTimings=new WeakSet();
+export function expectedVideoFrame(timing,target){
+ const pts=timing?.pts;
+ if(!timing||typeof timing!=='object'||!Number.isFinite(target))throw Error('Original video presentation timing is unavailable; export again');
+ if(!validatedTimings.has(timing)){
+  if(!Number.isFinite(timing.origin)||!Array.isArray(pts)||!pts.length||pts.length>120000||pts.some((v,k)=>!Number.isFinite(v)||v<0||(k>0&&v-pts[k-1]<.0005)))
+   throw Error('Original video presentation timing is malformed; start a new export');
+  // The response is immutable for this export job. Check once, not at
+  // every seek; the native index already enforces the same bounds.
+  Object.freeze(pts);Object.freeze(timing);validatedTimings.add(timing);
+ }
+ let lo=0,hi=pts.length;
+ while(lo<hi){const mid=(lo+hi)>>1;if(pts[mid]<=target+.00025)lo=mid+1;else hi=mid}
+ const index=lo-1;
+ if(index<0)throw Error('Requested source interval precedes the first confirmed video presentation');
+ const p=pts[index],left=index>0?p-pts[index-1]:Infinity,right=index+1<pts.length?pts[index+1]-p:Infinity;
+ if(!Number.isFinite(p)||left<=0||right<=0)throw Error('Original video presentation timing is ambiguous');
+ return {index,pts:p,tolerance:Math.min(.0015,left/3,right/3)};
+}
+const ptsMatches=(a,b)=>Number.isFinite(a)&&Math.abs(a-b.pts)<=b.tolerance;
+function compositorTurns(){
+ return new Promise((resolve,reject)=>{
+  let raf=null,n=0;const timer=setTimeout(()=>{if(raf!==null)cancelAnimationFrame(raf);reject(Error('Video presentation barrier exceeded 2 seconds'))},2000);
+  const tick=()=>{if(++n>=2){clearTimeout(timer);resolve()}else raf=requestAnimationFrame(tick)};
+  raf=requestAnimationFrame(tick);
+ });
+}
+async function strictSeekOnce(video,target,expected){
+ strictConfirmed.delete(video);
+ await new Promise((resolve,reject)=>{
+  let handle=null,raf=null,settled=false,matched=false,turns=0,finished=false;
+  const issued=performance.now();
+  const cleanup=()=>{if(finished)return;finished=true;clearTimeout(timer);if(raf!==null)cancelAnimationFrame(raf);if(handle!==null)video.cancelVideoFrameCallback(handle);for(const n of ['seeked','loadeddata','canplay'])video.removeEventListener(n,ready);for(const n of ['error','abort','emptied'])video.removeEventListener(n,bad)};
+  const precise=()=>!video.seeking&&video.readyState>=2&&Math.abs(video.currentTime-target)<.002;
+  const barrier=()=>{
+   raf=null;if(finished||!settled||!matched||!precise())return;
+   // rVFC proves the expected original PTS was submitted. Wait for the
+   // compositor to publish it before drawImage; never use a timer alone.
+   if(++turns<2){raf=requestAnimationFrame(barrier);return}
+   cleanup();strictConfirmed.set(video,expected.pts);resolve();
+  };
+  const schedule=()=>{if(!finished&&settled&&matched&&precise()&&raf===null)raf=requestAnimationFrame(barrier)};
+  const ready=()=>{if(precise()){settled=true;schedule()}};
+  const next=()=>{handle=video.requestVideoFrameCallback(onFrame)};
+  const onFrame=(_now,m)=>{
+   handle=null;if(finished)return;
+   // Ignore pre-seek callbacks and different source PTS even when
+   // currentTime already claims the requested target.
+   if(Number.isFinite(m.presentationTime)&&m.presentationTime>=issued-.5&&ptsMatches(m.mediaTime,expected)){
+    matched=true;schedule();
+   }else next();
+  };
+  const bad=()=>{cleanup();reject(Error('Original video seek failed during strict export'))};
+  const timer=setTimeout(()=>{cleanup();reject(Error('Could not confirm original video presentation at '+expected.pts.toFixed(6)+' seconds'))},4000);
+  for(const n of ['seeked','loadeddata','canplay'])video.addEventListener(n,ready);
+  for(const n of ['error','abort','emptied'])video.addEventListener(n,bad);
+  try{next();video.currentTime=target;queueMicrotask(ready)}catch(e){cleanup();reject(e)}
+ });
+}
+async function strictSeekVideo(video,t,timing){
+ if(typeof video.requestVideoFrameCallback!=='function'||typeof video.cancelVideoFrameCallback!=='function')throw Error('Strict video export requires browser frame-presentation callbacks');
+ const target=seekTarget(video.duration,t),expected=expectedVideoFrame(timing,target);
+ const confirmed=strictConfirmed.get(video);
+ if(ptsMatches(confirmed,expected)&&!video.seeking&&video.readyState>=2)return;
+ const currentExpected=()=>{try{return expectedVideoFrame(timing,video.currentTime+.0005)}catch{return null}};
+ const useInitial=async()=>{
+  if(!ptsMatches(strictInitial.get(video),expected)||currentExpected()?.index!==expected.index||video.seeking||video.readyState<2)return false;
+  await compositorTurns();
+  if(!ptsMatches(strictInitial.get(video),expected)||video.seeking||video.readyState<2)return false;
+  clearInitial(video);strictConfirmed.set(video,expected.pts);return true;
+ };
+ if(await useInitial())return;
+ // On a freshly loaded video, seeking inside its already displayed first
+ // interval may emit no new callback. Confirm a different known PTS then
+ // return, or wait for the pre-load callback on a one-frame source.
+ const alternate=()=>{
+  const a=expected.index+1<timing.pts.length?expected.index+1:expected.index-1;
+  if(a<0)return null;
+  const altTarget=seekTarget(video.duration,timing.pts[a]);
+  const e=expectedVideoFrame(timing,altTarget);
+  return e.index===expected.index?null:{target:altTarget,expected:e};
+ };
+ if(confirmed===undefined&&currentExpected()?.index===expected.index){
+  const alt=alternate();
+  if(!alt){
+   const deadline=performance.now()+2500;
+   while(performance.now()<deadline){if(await useInitial())return;await new Promise(r=>setTimeout(r,25))}
+   throw Error('Could not confirm the original single-frame video presentation');
+  }
+  clearInitial(video);await strictSeekOnce(video,alt.target,alt.expected);
+ }else clearInitial(video);
+ try{await strictSeekOnce(video,target,expected)}
+ catch(e){
+  // At most one bounded re-seek from a distinct verified interval; if
+  // evidence is still missing, abort rather than draw an old frame.
+  const alt=alternate();if(!alt)throw e;
+  await strictSeekOnce(video,alt.target,alt.expected);await strictSeekOnce(video,target,expected);
+ }
+}
 const presentedPts=new WeakMap();
-export async function seekVideo(video,t){
+export async function seekVideo(video,t,timing=null){
+ if(timing!==null){await strictSeekVideo(video,t,timing);return;}
+ clearInitial(video);strictConfirmed.delete(video);
  const target=seekTarget(video.duration,t);
  if(Math.abs(video.currentTime-target)<.0001&&!video.seeking&&video.readyState>=2)return;
  await new Promise((resolve,reject)=>{

@@ -297,6 +297,7 @@ impl Project {
                     || !asset.duration.is_finite()
                     || !(8000..=48000).contains(&v.sample_rate)
                     || !matches!(v.channels, 1 | 2)
+                    || !v.valid_processing()
                     || v.original_samples == 0
                     || v.original_samples > 60 * v.sample_rate as u64
                     || v.padded_samples < v.original_samples

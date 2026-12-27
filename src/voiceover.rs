@@ -63,8 +63,46 @@ pub struct Provenance {
     pub synthetic: bool,
     pub sample_rate: u32,
     pub channels: u16,
+    /// Count of retained, unpadded PCM sample frames. For legacy/unprocessed
+    /// audio this is also the raw synthesizer sample count.
     pub original_samples: u64,
     pub padded_samples: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processing: Option<SpeechProcessing>,
+}
+/// Auditable local-speech preparation. Measurements are centi-dBFS, not
+/// integrated loudness or true peak; gain is a single static scalar, no
+/// dynamics/tempo/pitch rewriting. Older projects omit this record.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpeechProcessing {
+    pub version:u8,
+    pub input_samples:u64,
+    pub leading_silence_removed:u64,
+    pub trailing_silence_removed:u64,
+    pub active_rms_before_cdbfs:i16,
+    pub active_rms_after_cdbfs:i16,
+    pub sample_peak_before_cdbfs:i16,
+    pub sample_peak_after_cdbfs:i16,
+    pub gain_cdb:i16,
+}
+impl Provenance {
+    pub(crate) fn valid_processing(&self)->bool {
+        let Some(m)=&self.processing else{return true};
+        self.engine==VoiceEngine::Piper&&m.version==1
+            && m.input_samples>0&&m.input_samples<=60*self.sample_rate as u64
+            && m.leading_silence_removed<=self.sample_rate as u64
+            && m.trailing_silence_removed<=self.sample_rate as u64
+            && self.original_samples.checked_add(m.leading_silence_removed)
+                .and_then(|n|n.checked_add(m.trailing_silence_removed))==Some(m.input_samples)
+            && (-9600..=0).contains(&m.active_rms_before_cdbfs)
+            && (-9600..=0).contains(&m.active_rms_after_cdbfs)
+            && (-9600..=0).contains(&m.sample_peak_before_cdbfs)
+            && (-9600..=-199).contains(&m.sample_peak_after_cdbfs)
+            && (-1807..=603).contains(&m.gain_cdb)
+            && m.active_rms_before_cdbfs<=m.sample_peak_before_cdbfs+1
+            && m.active_rms_after_cdbfs<=m.sample_peak_after_cdbfs+1
+    }
 }
 
 #[derive(Clone)]
@@ -523,6 +561,92 @@ fn parse_wav(b: &[u8]) -> Result<Pcm<'_>, String> {
         samples,
     })
 }
+// Only generated local Piper speech is polished. Two PCM LSBs are
+// effectively digital silence (~-84 dBFS); no sample larger than that can
+// be removed. Conservative edge guards preserve breath/consonant onsets,
+// and internal pauses and all retained frame timing remain unchanged.
+const SILENT_LSB:u16=2;
+const SPEECH_TARGET_RMS:f64=0.12589254117941673; // -18 dBFS, not LUFS
+const SPEECH_PEAK_CEILING:f64=0.7943282347242815; // -2 dBFS sample peak
+const MAX_SPEECH_GAIN:f64=2.;
+const MIN_SPEECH_GAIN:f64=0.125;
+fn sample_amp(sample:&[u8])->f64{
+    i16::from_le_bytes([sample[0],sample[1]]) as f64/32768.
+}
+fn cdbfs(amplitude:f64)->i16 {
+    (2000.*amplitude.max(10f64.powf(-96./20.)).log10()).round().clamp(-9600.,0.) as i16
+}
+fn cdb_gain(gain:f64)->i16{(2000.*gain.log10()).round() as i16}
+/// Weighted 20ms block RMS, excluding blocks quieter than −20 dB
+/// relative to the strongest block RMS (amplitude gate at 10% of
+/// the strongest block), and below -50dBFS absolute. This is explicitly
+/// a speech-active amplitude proxy, not ITU-R BS.1770 integrated LUFS.
+fn voice_metrics(data:&[u8],rate:u32,channels:u16)->(f64,f64){
+    let block_samples=(rate as usize/50).max(1)*channels as usize;
+    let mut blocks=Vec::new();let mut peak=0f64;
+    for block in data.chunks(block_samples*2){
+        let mut squared=0.;let mut count=0usize;
+        for sample in block.chunks_exact(2){
+            let v=sample_amp(sample);peak=peak.max(v.abs());
+            squared+=v*v;count+=1;
+        }
+        if count>0{blocks.push((squared,count));}
+    }
+    let strongest=blocks.iter().map(|(sum,n)|sum/(*n as f64)).fold(0f64,f64::max);
+    // The relative threshold is 20dB below strongest block RMS.
+    let threshold=(strongest*0.01).max(0.003_f64.powi(2));
+    let (sum,count)=blocks.iter().filter(|(sum,n)|sum/(*n as f64)>=threshold)
+        .fold((0.,0usize),|(s,n),(bs,bn)|(s+bs,n+bn));
+    let rms=if count>0{(sum/count as f64).sqrt()}else{strongest.sqrt()};
+    (rms,peak)
+}
+fn polish_pcm(p:&Pcm<'_>)->Result<(Vec<u8>,SpeechProcessing),String>{
+    let frame_bytes=p.channels as usize*2;
+    let audible=|frame:&[u8]|frame.chunks_exact(2).any(|s|i16::from_le_bytes([s[0],s[1]]).unsigned_abs()>SILENT_LSB);
+    let first=p.data.chunks_exact(frame_bytes).position(audible).ok_or("Voiceover produced silent audio")? as u64;
+    let last=p.data.chunks_exact(frame_bytes).rposition(audible).ok_or("Voiceover produced silent audio")? as u64;
+    let lead_guard=(p.rate as u64*60).div_ceil(1000);
+    let tail_guard=(p.rate as u64*100).div_ceil(1000);
+    let lead=first.saturating_sub(lead_guard).min(p.rate as u64);
+    let tail=(p.samples-last-1).saturating_sub(tail_guard).min(p.rate as u64);
+    let retained=p.samples.checked_sub(lead+tail).ok_or("Invalid retained speech length")?;
+    if retained==0||retained*20 < p.rate as u64{return Err("Retained speech is shorter than the minimum 0.05 seconds".into());}
+    let raw=&p.data[(lead as usize*frame_bytes)..((p.samples-tail) as usize*frame_bytes)];
+    let (rms,peak)=voice_metrics(raw,p.rate,p.channels);
+    if !rms.is_finite()||rms<=0.||!peak.is_finite()||peak<=0.{return Err("Voiceover produced silent audio".into());}
+    // A single static gain avoids pumping and preserves every retained
+    // sample's relative timing. Very quiet signals are not boosted above
+    // 6dB; high crest-factor cues may remain under the RMS target.
+    let gain=(SPEECH_TARGET_RMS/rms).clamp(MIN_SPEECH_GAIN,MAX_SPEECH_GAIN).min(SPEECH_PEAK_CEILING/peak);
+    let ceiling=(SPEECH_PEAK_CEILING*32768.).floor() as i32;
+    let mut data=Vec::with_capacity(raw.len());
+    for sample in raw.chunks_exact(2){
+        let raw=i16::from_le_bytes([sample[0],sample[1]]) as f64;
+        // Symmetric rounding/clamp only protects against one-LSB floating
+        // rounding at the intended peak ceiling; no clipping of speech.
+        let v=(raw*gain).round().clamp(-(ceiling as f64),ceiling as f64) as i16;
+        data.extend(v.to_le_bytes());
+    }
+    let (rms_after,peak_after)=voice_metrics(&data,p.rate,p.channels);
+    let meta=SpeechProcessing{version:1,input_samples:p.samples,leading_silence_removed:lead,trailing_silence_removed:tail,
+        active_rms_before_cdbfs:cdbfs(rms),active_rms_after_cdbfs:cdbfs(rms_after),
+        sample_peak_before_cdbfs:cdbfs(peak),sample_peak_after_cdbfs:cdbfs(peak_after),gain_cdb:cdb_gain(gain)};
+    Ok((data,meta))
+}
+fn prepare_voiceover(p:&Pcm<'_>,fps:u32,engine:VoiceEngine)->Result<(Vec<u8>,u32,Provenance),String>{
+    if engine!=VoiceEngine::Piper {
+        // User-selected cloud audio is not changed; only frame padding.
+        let (wav,frames,mut provenance)=pad_wav(p,fps)?;
+        provenance.engine=engine;
+        return Ok((wav,frames,provenance))
+    }
+    let (data,processing)=polish_pcm(p)?;
+    let retained=Pcm{rate:p.rate,channels:p.channels,samples:(data.len()/(p.channels as usize*2)) as u64,data:&data};
+    let (wav,frames,mut provenance)=pad_wav(&retained,fps)?;
+    provenance.processing=Some(processing);
+    if !provenance.valid_processing(){return Err("Local speech preparation produced invalid provenance".into());}
+    Ok((wav,frames,provenance))
+}
 fn pad_wav(p: &Pcm<'_>, fps: u32) -> Result<(Vec<u8>, u32, Provenance), String> {
     let frames = (p.samples * fps as u64).div_ceil(p.rate as u64) as u32;
     let padded = (frames as u64 * p.rate as u64).div_ceil(fps as u64);
@@ -555,6 +679,7 @@ fn pad_wav(p: &Pcm<'_>, fps: u32) -> Result<(Vec<u8>, u32, Provenance), String> 
             channels: p.channels,
             original_samples: p.samples,
             padded_samples: padded,
+            processing: None,
         },
     ))
 }
@@ -604,8 +729,7 @@ pub async fn generate(
         .await
         .map_err(err)?;
     let pcm = parse_wav(&bytes).map_err(err)?;
-    let (wav, frames, mut provenance) = pad_wav(&pcm, fps).map_err(err)?;
-    provenance.engine = req.engine;
+    let (wav, frames, provenance) = prepare_voiceover(&pcm, fps, req.engine).map_err(err)?;
     if frames > req.end_frame - req.start_frame {
         return Err(err(format!(
             "Voiceover needs {:.2}s but the chosen range is {:.2}s; shorten text or select more time",
@@ -859,8 +983,7 @@ pub async fn narrate_scenes(
             .await
             .map_err(|e| err(format!("{label}: {e}")))?;
         let pcm = parse_wav(&bytes).map_err(|e| err(format!("{label}: {e}")))?;
-        let (wav, frames, mut provenance) = pad_wav(&pcm, fps).map_err(err)?;
-        provenance.engine = req.engine;
+        let (wav, frames, provenance) = prepare_voiceover(&pcm, fps, req.engine).map_err(|e| err(format!("{label}: {e}")))?;
         if frames > cue.end_frame - cue.start_frame {
             return Err(err(format!(
                 "{label} needs {:.2}s of speech but has {:.2}s; shorten its script or extend that scene before trying again. No Voice clips were added.",
@@ -1153,6 +1276,93 @@ mod tests {
         let request:Request=serde_json::from_value(json!({"request_id":"abc","project_id":"abc","revision":0,"text":"test","start_frame":0,"end_frame":30})).unwrap();
         assert_eq!(request.engine, VoiceEngine::Piper);
         assert!(!request.cloud_consent);
+    }
+    fn pcm_bytes(samples:&[i16])->Vec<u8>{samples.iter().flat_map(|v|v.to_le_bytes()).collect()}
+    #[test]
+    fn local_polish_preserves_every_retained_frame_and_internal_pause(){
+        let rate=48000u32;let lead=24_000usize;let speech=9_600usize;let pause=12_000usize;let tail=33_600usize;
+        let mut input=vec![0i16;lead];input.extend((0..speech).map(|i|if i%2==0{6000}else{-6000}));
+        input.extend(vec![0;pause]);input.extend((0..speech).map(|i|if i%2==0{21000}else{-21000}));
+        input.extend(vec![0;tail]);let raw=pcm_bytes(&input);
+        let p=Pcm{rate,channels:1,data:&raw,samples:input.len() as u64};
+        let (polished,m)=polish_pcm(&p).unwrap();
+        assert_eq!(m.leading_silence_removed,lead as u64-rate as u64*60/1000);
+        assert_eq!(m.trailing_silence_removed,tail as u64-rate as u64*100/1000);
+        assert_eq!(m.input_samples,p.samples);
+        let l=m.leading_silence_removed as usize;let r=input.len()-m.trailing_silence_removed as usize;
+        let kept=&input[l..r];let values=polished.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])).collect::<Vec<_>>();
+        assert_eq!(values.len(),kept.len());
+        let gain=10f64.powf(m.gain_cdb as f64/2000.);
+        for (&old,&new) in kept.iter().zip(&values){assert!((new as f64-old as f64*gain).abs()<20.);}
+        let internal=lead+speech-l;assert!(values[internal..internal+pause].iter().all(|&x|x==0));
+        assert!(m.sample_peak_after_cdbfs<=-199);
+        let (wav,frames,prov)=prepare_voiceover(&p,30,VoiceEngine::Piper).unwrap();
+        assert!(prov.valid_processing());assert_eq!(prov.original_samples,values.len() as u64);
+        assert_eq!(prov.padded_samples,frames as u64*1600);
+        let parsed=parse_wav(&wav).unwrap();assert_eq!(parsed.data[..polished.len()],polished);
+        assert!(parsed.data[polished.len()..].iter().all(|&x|x==0));
+        let mut invalid=prov.clone();invalid.processing.as_mut().unwrap().input_samples+=1;assert!(!invalid.valid_processing());
+    }
+    #[test]
+    fn quiet_gain_is_bounded_and_full_scale_peak_is_attenuated(){
+        let rate=8000u32;
+        for (amplitude,quiet) in [(1000i16,true),(32767i16,false)]{
+            let raw=pcm_bytes(&(0..8000).map(|i|if i%2==0{amplitude}else{-amplitude}).collect::<Vec<_>>());
+            let p=Pcm{rate,channels:1,data:&raw,samples:8000};
+            let (data,m)=polish_pcm(&p).unwrap();
+            assert_eq!((m.leading_silence_removed,m.trailing_silence_removed),(0,0));
+            assert_eq!(data.len(),raw.len());assert!(m.sample_peak_after_cdbfs<=-199);
+            if quiet{assert_eq!(m.gain_cdb,602);assert!(m.active_rms_after_cdbfs>m.active_rms_before_cdbfs);}
+            else{assert!(m.gain_cdb<0);assert!((m.active_rms_after_cdbfs+1800).abs()<2);}
+        }
+        // Silence-only, malformed short, and cloud/legacy PCM are never
+        // normalized through this path.
+        let raw=vec![0;16000];let silent=Pcm{rate,channels:1,data:&raw,samples:8000};
+        assert!(polish_pcm(&silent).is_err());
+        let raw=pcm_bytes(&vec![10i16;200]);let short=Pcm{rate,channels:1,data:&raw,samples:200};
+        assert!(polish_pcm(&short).is_err());
+        let wav=synthetic(22051);let p=parse_wav(&wav).unwrap();
+        let (unchanged,_,cloud)=prepare_voiceover(&p,30,VoiceEngine::Elevenlabs).unwrap();
+        assert_eq!(unchanged,wav);assert!(cloud.processing.is_none()&&cloud.valid_processing());
+        let value=serde_json::to_value(&cloud).unwrap();assert!(value.get("processing").is_none());
+        assert_eq!(serde_json::from_value::<Provenance>(value).unwrap(),cloud);
+    }
+    #[test]
+    fn stereo_trim_requires_both_channels_silent_and_caps_edges(){
+        let rate=8000;let mut samples=vec![0i16;rate as usize*2*2];
+        // A quiet but non-silent right-channel onset must be retained, even
+        // while the left channel and remainder of the lead are zero.
+        samples.extend([0,3]);samples.extend((0..rate).flat_map(|i|[0,if i%2==0{12000}else{-12000}]));
+        samples.extend(vec![0;rate as usize*2*2]);
+        let raw=pcm_bytes(&samples);let p=Pcm{rate,channels:2,data:&raw,samples:(samples.len()/2) as u64};
+        let (out,m)=polish_pcm(&p).unwrap();
+        assert_eq!(m.leading_silence_removed,rate as u64);assert_eq!(m.trailing_silence_removed,rate as u64);
+        assert_eq!(out.len(),raw.len()-2*rate as usize*4);
+    }
+    /// Optional actual installed Piper fixture. Only original synthetic
+    /// test text; no user data, downloaded music, or provider calls.
+    #[tokio::test]
+    async fn actual_local_piper_polish_when_configured(){
+        if !available(){println!("Skipping actual Piper fixture: no local configuration");return;}
+        let root=std::env::temp_dir().join(format!("eg-piper-polish-{}",Uuid::new_v4().simple()));
+        struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+        fs::create_dir(&root).unwrap();let _cleanup=Cleanup(root.clone());let scratch=Scratch::create(&root).unwrap();
+        let (_tx,rx)=watch::channel(false);
+        for (i,text) in ["A clear local fact.","The second observation has a longer sentence. Its pause should stay intact.","Why does this matter? Compare the figures carefully."].iter().enumerate(){
+            let wav=synthesis(configured().unwrap(),&scratch.0,text,rx.clone(),SYNTH_TIMEOUT).await.unwrap();
+            let raw=parse_wav(&wav).unwrap();let (polished,frames,prov)=prepare_voiceover(&raw,30,VoiceEngine::Piper).unwrap();
+            let m=prov.processing.as_ref().unwrap();
+            assert_eq!(m.input_samples,raw.samples);assert!(prov.valid_processing());
+            assert!(m.sample_peak_after_cdbfs<=-199);assert!(m.gain_cdb<=603);
+            assert_eq!(prov.original_samples+m.leading_silence_removed+m.trailing_silence_removed,raw.samples);
+            let pcm=parse_wav(&polished).unwrap();assert_eq!(pcm.samples,prov.padded_samples);
+            assert!((frames as f64/30.-pcm.samples as f64/pcm.rate as f64).abs()<1./pcm.rate as f64+1e-9);
+            println!("Piper cue {}: peak {:.2} -> {:.2} dBFS; active RMS {:.2} -> {:.2} dBFS; trim lead={} tail={} samples; gain {:.2}dB",i+1,m.sample_peak_before_cdbfs as f64/100.,m.sample_peak_after_cdbfs as f64/100.,m.active_rms_before_cdbfs as f64/100.,m.active_rms_after_cdbfs as f64/100.,m.leading_silence_removed,m.trailing_silence_removed,m.gain_cdb as f64/100.);
+            if let Some(out)=std::env::var_os("EG_SPEECH_POLISH_EVIDENCE_DIR"){
+                let out=PathBuf::from(out);fs::create_dir_all(&out).unwrap();fs::write(out.join(format!("raw-{}.wav",i+1)),&wav).unwrap();fs::write(out.join(format!("polished-{}.wav",i+1)),&polished).unwrap();
+                fs::write(out.join(format!("report-{}.json",i+1)),serde_json::to_vec_pretty(m).unwrap()).unwrap();
+            }
+        }
     }
     #[test]
     fn exact_input_and_scope() {

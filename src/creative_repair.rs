@@ -248,8 +248,9 @@ pub async fn preview(
     let i = a.inner.lock().await;
     check(&a, &i, &headers, &r.project_id, r.revision)?;
     let preview = propose(&i.p);
+    let motion = crate::auto_polish::propose(&i.p);
     Ok(Json(
-        json!({"project_id":i.active_id,"revision":i.p.revision,"review":preview}),
+        json!({"project_id":i.active_id,"revision":i.p.revision,"review":preview,"motion_review":motion}),
     ))
 }
 pub async fn apply(
@@ -322,6 +323,51 @@ pub async fn apply(
     Ok(Json(
         json!({"project_id":i.active_id,"revision":i.p.revision,"clip_id":r.clip_id,"before":suggestion.before,"after":after}),
     ))
+}
+/// One explicitly approved native animation batch. No arbitrary clip
+/// updates or client-computed metrics are trusted.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MotionApplyRequest {
+    project_id: String,
+    revision: u64,
+    authorized: bool,
+    plan: crate::auto_polish::MotionPlan,
+}
+pub async fn apply_motion(
+    State(a): State<App>,
+    headers: HeaderMap,
+    Json(r): Json<MotionApplyRequest>,
+) -> Api<Value> {
+    let mut i = a.inner.lock().await;
+    check(&a, &i, &headers, &r.project_id, r.revision)?;
+    if !r.authorized {
+        return Err(err("Approve the additional center crop before applying photo motion"));
+    }
+    let mut next = crate::auto_polish::apply(&i.p, &r.plan).map_err(err)?;
+    next.revision = i.p.revision.checked_add(1).ok_or_else(|| err("Project revision exhausted"))?;
+    next.validate().map_err(err)?;
+    let targets = r.plan.targets.iter().map(|t|
+        next.clips.iter().find(|c| c.id==t.clip_id).cloned().ok_or("Missing validated motion target")
+    ).collect::<Result<Vec<_>,_>>().map_err(err)?;
+    // Persist before any public committed event. One revision/history entry
+    // for all actual changed clips; Undo restores the byte-equivalent snapshot.
+    let mut history = i.history.clone();
+    history.push(i.p.clone());
+    crate::projects::bound(&mut history);
+    crate::save_current(&a.root, &i, &next, &history, &[]).map_err(err)?;
+    i.history = history;
+    i.redo.clear();
+    i.p = next;
+    for c in &targets {
+        event(&mut i, "Motion", "committed", "Added user-approved editable 100–106% center push to a static cinema photo", Some(c));
+    }
+    event(&mut i, "Motion", "done", "Approved photo motion batch committed; one Undo restores the original", None);
+    event(&mut i, "QA", "done", &format!(
+        "Longest scheduled unanimated base still {:.1}s → {:.1}s; scheduled motion, not a perceived-quality score",
+        r.plan.before_longest_static_seconds,r.plan.after_longest_static_seconds), None);
+    Ok(Json(json!({"project_id":i.active_id,"revision":i.p.revision,
+        "clip_id":r.plan.targets.first().map(|t|&t.clip_id),"motion_plan":r.plan})))
 }
 pub async fn module() -> impl IntoResponse {
     (

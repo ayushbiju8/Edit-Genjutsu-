@@ -117,3 +117,41 @@ or restrained real-frame transitions based on broad pace. An optional
 raw audio derivative is source-aligned; reference sound is never used.
 The validated native timeline commits atomically with one Undo. Existing
 Highlights and other themes clear reference metadata when reset.
+
+## v0.22 — editorial quality and preview reliability
+
+The existing Improve Edit dialog can propose bounded native scale keys for
+long, untouched cover-fit cinema stills. The plan is rederived on the
+exact active revision, requires explicit approval of the modest additional
+crop, and preserves the source, audio, text, timing and other properties.
+One atomic save provides one undo. It never modifies protected factual,
+sports, or Reference Edit compositions.
+
+Local generated Piper speech is prepared with conservative near-digital
+edge trimming and bounded static gain toward an active-speech RMS target,
+with sample-peak headroom and auditable retained sample counts. Existing
+imported audio, ElevenLabs audio and the user's mix remain unchanged.
+A separate advisory audit decodes the final AAC output to measure sample
+peak and near-silent windows, distinguishing intentionally absent audio
+from unexpected silence. Neither measurement is a loudness or aesthetic
+rating, nor a guarantee against true-peak overshoot on arbitrary content.
+
+Factual explainers now use multiple original editorial layouts with exact
+structured values and preserved photo apertures. The revised native duration
+budget prioritizes actual factual beats over a long introduction. Preview
+composes into a reusable private Canvas and publishes a completed frame
+atomically; cold loads, stopped scrubs and unavailable local sources show
+explicit status instead of blank or misleading placeholder imagery. Strict
+export continues to use the same validated composition and original sources.
+For original video, the native start-export step now preflights bounded local
+packet presentation timestamps from the exact source snapshot. A separate
+strict browser cache confirms the expected source PTS through actual
+video-frame presentation callbacks, then waits for compositor publication.
+A proven same-source interval may be reused for low-FPS/VFR footage; missing
+or ambiguous evidence stops export instead of silently using a previous
+frame. Supported original timing formats are MP4/MOV/WebM/MKV with bounded,
+unambiguous timestamps, container origin within ±2 ms of zero, and
+browser-compatible video decoding. Other origins stop in preflight with
+explicit guidance to prepare a zero-based original rather than silently
+shift the edit timeline. A video stream beginning later inside a zero-based
+container is supported when presentation timestamps match.

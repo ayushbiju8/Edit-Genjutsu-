@@ -3,7 +3,7 @@ use crate::model::Asset;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap,HashMap,HashSet},
     fs,
     path::{Path, PathBuf},
     process::Stdio,
@@ -14,6 +14,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::{
+    io::AsyncReadExt,
     process::Command,
     sync::{Mutex, watch},
     time::timeout,
@@ -87,6 +88,105 @@ pub fn video_duration(probe: &Value) -> Result<f64, String> {
         .ok_or("Video duration is unavailable")?;
     Ok(duration)
 }
+// Strict export needs the actual source presentation interval. A nominal
+// output FPS or a seeked event alone cannot distinguish VFR repeats from
+// a stale compositor frame. Packet PTS are read locally (no pixel decode).
+const MAX_TIMING_BYTES:usize=12*1024*1024;
+const MAX_TIMING_FRAMES:usize=120_000;
+const MAX_TIMING_ASSETS:usize=16;
+#[derive(Clone,Debug,Serialize)]
+pub struct VideoTiming {
+    /// Seconds relative to the container presentation origin, in strictly
+    /// increasing display order (packet decode order may contain B frames).
+    pub pts:Vec<f64>,
+    pub origin:f64,
+}
+fn parse_video_timing(data:&Value)->Result<VideoTiming,String>{
+    let stream=data["streams"].as_array().and_then(|a|a.first()).ok_or("Original video timing stream is unavailable")?;
+    let packets=data["packets"].as_array().ok_or("Original video has no presentation timestamps")?;
+    if packets.is_empty()||packets.len()>MAX_TIMING_FRAMES{return Err("Original video timing exceeds the bounded frame index".into());}
+    // ffprobe applies the container's edit lists. The earliest container
+    // presentation time normalizes MP4/WebM packet timestamps to media
+    // time. A browser must subsequently confirm these PTS on every seek.
+    let origin=numeric(&data["format"]["start_time"]).or_else(||numeric(&stream["start_time"])).unwrap_or(0.);
+    // Chromium can retain a nonzero container start as absolute mediaTime
+    // while exposing a duration that omits the leading offset. Translating
+    // an existing source trim by that origin could overrun its seekable end.
+    // Zero-based container timelines (including a later video stream when
+    // audio starts at zero) were verified; refuse ambiguous nonzero origins
+    // before an encoder job rather than presenting the wrong raw frame.
+    if origin.abs()>0.002{return Err("Original video has a nonzero container presentation origin; re-encode with zero-based timestamps before strict export".into());}
+    let mut pts=Vec::with_capacity(packets.len());
+    for packet in packets {
+        // Discard-marked pre-roll is not displayed (e.g. MP4 edit-list
+        // decoder warmup). Never infer a missing presentation timestamp.
+        if packet["flags"].as_str().is_some_and(|s|s.contains('D')){continue;}
+        let p=numeric(&packet["pts_time"]).ok_or("Original video contains a frame without presentation timing")?-origin;
+        if !p.is_finite()||p< -0.002||p>86_400.{return Err("Original video has ambiguous presentation timestamps; re-encode to a supported MP4/WebM".into());}
+        pts.push(p.max(0.));
+    }
+    pts.sort_by(f64::total_cmp);
+    if pts.is_empty()||pts.windows(2).any(|w|w[1]-w[0]<0.000_5){return Err("Original video has duplicate or ambiguous presentation timestamps; re-encode to a supported MP4/WebM".into());}
+    Ok(VideoTiming{pts,origin})
+}
+async fn probe_video_timing(root:&Path,asset:&Asset)->Result<VideoTiming,String>{
+    let path=source_path(root,asset)?;
+    let dir=root.join("media");
+    if !fs::symlink_metadata(&dir).is_ok_and(|m|m.file_type().is_dir())
+        ||!fs::symlink_metadata(&path).is_ok_and(|m|m.file_type().is_file()){
+        return Err("Original video is not a regular local source".into());
+    }
+    let path=path.canonicalize().map_err(|_|"Original video is unavailable")?;
+    if path.parent()!=Some(dir.canonicalize().map_err(|_|"Original media directory unavailable")?.as_path()){
+        return Err("Original video leaves its private workspace".into());
+    }
+    let ext=path.extension().and_then(|s|s.to_str()).unwrap_or("");
+    let before=fs::metadata(&path).map_err(|_|"Original video unavailable")?;
+    if before.len()==0{return Err("Original video is empty".into());}
+    let mut cmd=Command::new("ffprobe");
+    cmd.args(["-v","error","-protocol_whitelist","file","-select_streams","V:0"]);
+    // Force the actual supported local container; do not allow a playlist
+    // disguised as a video filename or external MOV data references.
+    match ext {
+        "mp4"|"mov" => {cmd.args(["-f","mov","-enable_drefs","0","-use_absolute_path","0"]);},
+        "webm"|"mkv" => {cmd.args(["-f","matroska"]);},
+        _=>return Err("Strict video export supports original MP4/MOV/WebM/MKV timing".into()),
+    }
+    cmd.args(["-show_entries","packet=pts_time,flags:stream=start_time:format=start_time","-of","json"])
+        .arg(&path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    let mut child=cmd.spawn().map_err(|_|"Could not start FFprobe for strict video timing")?;
+    let stdout=child.stdout.take().ok_or("Could not read original video timing")?;
+    let task=async {
+        let mut bytes=Vec::new();
+        stdout.take((MAX_TIMING_BYTES+1)as u64).read_to_end(&mut bytes).await.map_err(|_|"Could not read original video timing")?;
+        if bytes.len()>MAX_TIMING_BYTES{return Err("Original video timing index is too large; trim the source first".to_owned());}
+        let status=child.wait().await.map_err(|_|"Original video timing probe failed")?;
+        if !status.success(){return Err("Original video timing could not be verified; use a compatible local MP4/WebM".into());}
+        let data:Value=serde_json::from_slice(&bytes).map_err(|_|"Original video returned invalid timing metadata")?;
+        parse_video_timing(&data)
+    };
+    let timing=timeout(Duration::from_secs(20),task).await.map_err(|_|"Original video timing probe exceeded its 20-second limit")??;
+    let after=fs::metadata(&path).map_err(|_|"Original video changed during timing inspection")?;
+    if before.len()!=after.len()||before.modified().ok()!=after.modified().ok(){
+        return Err("Original video changed during timing inspection; reimport it".into());
+    }
+    Ok(timing)
+}
+/// Only videos actually used by the exact native export snapshot are read.
+pub async fn export_video_timing(root:&Path,p:&crate::model::Project)->Result<BTreeMap<String,VideoTiming>,String>{
+    let used=p.clips.iter().filter(|c|c.track=="Media"&&!c.asset_id.is_empty()).map(|c|c.asset_id.as_str()).collect::<HashSet<_>>();
+    let videos=p.assets.iter().filter(|a|a.kind=="video"&&used.contains(a.id.as_str())).collect::<Vec<_>>();
+    if videos.len()>MAX_TIMING_ASSETS{return Err("An export supports up to 16 original video timing indexes; split the project".into());}
+    let mut out=BTreeMap::new();let mut count=0usize;
+    for a in videos{
+        let timing=probe_video_timing(root,a).await?;
+        count=count.saturating_add(timing.pts.len());
+        if count>MAX_TIMING_FRAMES{return Err("Combined original video timing index exceeds the bounded export size; trim the source videos".into());}
+        out.insert(a.id.clone(),timing);
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Status {
     pub id: String,
@@ -370,6 +470,23 @@ mod tests {
             video_duration(&json!({"format":{"duration":"5"},"streams":[{"codec_type":"audio"}]}))
                 .is_err()
         );
+    }
+    #[test]
+    fn strict_timing_sorts_b_frames_normalizes_and_rejects_ambiguous_pts(){
+        let p=json!({"format":{"start_time":"0"},"streams":[{"start_time":"0.4"}],"packets":[
+            {"pts_time":"0.466667","flags":"___"},
+            {"pts_time":"-0.033333","flags":"__D"},
+            {"pts_time":"0.4","flags":"K__"},
+            {"pts_time":"0.433333","flags":"___"}]});
+        let t=parse_video_timing(&p).unwrap();
+        assert_eq!(t.origin,0.);assert_eq!(t.pts.len(),3);
+        assert!((t.pts[1]-0.433333).abs()<1e-9);
+        for invalid in [
+            json!({"format":{"start_time":"0"},"streams":[{}],"packets":[{"pts_time":"0"},{"pts_time":"0"}]}),
+            json!({"format":{"start_time":"0"},"streams":[{}],"packets":[{"flags":"___"}]}),
+            json!({"format":{"start_time":"1"},"streams":[{}],"packets":[{"pts_time":"1","flags":"___"}]}),
+            json!({"format":{"start_time":"0"},"streams":[{}],"packets":[{"pts_time":"-0.1","flags":"___"}]}),
+        ] {assert!(parse_video_timing(&invalid).is_err());}
     }
     #[test]
     fn proxy_path_is_bounded() {

@@ -254,3 +254,14 @@
 .reference-edit #referenceReady{color:#e8c9ff;font-weight:650}
 .reference-edit dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 7px;margin:0;padding:6px;background:#171124;border-radius:4px}
 .reference-edit dt{font-weight:650;color:#d9bbff}.reference-edit dd{margin:0;overflow-wrap:anywhere;color:#e5daef}
+#repairMotionSection{padding:12px 0;border-top:1px solid #5a4477;margin-top:8px}
+#repairMotionSection h3{font-size:14px;margin:0 0 5px;color:#e6d7fa}
+.repair-motion-targets{font-size:11px;color:#c9bce1;padding-left:18px;overflow-wrap:anywhere}
+.repair-motion-consent{display:flex;align-items:flex-start;gap:7px;font-size:11px;line-height:1.45;margin:8px 0;color:#e7dbfa}
+.repair-motion-consent input{flex:none;margin:2px 0}
+
+/* The pending local source frame is not the current playhead image. Keep a
+   completed previous frame visible and labelled; cold revisions are covered. */
+#previewNotice{position:absolute;z-index:5;left:8px;right:8px;bottom:8px;border:1px solid #80679d;border-radius:6px;padding:7px 9px;background:#1d1336f2;color:#f4ecff;font-size:11px;line-height:1.35;text-align:center;pointer-events:none;overflow-wrap:anywhere}
+#previewNotice.cover{inset:0;display:grid;place-content:center;border:0;border-radius:7px;background:#171025;color:#e9d9ff;padding:20px}
+#previewFrame[data-preview-state="error"] #previewNotice{border-color:#ff79b9;color:#ffe0ef}

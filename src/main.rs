@@ -1,6 +1,7 @@
 mod audio;
 mod creative_qa;
 mod creative_repair;
+mod auto_polish;
 mod diagram;
 mod effects;
 mod efhub_research;
@@ -108,6 +109,8 @@ struct Export {
     height: u32,
     expected: u32,
     creative: creative_qa::CreativeReport,
+    scheduled_audible_audio: bool,
+    duration_seconds: f64,
     status: String,
     encoder: Arc<Mutex<Encoder>>,
     cancel: watch::Sender<bool>,
@@ -2733,8 +2736,9 @@ fn spawn_encoder(
     })
 }
 
-async fn start_export(State(a): State<App>, Json(x): Json<StartExport>) -> Api<Value> {
-    let mut i = a.inner.lock().await;
+async fn start_export(State(a): State<App>, headers:HeaderMap, Json(x): Json<StartExport>) -> Api<Value> {
+    let i = a.inner.lock().await;
+    require_context(&i,&headers)?;
     if a.proxies.is_busy() || a.visual_inspector.is_busy() {
         return Err(conflict(
             "Finish or cancel video proxy / visual inspection before exporting",
@@ -2754,6 +2758,22 @@ async fn start_export(State(a): State<App>, Json(x): Json<StartExport>) -> Api<V
     let (width, height) = i.p.export_dimensions(&x.quality).ok_or_else(|| err("Unknown quality"))?;
     let expected = (i.p.duration * i.p.fps as f64).round() as u32;
     let p = i.p.clone();
+    let project_id=i.active_id.clone();
+    // Original-only presentation indexes are bounded local metadata. Reserve
+    // the media operation while probing outside the editor state lock, then
+    // recheck the exact snapshot before starting the encoder.
+    a.uploads.fetch_add(1,Ordering::SeqCst);
+    let timing_guard=UploadGuard(a.uploads.clone());
+    drop(i);
+    let video_timing=tokio::time::timeout(Duration::from_secs(45),proxy::export_video_timing(&a.root,&p)).await
+        .map_err(|_|err("Original video timing inspection exceeded 45 seconds"))?.map_err(err)?;
+    let mut i=a.inner.lock().await;
+    require_context(&i,&headers)?;
+    if i.active_id!=project_id||i.p!=p||i.running||a.uploads.load(Ordering::SeqCst)!=1||a.proxies.is_busy()||a.visual_inspector.is_busy()
+        ||i.exports.values().any(|x|["frames","encoding","cancelling"].contains(&x.status.as_str())){
+        return Err(conflict("Project changed during original video timing inspection; export again"));
+    }
+    drop(timing_guard);
     let dir = a.root.join("frames").join(&id);
     std::fs::create_dir_all(&dir).map_err(err)?;
     let encoder = match spawn_encoder(&a.root, &dir.join("render.mp4"), &p, width, height) {
@@ -2773,6 +2793,8 @@ async fn start_export(State(a): State<App>, Json(x): Json<StartExport>) -> Api<V
             height,
             expected,
             creative: creative_qa::assess(&p),
+            scheduled_audible_audio:p.clips.iter().any(|c| ["Voice","Music","SFX"].contains(&c.track.as_str()) && !c.asset_id.is_empty() && c.volume>0. && p.assets.iter().any(|a|a.id==c.asset_id&&a.kind=="audio")),
+            duration_seconds:p.duration,
             status: "frames".into(),
             encoder: Arc::new(Mutex::new(encoder)),
             cancel,
@@ -2791,7 +2813,7 @@ async fn start_export(State(a): State<App>, Json(x): Json<StartExport>) -> Api<V
         reap_abandoned_export(watch_app, watch_id).await;
     });
     Ok(Json(
-        json!({"id":id,"project":p,"width":width,"height":height,"frames":expected}),
+        json!({"id":id,"project":p,"width":width,"height":height,"frames":expected,"video_timing":video_timing}),
     ))
 }
 // A browser tab may disappear without sending abort. Never leave a stalled
@@ -2973,6 +2995,12 @@ async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
     if matches!(audit, Some(quality::VideoAudit::DecodeError)) {
         verified = false;
     }
+    let audio_audit=if verified && !*rx.borrow(){
+      tokio::select! {
+        _ = cancelled(&mut rx) => None,
+        result=quality::inspect_audio(&tmp,exp.scheduled_audible_audio,exp.duration_seconds)=>Some(result),
+      }
+    }else{None};
     let mut i = a.inner.lock().await;
     let job = i
         .exports
@@ -3049,8 +3077,13 @@ async fn finish(State(a): State<App>, Path(id): Path<String>) -> Api<Value> {
             event(&mut i,"QA","done",&format!("Decoded advisory: {advisory}"),None);
         }
     }
+    let audio_advisories=audio_audit.as_ref().map(|r|r.advisories()).unwrap_or_default();
+    if let Some(report)=&audio_audit {
+      event(&mut i,"QA","done",&report.summary(),None);
+      for advisory in &audio_advisories {event(&mut i,"QA","done",&format!("Audio advisory: {advisory}"),None);}
+    }
     Ok(Json(
-        json!({"url":format!("/exports/{id}.mp4"),"frames":exp.expected,"width":exp.width,"height":exp.height,"quality":audit,"creative_review":exp.creative,"decoded_advisories":decoded_advisories,"credits_url":credits_created.then(||format!("/exports/{id}.credits.txt"))}),
+        json!({"audio_quality":audio_audit,"audio_advisories":audio_advisories,"url":format!("/exports/{id}.mp4"),"frames":exp.expected,"width":exp.width,"height":exp.height,"quality":audit,"creative_review":exp.creative,"decoded_advisories":decoded_advisories,"credits_url":credits_created.then(||format!("/exports/{id}.credits.txt"))}),
     ))
 }
 async fn video_proxy_status(State(a): State<App>) -> Api<Value> {
@@ -3348,6 +3381,7 @@ async fn main() {
         .route("/creative-repair.mjs", get(creative_repair::module))
         .route("/api/creative-repair/preview", post(creative_repair::preview))
         .route("/api/creative-repair/apply", post(creative_repair::apply))
+        .route("/api/creative-repair/apply-motion", post(creative_repair::apply_motion))
         .route("/motion.mjs", get(motion_module))
         .route("/effects.mjs", get(effects_module))
         .route("/graphics.mjs", get(graphics_module))
