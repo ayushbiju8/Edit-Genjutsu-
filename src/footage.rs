@@ -558,7 +558,7 @@ pub async fn analyze_with_style(root:&Path,asset:&Asset,fps:u32,requested_frames
 /// Counts compare against the unchanged native cadence result; these are
 /// measured proximity hints, not beat detection or a guarantee of musicality.
 #[derive(Clone,Debug,Default,PartialEq)]
-pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32,pub diversity_replaced:usize,pub subject_first_applied:bool,pub subject_before:f64,pub subject_after:f64,pub detector:Option<crate::detection::Observations>,pub detector_class:Option<crate::detection::SubjectClass>,pub detector_applied:bool,pub detector_before:f64,pub detector_after:f64,pub detector_dense:Option<crate::detection::Observations>,pub dense_opener_refined:bool,pub detector_error:Option<&'static str>,pub detector_dense_error:Option<&'static str>,pub source_cut_bands:usize,pub source_cut_safe:bool,pub source_cut_warning:bool}
+pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32,pub diversity_replaced:usize,pub subject_first_applied:bool,pub subject_before:f64,pub subject_after:f64,pub detector:Option<crate::detection::Observations>,pub detector_class:Option<crate::detection::SubjectClass>,pub detector_applied:bool,pub detector_before:f64,pub detector_after:f64,pub detector_dense:Option<crate::detection::Observations>,pub dense_opener_refined:bool,pub detector_error:Option<&'static str>,pub detector_dense_error:Option<&'static str>,pub source_cut_bands:usize,pub source_cut_safe:bool,pub source_cut_warning:bool,pub verified_framing:Vec<Option<crate::subject_track::VerifiedShot>>,pub dense_replaced:usize,pub dense_retry_samples:usize}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct CadenceFidelityReport{
     pub preferred_shots:usize,pub canonical_shots:usize,pub selected_shots:usize,
@@ -735,7 +735,7 @@ fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
     };
     if baseline.len()<2{return (baseline,RhythmReport::default());}
     let before=rhythm_matches(&baseline,bonuses);
-    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0,diversity_replaced:0,subject_first_applied:false,subject_before:0.,subject_after:0.,detector:None,detector_class:None,detector_applied:false,detector_before:0.,detector_after:0.,detector_dense:None,dense_opener_refined:false,detector_error:None,detector_dense_error:None,source_cut_bands:0,source_cut_safe:false,source_cut_warning:false};
+    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0,diversity_replaced:0,subject_first_applied:false,subject_before:0.,subject_after:0.,detector:None,detector_class:None,detector_applied:false,detector_before:0.,detector_after:0.,detector_dense:None,dense_opener_refined:false,detector_error:None,detector_dense_error:None,source_cut_bands:0,source_cut_safe:false,source_cut_warning:false,verified_framing:vec![],dense_replaced:0,dense_retry_samples:0};
     // The canonical cadence may merge touching nominal windows. Searching
     // those nominal lengths could unmerge them, only to fail the real-shot
     // guard. Reoptimize the real canonical lengths, with no touching starts,
@@ -1047,6 +1047,44 @@ fn diversify_windows(pixels:&[u8],values:&[f64],quality:&[f64],motion:&[crate::s
         (shots,changed)
     }
 }
+// Retry only unverified selected windows, with immutable shot durations and
+// chronological gaps. No dense alternate is adopted on coarse scores alone.
+fn dense_retry_pool(shots:&[Shot],verified:&[Option<crate::subject_track::VerifiedShot>],raw:&[f64],ranked:&[f64],support:&[f64],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cuts:&[(u32,u32)],source:u32,target:u32,fps:u32)->Vec<(usize,Shot)>{
+    if shots.len()!=verified.len()||shots.is_empty()||raw.len()!=ranked.len(){return vec![]}
+    let mut candidates=Vec::<(usize,Shot)>::new();let gap=(fps/2).max(1);let mut budget=0u32;
+    let indexes=std::iter::once(0).chain(std::iter::once(shots.len()-1)).chain(1..shots.len().saturating_sub(1));
+    for i in indexes{
+        if verified[i].is_some()||candidates.iter().any(|(j,_)|*j==i)||candidates.len()>=8{continue;}
+        let old=&shots[i];let lo=if i==0{0}else{shots[i-1].source_in_frames+shots[i-1].frames+gap};
+        let hi=if i+1==shots.len(){source.checked_sub(old.frames)}else{shots[i+1].source_in_frames.checked_sub(old.frames+gap)};
+        let Some(hi)=hi else{continue;};if hi<lo{continue;}
+        let step=(fps/4).max((hi-lo)/80).max(1);
+        let mut options=Vec::new();
+        for start in (lo..=hi).step_by(step as usize).chain(std::iter::once(hi)){
+            if start.abs_diff(old.source_in_frames)<old.frames/2||!source_window_clear(cuts,start,old.frames)||positive_fraction(support,source,start,old.frames)<0.65{continue;}
+            let shot=Shot{source_in_frames:start,frames:old.frames,score:window_score(raw,source,start,old.frames)};
+            if shot.score<0.22{continue;}
+            let mut trial=shots.to_vec();trial[i]=shot.clone();
+            if quality_rejection_with_tolerance(shots,&trial,quality,motion,&[],source,target,0.06).is_some(){continue;}
+            let metric=0.60*window_score(support,source,start,old.frames)+0.25*window_score(ranked,source,start,old.frames)+0.15*shot.score;
+            options.push((metric,shot));
+        }
+        options.sort_by(|a,b|b.0.total_cmp(&a.0).then(a.1.source_in_frames.cmp(&b.1.source_in_frames)));
+        let mut placed=0;
+        for (_,shot) in options{
+            if placed>=2||candidates.len()>=8||budget+shot.frames>fps*24{break;}
+            if candidates.iter().any(|(j,q)|*j==i&&q.source_in_frames.abs_diff(shot.source_in_frames)<shot.frames){continue;}
+            budget+=shot.frames;placed+=1;candidates.push((i,shot));
+        }
+    }
+    candidates
+}
+fn merged_retry_ranges(pool:&[(usize,Shot)],fps:u32)->Vec<(f64,f64)>{
+    let mut intervals=pool.iter().map(|(_,s)|(s.source_in_frames,s.source_in_frames+s.frames)).collect::<Vec<_>>();intervals.sort_unstable();
+    let mut merged:Vec<(u32,u32)>=vec![];
+    for (a,b) in intervals{if let Some(last)=merged.last_mut().filter(|x|a<=x.1){last.1=last.1.max(b);}else{merged.push((a,b));}}
+    merged.into_iter().map(|(a,b)|(a as f64/fps as f64,b as f64/fps as f64)).collect()
+}
 async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:Option<&str>,cancel:&AtomicBool,cadence:Option<ReferenceCadence>,rhythm_strength:f64,detector_aspect:Option<f64>)->Result<(FootagePlan,crate::semantic::Report,RhythmReport),String>{
     stopped(cancel)?;
     if ![24,25,30].contains(&fps)||requested_frames==0||requested_frames>120*fps{
@@ -1161,6 +1199,37 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
                                 Ok(dense) if (dense.aspect()/display_aspect-1.).abs()<0.025=>{
                                     rhythm_report.dense_opener_refined=refine_detected_opening(&mut shots,&dense,aspect,&original_values,&quality,&motion,source_frames,target,fps,earliest,&cuts);
                                     rhythm_report.detector_after=average_cue(&shots,&support,source_frames,target);
+                                    // Scoped hard-cut mode only: no overlap handles, no
+                                    // framing opt-out, exact same duration. Dense local
+                                    // box verification does not claim action recognition.
+                                    if cut_requested&&!rhythm_report.source_cut_warning
+                                        &&!brief.is_some_and(crate::reference_motion_disabled)
+                                        &&shots.iter().all(|s|source_window_clear(&cuts,s.source_in_frames,s.frames)){
+                                        let assess=|obs:&crate::detection::Observations,s:&Shot|crate::subject_track::verify_shot(obs,aspect,s.source_in_frames as f64/fps as f64,s.frames as f64/fps as f64,fps,true);
+                                        let mut verified=shots.iter().map(|s|assess(&dense,s)).collect::<Vec<_>>();
+                                        let original=shots.clone();
+                                        let pool=dense_retry_pool(&shots,&verified,&original_values,&values,&support,&quality,&motion,&cuts,source_frames,target,fps);
+                                        let retry_ranges=merged_retry_ranges(&pool,fps);
+                                        if !retry_ranges.is_empty(){
+                                            if let Ok(retry)=crate::detection::infer_ranges(&path.canonicalize().map_err(|_|"Original media unavailable")?,duration,class,&retry_ranges,cancel).await?{
+                                                if (retry.aspect()/display_aspect-1.).abs()<0.025{
+                                                    rhythm_report.dense_retry_samples=retry.frames.len();
+                                                    let mut options=pool.iter().filter_map(|(i,s)|assess(&retry,s).map(|v|(*i,s.clone(),v))).collect::<Vec<_>>();
+                                                    options.sort_by(|a,b|a.0.cmp(&b.0).then((b.2.visible as f64/b.2.total as f64).total_cmp(&(a.2.visible as f64/a.2.total as f64))).then(b.2.mean_score.total_cmp(&a.2.mean_score)));
+                                                    for (i,s,v) in options{
+                                                        if verified[i].is_some(){continue;}
+                                                        let mut trial=shots.clone();trial[i]=s;
+                                                        if trial.windows(2).any(|w|w[0].source_in_frames+w[0].frames+(fps/2).max(1)>w[1].source_in_frames)
+                                                            ||trial.iter().any(|s|!source_window_clear(&cuts,s.source_in_frames,s.frames))
+                                                            ||quality_rejection_with_tolerance(&original,&trial,&quality,&motion,&[],source_frames,target,0.06).is_some(){continue;}
+                                                        shots=trial;verified[i]=Some(v);rhythm_report.dense_replaced+=1;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        rhythm_report.verified_framing=verified;
+                                        rhythm_report.detector_after=average_cue(&shots,&support,source_frames,target);
+                                    }
                                     rhythm_report.detector_dense=Some(dense);
                                 }
                                 Ok(_)=>rhythm_report.detector_dense_error=Some("detector display geometry mismatch"),
@@ -1213,6 +1282,23 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dense_retry_pool_respects_existing_verified_windows_and_budget(){
+        use crate::subject_track::{VerifiedCrop,VerifiedShot};
+        let shots=vec![120,300,480,660].into_iter().map(|i|Shot{source_in_frames:i,frames:60,score:0.9}).collect::<Vec<_>>();
+        let ok=VerifiedShot{crop:VerifiedCrop::Static{x:0.5,y:0.5},total:8,tracked:8,visible:8,minimum:1.,mean_score:0.9};
+        let verified=vec![None,Some(ok.clone()),Some(ok),None];
+        let raw=vec![0.9;60];let motion=vec![crate::shot_quality::MotionMetrics::default();59];let cuts=[(90,92),(845,848)];
+        let pool=dense_retry_pool(&shots,&verified,&raw,&raw,&raw,&raw,&motion,&cuts,900,240,30);
+        assert!(!pool.is_empty()&&pool.len()<=8);
+        assert!(pool.iter().all(|(i,s)|(i==&0||i==&3)&&s.frames==shots[*i].frames&&source_window_clear(&cuts,s.source_in_frames,s.frames)));
+        assert!(pool.iter().all(|(i,s)|if *i==0{s.source_in_frames+s.frames+15<=shots[1].source_in_frames}else{s.source_in_frames>=shots[2].source_in_frames+shots[2].frames+15}));
+        assert!(pool.iter().map(|(_,s)|s.frames).sum::<u32>()<=720);
+        assert_eq!(pool,dense_retry_pool(&shots,&verified,&raw,&raw,&raw,&raw,&motion,&cuts,900,240,30));
+        let merged=merged_retry_ranges(&pool,30);
+        assert!(merged.windows(2).all(|w|w[0].1<w[1].0));
+        assert!(merged.iter().map(|(a,b)|b-a).sum::<f64>()<=24.0001);
+    }
     #[test]
     fn source_discontinuity_metadata_is_bounded_and_windows_do_not_cross(){
         let data=b"frame:0 pts:120 pts_time:4.0\nlavfi.scene_score=0.74\nframe:1 pts:121 pts_time:4.04\nlavfi.scene_score=0.58\nframe:2 pts:240 pts_time:8.0\nlavfi.scene_score=0.8\n";

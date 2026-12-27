@@ -2088,7 +2088,24 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
                 if let Some(obs)=rhythm.detector.as_ref(){
                     let target_aspect=next.width as f64/next.height as f64;
                     let mut tracked=0;
+                    let mut static_verified=0;
                     for c in next.clips.iter_mut().filter(|c|c.track=="Media"&&c.asset_id==raw.id&&c.effects.fit=="cover"&&c.effects.inset.is_none()){
+                        let verified=plan.shots.iter().position(|s|(s.source_in_frames as f64/fps as f64-c.source_in).abs()<1e-6&&(s.frames as f64/fps as f64-c.duration).abs()<1e-6)
+                            .and_then(|i|rhythm.verified_framing.get(i)).and_then(|v|v.as_ref());
+                        if let Some(v)=verified{
+                            c.effects.crop_zoom=None;c.effects.crop_focus_x=None;c.effects.crop_focus_y=None;c.keyframes.retain(|k|!k.property.is_crop());
+                            match &v.crop{
+                                subject_track::VerifiedCrop::Static{x,y}=>{c.effects.crop_focus_x=Some(*x);c.effects.crop_focus_y=Some(*y);static_verified+=1;}
+                                subject_track::VerifiedCrop::Dynamic{points}=>{
+                                    for &(frame,x,y) in points{
+                                        c.keyframes.push(crate::keyframes::Keyframe::new(crate::keyframes::Property::CropFocusX,frame,x,crate::keyframes::LINEAR));
+                                        c.keyframes.push(crate::keyframes::Keyframe::new(crate::keyframes::Property::CropFocusY,frame,y,crate::keyframes::LINEAR));
+                                    }
+                                    tracked+=1;
+                                }
+                            }
+                            continue
+                        }
                         if let Some(points)=rhythm.detector_dense.as_ref().and_then(|dense|subject_track::crop_path(dense,target_aspect,c.source_in,c.duration,fps)).or_else(||subject_track::crop_path(obs,target_aspect,c.source_in,c.duration,fps)){
                             // Dynamic crop is inside the unchanged aperture.
                             // Clear only automatic crop property keys; source
@@ -2103,7 +2120,11 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
                             tracked+=1;
                         }
                     }
-                    if tracked>0{job_event(a,"Motion","editing",&format!("Added editable crop trajectories for {} shots with measured focal-box visibility gain; no identity claim.",tracked)).await;}
+                    if !rhythm.verified_framing.is_empty(){
+                        let verified=rhythm.verified_framing.iter().filter(|v|v.is_some()).count();
+                        job_event(a,"Motion","editing",&format!("Dense focal-box verification: {}/{} cores with one sampled spatial track; {} static apertures, {} rejected-window replacements using {} extra observations. No action or identity claim; remaining cores are unverified.",verified,plan.shots.len(),static_verified,rhythm.dense_replaced,rhythm.dense_retry_samples)).await;
+                    }
+                    if tracked>0{job_event(a,"Motion","editing",&format!("Added editable crop trajectories for {} shots with measured focal-box visibility evidence; no identity claim.",tracked)).await;}
                 }
 
             }

@@ -27,11 +27,11 @@ fn median_interval(o:&Observations)->f64{
 }
 /// Associate nearby, plausible boxes into coherent focal trajectories.
 /// Association means spatial continuity only, not the same identified person.
-pub fn focal_samples(o:&Observations,target_aspect:f64)->Vec<Option<FocalSample>>{
+fn associate_tracks(o:&Observations,target_aspect:f64,dense:bool)->Vec<Track>{
     if !target_aspect.is_finite()||target_aspect<=0.||o.frames.is_empty(){return vec![]}
     let source=o.aspect();let mut tracks:Vec<Track>=Vec::new();
     let interval=median_interval(o);
-    let max_gap=(interval*1.65).clamp(0.15,2.8);
+    let max_gap=if dense{(interval*2.05).clamp(0.18,0.50)}else{(interval*1.65).clamp(0.15,2.8)};
     for f in &o.frames{
         let mut used=vec![false;tracks.len()];
         let mut candidates=f.boxes.iter().filter_map(|b|viable(b,source,target_aspect).map(|s|(b,s))).collect::<Vec<_>>();
@@ -53,6 +53,11 @@ pub fn focal_samples(o:&Observations,target_aspect:f64)->Vec<Option<FocalSample>
             else{tracks.push(Track{samples:vec![s]});used.push(true);}
         }
     }
+    tracks
+}
+pub fn focal_samples(o:&Observations,target_aspect:f64)->Vec<Option<FocalSample>>{
+    if !target_aspect.is_finite()||target_aspect<=0.||o.frames.is_empty(){return vec![]}
+    let tracks=associate_tracks(o,target_aspect,false);
     let mut result=vec![None;o.frames.len()];
     let mut rank=vec![0.;o.frames.len()];
     for t in &tracks{
@@ -97,6 +102,77 @@ fn center_for_box(p:Box2,source:f64,target:f64,prior:(f64,f64))->Option<(f64,f64
         }
     };
     Some((axis(p.l,p.r,w,prior.0)?,axis(p.t,p.b,h,prior.1)?))
+}
+#[derive(Clone,Debug,PartialEq)]
+pub enum VerifiedCrop{Static{x:f64,y:f64},Dynamic{points:Vec<(u32,f64,f64)>}}
+#[derive(Clone,Debug,PartialEq)]
+pub struct VerifiedShot{pub crop:VerifiedCrop,pub total:usize,pub tracked:usize,pub visible:usize,pub minimum:f64,pub mean_score:f64}
+fn aperture(source:f64,target:f64,x:f64,y:f64)->Box2{
+    let w=(target/source).min(1.);let h=(source/target).min(1.);
+    let l=(x-w/2.).clamp(0.,1.-w);let t=(y-h/2.).clamp(0.,1.-h);
+    Box2{l,t,r:l+w,b:t+h}
+}
+fn at_frame(points:&[(u32,f64,f64)],frame:u32)->Option<(f64,f64)>{
+    let a=points.iter().rev().find(|p|p.0<=frame).or(points.first())?;
+    let b=points.iter().find(|p|p.0>=frame).or(points.last())?;
+    let f=if b.0>a.0{(frame-a.0)as f64/(b.0-a.0)as f64}else{0.};
+    Some((a.1+(b.1-a.1)*f,a.2+(b.2-a.2)*f))
+}
+/// One contiguous spatial track, never best-person-per-frame. Missing
+/// observations count against acceptance. This is sampled box visibility,
+/// not action recognition, identity or proof of visibility between samples.
+pub fn verify_shot(o:&Observations,target:f64,source_in:f64,duration:f64,fps:u32,allow_dynamic:bool)->Option<VerifiedShot>{
+    let source=o.aspect();
+    if !source.is_finite()||source<=0.||!target.is_finite()||target<=0.||!source_in.is_finite()||source_in<0.||!duration.is_finite()||duration<0.5||fps==0{return None}
+    let local_frames=o.frames.iter().filter(|f|f.time>=source_in-1e-6&&f.time<source_in+duration).cloned().collect::<Vec<_>>();
+    let total=local_frames.len();if total<4{return None}
+    let local=Observations{model:o.model.clone(),sample_count:total as u32,display_width:o.display_width,display_height:o.display_height,frames:local_frames};
+    let step=median_interval(&local);if step>0.50{return None;}
+    if local.frames.first()?.time-source_in>0.40||source_in+duration-local.frames.last()?.time>0.45{return None}
+    let last_frame=((duration*fps as f64).round()as u32).saturating_sub(1);
+    let tracks=associate_tracks(&local,target,true);
+    let mut best:Option<VerifiedShot>=None;
+    for track in tracks{
+        let s=&track.samples;let n=s.len();if n<4||n*5<total*4{continue;}
+        if s[0].time-source_in>0.40||source_in+duration-s[n-1].time>0.45||s.windows(2).any(|p|p[1].time-p[0].time>(step*2.05).clamp(0.18,0.50)){continue}
+        let h=(source/target).min(1.);
+        if s.iter().filter(|v|v.rect.h()/h>=0.055).count()*5<total*4{continue;}
+        let score=s.iter().map(|v|v.score).sum::<f64>()/total as f64;
+        let assess=|crop:VerifiedCrop|->Option<VerifiedShot>{
+            let mut good=0usize;let mut minimum=1_f64;
+            for v in s{
+                let frame=(((v.time-source_in).max(0.)*fps as f64).round()as u32).min(last_frame);
+                let (x,y)=match &crop{VerifiedCrop::Static{x,y}=>(*x,*y),VerifiedCrop::Dynamic{points}=>at_frame(points,frame)?};
+                let visible=v.rect.visible_in(aperture(source,target,x,y));
+                minimum=minimum.min(visible);good+=usize::from(visible>=0.90&&v.rect.h()/h>=0.055);
+            }
+            if good*5<total*4||minimum<0.70{return None}
+            Some(VerifiedShot{crop,total,tracked:n,visible:good,minimum,mean_score:score})
+        };
+        let med=|mut a:Vec<f64>|{a.sort_by(f64::total_cmp);a[a.len()/2]};
+        let center=VerifiedCrop::Static{x:0.5,y:0.5};
+        let shifted=VerifiedCrop::Static{x:med(s.iter().map(|v|v.rect.center().0).collect()),y:med(s.iter().map(|v|v.rect.center().1).collect())};
+        let mut chosen=assess(center).or_else(||assess(shifted));
+        if chosen.is_none()&&allow_dynamic{
+            let mut points=Vec::<(u32,f64,f64)>::new();let mut prior=s[0].rect.center();let mut valid=true;
+            for (i,v) in s.iter().enumerate(){
+                let Some(c)=center_for_box(v.rect,source,target,prior)else{valid=false;break;};
+                if i>0&&((c.0-prior.0).powi(2)+(c.1-prior.1).powi(2)).sqrt()>0.42*(v.time-s[i-1].time)+0.025{valid=false;break;}
+                let frame=(((v.time-source_in).max(0.)*fps as f64).round()as u32).min(last_frame);
+                if points.last().is_none_or(|p|p.0!=frame){points.push((frame,c.0,c.1));}prior=c;
+            }
+            if valid&&points.len()>=2&&points.len()<=38{
+                let first=points[0];let last=*points.last().unwrap();
+                if first.0>0{points.insert(0,(0,first.1,first.2));}
+                if last.0<last_frame{points.push((last_frame,last.1,last.2));}
+                chosen=assess(VerifiedCrop::Dynamic{points});
+            }
+        }
+        if let Some(a)=chosen{
+            if best.as_ref().is_none_or(|b|a.visible>b.visible||(a.visible==b.visible&&a.mean_score>b.mean_score)){best=Some(a);}
+        }
+    }
+    best
 }
 /// Real source-relative positions for an individual chosen original clip.
 /// Tracks must have at least two confident observations inside the clip;
@@ -156,6 +232,30 @@ pub fn crop_path(o:&Observations,target:f64,source_in:f64,duration:f64,fps:u32)-
  use super::*;use crate::detection::{FrameObservation,ObservationBox};
  fn obs()->Observations{
   Observations{model:"test".into(),sample_count:4,display_width:1920,display_height:1080,frames:(0..4).map(|i|FrameObservation{time:i as f64*0.5,boxes:vec![ObservationBox{class_id:0,label:"person".into(),score:0.75,x1:0.64+i as f64*0.025,y1:0.25,x2:0.74+i as f64*0.025,y2:0.65}]}).collect()}
+ }
+ fn dense_fixture(xs:&[Option<f64>])->Observations{
+   Observations{model:"test".into(),sample_count:xs.len()as u32,display_width:1920,display_height:1080,frames:xs.iter().enumerate().map(|(i,x)|FrameObservation{time:i as f64*0.2,boxes:x.map_or_else(Vec::new,|x|vec![ObservationBox{class_id:0,label:"person".into(),score:0.8,x1:x-0.04,y1:0.30,x2:x+0.04,y2:0.55}])}).collect()}
+ }
+ #[test]fn dense_center_is_verified_static_not_missing(){
+   let o=dense_fixture(&[Some(0.5);10]);let v=verify_shot(&o,9./16.,0.,2.,30,true).unwrap();
+   assert_eq!(v.crop,VerifiedCrop::Static{x:0.5,y:0.5});assert_eq!((v.total,v.tracked,v.visible),(10,10,10));
+   let o=dense_fixture(&[Some(0.75);10]);let v=verify_shot(&o,9./16.,0.,2.,30,true).unwrap();
+   assert!(matches!(v.crop,VerifiedCrop::Static{x,y:_} if (x-0.75).abs()<1e-9));
+ }
+ #[test]fn dense_continuous_motion_has_real_dynamic_crop_or_static_rejection(){
+   let xs=(0..10).map(|i|Some(0.25+i as f64*0.05)).collect::<Vec<_>>();let o=dense_fixture(&xs);
+   assert!(verify_shot(&o,9./16.,0.,2.,30,false).is_none());
+   let v=verify_shot(&o,9./16.,0.,2.,30,true).unwrap();
+   let VerifiedCrop::Dynamic{points}=v.crop else{panic!("static cannot retain this trajectory");};
+   assert_eq!(points.first().unwrap().0,0);assert_eq!(points.last().unwrap().0,59);
+   assert!(v.visible>=8&&v.minimum>=0.70);
+ }
+ #[test]fn dense_missing_or_alternating_boxes_are_not_one_subject_track(){
+   let mut xs=vec![Some(0.5);10];xs[3]=None;xs[4]=None;xs[5]=None;
+   assert!(verify_shot(&dense_fixture(&xs),9./16.,0.,2.,30,true).is_none());
+   let xs=(0..10).map(|i|Some(if i%2==0{0.18}else{0.82})).collect::<Vec<_>>();
+   assert!(verify_shot(&dense_fixture(&xs),9./16.,0.,2.,30,true).is_none());
+   let o=dense_fixture(&[Some(0.5);5]);assert!(verify_shot(&o,9./16.,0.,2.,30,true).is_none());
  }
  #[test]fn tracks_visible_subject_and_rejects_missing(){
    let o=obs();let p=crop_path(&o,9./16.,0.,2.,30).unwrap();assert_eq!(p.first().unwrap().0,0);assert_eq!(p.last().unwrap().0,59);

@@ -234,3 +234,14 @@ that result, the job reports the limitation rather than claiming continuity.
 Scene-change evidence is not semantics: foreground occlusion, a person in the
 background, or an interrupted sports maneuver may still fail editorial QA.
 Smooth-transition handle evaluation and legacy edit modes are unchanged.
+
+A bounded second detector pass is available in the same explicit hard-cut
+workflow. Candidate cores are checked for one spatially coherent sampled
+track, coverage near both ends, and visible normalized cover-crop aperture.
+Static safe framing is a positive result, not the absence of dynamic keys.
+For unverified cores a deterministic, limited pool of alternate original
+windows may be evaluated once; only measured safe alternatives preserving the
+exact timeline length and source gaps can replace slots. The worker reports
+the number of verified cores and replacements. Unverified cores may remain;
+the check cannot establish identity, sport participation, unobstructed colour
+or every frame's visibility between samples.
