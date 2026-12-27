@@ -493,16 +493,18 @@ pub fn clip_for_frame<'a>(p:&'a Project,r:&FrameRequest)->Result<(&'a str,f64),S
         .ok_or("Native frame must belong to the active original media clip")?;
     Ok((&clip.asset_id,clip.source_in+t-clip.start))
 }
-/// Stream pilot is limited to long OR frequent-cut Reference Edits with
-/// contiguous output and chronological, nonoverlapping raw hard cuts. Many
-/// short genuine intervals otherwise repeatedly launch/seeks native decoder.
+/// Stream bounded hard-cut Reference Edits with contiguous output and
+/// disjoint original source ranges. Sustained action (four or more cuts
+/// across ten seconds) also benefits: the old batch decoder timed out on
+/// an actual five-shot 15-second native plan. Preserve every existing
+/// source, exact-frame, transition, and disjointness gate.
 pub fn stream_clip_end(p:&Project,r:&FrameRequest,source:&NativeSource,pts:&[f64])->Option<usize>{
     let reference=p.reference_edit.as_ref()?;
     let fps=p.fps as f64;
     if r.output_frame!=r.composition_frame||
         p.clips.iter().any(|c|c.track=="Scenes"&&c.transition.kind!=TransitionKind::Cut){return None}
     let mut clips=p.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
-    if (p.duration*fps).round()<600.&&clips.len()<8{return None}
+    if (p.duration*fps).round()<600.&&clips.len()<8&&!((p.duration*fps).round()>=300.&&clips.len()>=4){return None}
     clips.sort_by(|a,b|a.start.total_cmp(&b.start));
     let exact=|t:f64|(t*fps-(t*fps).round()).abs()<1e-4;
     if clips.is_empty()||clips.iter().any(|c|c.asset_id!=reference.raw_asset_id||!exact(c.start)||!exact(c.duration)||!exact(c.source_in)||c.duration*fps<1.||c.source_in<0.)
