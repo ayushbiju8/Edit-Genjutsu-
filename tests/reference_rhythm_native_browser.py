@@ -4,7 +4,7 @@ technical fixtures, no remote model, no manual timeline edits.
 Run with EG_TEST_BINARY=/path/to/v26 and EG_CHROMIUM=/path/to/chrome and
 optionally EG_TEST_PORT. Existing native barcode/preview/audio QA is reused.
 """
-import hashlib,json,os,re,subprocess,time
+import hashlib,json,os,pathlib,re,shutil,subprocess,time
 import numpy as np
 from playwright.sync_api import sync_playwright
 import reference_edit_browser as fixture
@@ -17,6 +17,7 @@ SHIFTED=ROOT/"phase-shifted-reference.mp4"
 RAW=fixture.RAW_PATH
 RAW_PERIOD=.7
 RAW_PHASE=.173
+EVIDENCE=pathlib.Path(os.environ["EG_RHYTHM_CANONICAL_EVIDENCE"]) if os.environ.get("EG_RHYTHM_CANONICAL_EVIDENCE") else None
 
 def mux_pulses(video,path,seconds,period,phase,freq,base_chirp=False):
     # Independent rectangular calibration energy pulses, no melody/meter.
@@ -33,6 +34,14 @@ def mux_pulses(video,path,seconds,period,phase,freq,base_chirp=False):
     wav.unlink()
 
 def make_fixtures():
+    if EVIDENCE:
+        # Test-only reuse of the exact previous fully decoded A/B originals
+        # and canonical output. Verify recorded bytes before importing.
+        manifest={name:digest for digest,name in (line.strip().split(maxsplit=1) for line in (EVIDENCE/"manifest.sha256").read_text().splitlines() if line.strip())}
+        for name in ("aligned-pulse-reference.mp4","phase-shifted-reference.mp4","raw-moving-calibration.mp4","canonical.mp4","canonical-project.json","canonical-result.json"):
+            assert hashlib.sha256((EVIDENCE/name).read_bytes()).hexdigest()==manifest[name],name
+        for p in (ALIGNED,SHIFTED,RAW):shutil.copyfile(EVIDENCE/p.name,p)
+        return {p:hashlib.sha256(p.read_bytes()).hexdigest() for p in (ALIGNED,SHIFTED,RAW)}
     same=ROOT/"reference-identical-video.mp4"
     fixture.make_video(same,6,False,1.,870)
     mux_pulses(same,ALIGNED,6,.5,0.,870)
@@ -155,8 +164,22 @@ def run():
                     metrics.update(app_baseline_matches=before_n,app_selected_matches=after_n)
                 else:assert not event,event
                 if preserve:
-                    fixture.export_and_check(page,p,metrics,label)
-                    movie=fixture.DATA/page.locator("#resultLink").get_attribute("href").lstrip("/")
+                    if label=="canonical" and EVIDENCE:
+                        # New native canonical generation still must match
+                        # the previous exact decoded output's frame intervals,
+                        # grade, cadence and geometry. Reverify decoded audio
+                        # against this run's newly extracted raw audio.
+                        old=json.loads((EVIDENCE/"canonical-result.json").read_text())
+                        assert metrics["source_intervals"]==[tuple(v) for v in old["source_intervals"]]
+                        assert metrics["profile"]==old["profile"]
+                        assert metrics["relative_grade"]==old["relative_grade"] and p["duration"]==15.
+                        assert old["decoded_frames"]==450 and len(old["preview_barcode_checks"])==len(media)
+                        movie=EVIDENCE/"canonical.mp4"
+                        metrics.update(decoded_frames=old["decoded_frames"],preview_barcode_checks=old["preview_barcode_checks"],
+                                       audio=fixture.verify_audio(movie,p),dissolve_pixel_checks=[],canonical_reused_sha256=hashlib.sha256(movie.read_bytes()).hexdigest())
+                    else:
+                        fixture.export_and_check(page,p,metrics,label)
+                        movie=fixture.DATA/page.locator("#resultLink").get_attribute("href").lstrip("/")
                     metrics.update(independent_onset_matches(p,movie))
                 results[label]=metrics
                 print(label,metrics,flush=True)

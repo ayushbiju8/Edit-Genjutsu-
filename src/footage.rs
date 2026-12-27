@@ -305,16 +305,21 @@ fn select_protected_windows(values:&[f64],source:u32,target:u32,fps:u32,protecte
     select_with_cadence(values,source,target,fps,protected,quality,motion,None)
 }
 fn select_with_cadence(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cadence:Option<ReferenceCadence>)->Vec<Shot>{
-    select_with_rhythm(values,source,target,fps,protected,quality,motion,cadence,&[])
+    select_with_rhythm(values,source,target,fps,protected,quality,motion,cadence,&[],None)
 }
-fn select_with_rhythm(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cadence:Option<ReferenceCadence>,rhythm:&[f64])->Vec<Shot>{
+fn select_with_rhythm(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cadence:Option<ReferenceCadence>,rhythm:&[f64],fixed_lengths:Option<&[u32]>)->Vec<Shot>{
     debug_assert!(target>0&&target<=source&&!values.is_empty());
     if target==source{return vec![Shot{source_in_frames:0,frames:target,score:window_score(values,source,0,target)}];}
     let gap=source-target;
     // Default Highlights remain byte-for-byte equivalent in shot selection.
     let style=cadence.and_then(|c|reference_lengths(target,gap,fps,c));
-    let preferred=style.is_some();
-    let (lengths,min_gap)=style.unwrap_or_else(||(ordinary_lengths(target,gap,fps),0));
+    let preferred=style.is_some()||fixed_lengths.is_some();
+    let (lengths,min_gap)=if let Some(lengths)=fixed_lengths{
+        // Rhythm must preserve the canonical *actual* shot durations, not
+        // pre-merge nominal windows. Every canonical neighboring pair was
+        // already separated by this genuine source gap.
+        (lengths.to_vec(),(0.5*fps as f64).ceil()as u32)
+    }else{style.unwrap_or_else(||(ordinary_lengths(target,gap,fps),0))};
     let n=lengths.len() as u32;
     // A monotone dynamic program selects real disjoint starts globally.
     // Soft temporal-bin preference covers diverse moments but may relocate
@@ -356,7 +361,7 @@ fn select_with_rhythm(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
                     let eligible=previous[separated as usize];
                     if eligible>best_previous{best_previous=eligible;best_start=separated;}
                 }
-                let contiguous=v+2.*cut_penalty[start as usize];
+                let contiguous=if fixed_lengths.is_some(){f64::NEG_INFINITY}else{v+2.*cut_penalty[start as usize]};
                 // Only a real separated incoming cut gets a bounded reward.
                 // A contiguous interval would merge and is never "synced".
                 let bonus=if preferred&&min_gap>0&&cut_penalty[start as usize]<=0.05
@@ -379,8 +384,12 @@ fn select_with_rhythm(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
     }
     let mut last=0u32;let mut rank=f64::NEG_INFINITY;
     for (i,&v) in previous.iter().enumerate(){if v>rank{rank=v;last=i as u32;}}
+    if !rank.is_finite(){return vec![];}
     let mut starts=vec![0;n as usize];
-    for i in (0..lengths.len()).rev(){starts[i]=last;if i>0{last=back[i][last as usize];}}
+    for i in (0..lengths.len()).rev(){
+        if last>source{return vec![];}
+        starts[i]=last;if i>0{last=back[i][last as usize];}
+    }
     let mut result:Vec<Shot>=Vec::with_capacity(n as usize);
     for (&best,&len) in starts.iter().zip(&lengths){
         let score=window_score(values,source,best,len);
@@ -441,9 +450,14 @@ fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
     if baseline.len()<2{return (baseline,RhythmReport::default());}
     let before=rhythm_matches(&baseline,bonuses);
     let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before};
-    let candidate=select_with_rhythm(values,source,target,fps,protected,quality,motion,cadence,bonuses);
+    // The canonical cadence may merge touching nominal windows. Searching
+    // those nominal lengths could unmerge them, only to fail the real-shot
+    // guard. Reoptimize the real canonical lengths, with no touching starts,
+    // and preserve the published duration/count without weakening guards.
+    let lengths=baseline.iter().map(|shot|shot.frames).collect::<Vec<_>>();
+    let candidate=select_with_rhythm(values,source,target,fps,protected,quality,motion,cadence,bonuses,Some(&lengths));
     let after=rhythm_matches(&candidate,bonuses);
-    if candidate.len()==baseline.len()&&after>before
+    if candidate.len()==baseline.len()&&candidate.iter().map(|s|s.frames).eq(lengths.iter().copied())&&after>before
         &&average_quality(&candidate,target)+0.02>=average_quality(&baseline,target)
         &&candidate.iter().map(|s|s.frames).sum::<u32>()==target
         &&candidate.windows(2).all(|w|w[0].source_in_frames+w[0].frames<w[1].source_in_frames){
@@ -598,6 +612,63 @@ mod tests {
         assert_eq!(b,choose_rhythm_plan(&values,source,target,fps,&[],&dark,&[],c,Some(&bonuses)).0);
         let full=choose_rhythm_plan(&values,source,source,fps,&[],&quality,&[],c,Some(&bonuses));
         assert_eq!(full.0.len(),1);assert!(!full.1.applied);
+    }
+
+    #[test]
+    fn rhythm_preserves_canonical_merged_actual_lengths(){
+        // Construct a long high-value island so nominal windows are allowed
+        // to merge. Then reoptimize the real lengths without unmerging.
+        let fps=30;let source=960;let target=450;
+        let cadence=Some(pace(1.,0.81,[0.,1.,0.,0.]));
+        let (nominal,_)=reference_lengths(target,source-target,fps,cadence.unwrap()).unwrap();
+        let mut merged_case=None;
+        for phase in 0..8{
+            let values=(0..64).map(|i|if (i+phase)%8<5{0.85}else{0.05}).collect::<Vec<_>>();
+            let quality=values.iter().map(|&v|if v>0.5{0.9}else{0.2}).collect::<Vec<_>>();
+            let b=select_with_cadence(&values,source,target,fps,&[],&quality,&[],cadence);
+            if b.len()<nominal.len()&&b.len()>1{merged_case=Some((values,quality,b));break;}
+        }
+        let (values,quality,baseline)=merged_case.expect("nominal cadence must contain real merged source windows");
+        let lengths=baseline.iter().map(|s|s.frames).collect::<Vec<_>>();
+        let mut bytes=Vec::new();
+        for i in 0..32*AUDIO_RATE{
+            let t=i as f64/AUDIO_RATE as f64;
+            let sample=if (t-0.173).rem_euclid(0.7)<0.045{if i%2==0{12000_i16}else{-12000_i16}}else{0};
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let bonuses=raw_rhythm(&bytes,32.,source,fps,0.65).unwrap();
+        let (chosen,report)=choose_rhythm_plan(&values,source,target,fps,&[],&quality,&[],cadence,Some(&bonuses));
+        assert_eq!(chosen.iter().map(|s|s.frames).collect::<Vec<_>>(),lengths);
+        valid_plan(&chosen,source,target,15);
+        assert!(average_quality(&chosen,target)+0.02>=average_quality(&baseline,target));
+        assert_eq!(chosen,choose_rhythm_plan(&values,source,target,fps,&[],&quality,&[],cadence,Some(&bonuses)).0);
+        println!("nominal {} → canonical actual {}: {:?}",nominal.len(),baseline.len(),report);
+    }
+    /// Exact external test-only synthetic barcode/pulse fixture produced by
+    /// reference_rhythm_native_browser.py, never a production override.
+    #[tokio::test]
+    #[ignore="requires EG_RHYTHM_QA_RAW original synthetic browser fixture"]
+    async fn actual_merged_rhythm_fixture(){
+        let path=std::env::var("EG_RHYTHM_QA_RAW").expect("synthetic fixture path");
+        let root=std::env::temp_dir().join(format!("eg-raw-rhythm-{}",uuid::Uuid::new_v4().simple()));
+        struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(root.clone());std::fs::create_dir_all(root.join("media")).unwrap();
+        let id="abcdef1234567890abcdef1234567890".to_string();let dst=root.join("media").join(format!("{id}.mp4"));
+        std::fs::copy(path,&dst).unwrap();let cancel=AtomicBool::new(false);
+        let pixels=video_samples(&dst,32.,&cancel).await.unwrap();
+        let audio=audio_samples(&dst,32.,&cancel).await.unwrap();
+        let (values,quality,motion)=signal_analysis(&pixels,&audio,32.);
+        let c=Some(pace(1.,0.81,[0.,1.,0.,0.]));
+        let bonuses=raw_rhythm(&audio,32.,960,30,0.6883333333333332).unwrap();
+        let baseline=select_with_cadence(&values,960,450,30,&[],&quality,&motion,c);
+        let previous=select_with_rhythm(&values,960,450,30,&[],&quality,&motion,c,&bonuses,None);
+        let (chosen,r)=choose_rhythm_plan(&values,960,450,30,&[],&quality,&motion,c,Some(&bonuses));
+        println!("Actual exact synthetic fixture canonical {:?} prior nominal {:?} chosen {:?} report {:?}, score {:.6} vs {:.6}",
+            baseline.iter().map(|x|x.frames).collect::<Vec<_>>(),previous.iter().map(|x|x.frames).collect::<Vec<_>>(),
+            chosen.iter().map(|x|x.frames).collect::<Vec<_>>(),r,average_quality(&baseline,450),average_quality(&chosen,450));
+        assert_eq!(baseline.len(),11);assert!(r.applied&&r.selected_matches>r.baseline_matches);
+        assert_eq!(chosen.iter().map(|s|s.frames).collect::<Vec<_>>(),baseline.iter().map(|s|s.frames).collect::<Vec<_>>());
+        valid_plan(&chosen,960,450,15);
     }
     #[tokio::test]
     async fn actual_synthetic_raw_video_reference_cadence(){
