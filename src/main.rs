@@ -1856,8 +1856,16 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     // If plenty of raw footage exists, create genuine source gaps. If the
     // duration is close to all available raw footage, do not fake jump cuts.
     let want=if source_frames>=fps*7{maximum.min(source_frames.saturating_mul(3).saturating_div(4).max(fps*5))}else{maximum};
-    let (plan,report)=footage::analyze_with_style(&a.root,&raw,fps,want,&g.brief,&a.cancel,
-        target,profile.cadence.confidence,profile.cadence.duration_fractions).await?;
+    // A reference-associated energy rhythm is actionable only on actual
+    // retained raw audio at native hard cuts, never reference media.
+    let user=g.brief.to_lowercase();
+    let explicitly_hard=user.contains("hard cut")||user.contains("no transition")||user.contains("no dissolve");
+    let hard=explicitly_hard||reference_edit::transition_brief(&profile)=="hard cuts";
+    let rhythm_strength=if g.preserve_original_audio&&hard{profile.rhythm_strength().unwrap_or(0.)}else{0.};
+    let (plan,report,rhythm)=footage::analyze_with_style_and_rhythm(&a.root,&raw,fps,want,&g.brief,&a.cancel,
+        target,profile.cadence.confidence,profile.cadence.duration_fractions,rhythm_strength).await?;
+    if rhythm.considered {job_event(a,"Sound","planning",&format!("Raw audio onset proximity: {} to {} of {} incoming cuts; {}. No reference sound copied.",rhythm.baseline_matches,rhythm.selected_matches,rhythm.cuts,if rhythm.applied{"bounded adjustment adopted"}else{"canonical cadence retained"})).await;}
+    else if rhythm_strength>0.{job_event(a,"Sound","planning","Raw audio lacks sufficient regular transient evidence; retained canonical cadence").await;}
     for message in report.messages(){job_event(a,"Assets","editing",&message).await;}
     job_event(a,"Cut","editing",&format!("Selected {} real chronological raw shots, {} raw frames; no repeated footage",plan.shots.len(),plan.duration_frames)).await;
     if g.preserve_original_audio&&plan.has_audio&&raw.duration>120. {
@@ -2024,7 +2032,7 @@ mod footage_workflow_tests {
             transitions:None,
             look:Look{brightness:0.6,contrast:0.25,saturation:0.6,global_motion:0.09,motion_samples:45},
             raw_look:Some(Look{brightness:0.4,contrast:0.2,saturation:0.3,global_motion:0.02,motion_samples:7}),
-            raw_look_sample_count:8,raw_look_sampled_seconds:Some(8.),audio:None,
+            raw_look_sample_count:8,raw_look_sampled_seconds:Some(8.),audio:None,rhythm:None,
         };
         profile.validate_profile().unwrap();
         let mut g=request("Reference Edit");g.duration=5.;g.local_design=typography::LocalDesign::ReferenceEdit;
