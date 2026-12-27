@@ -398,7 +398,7 @@ fd-only protocol avoid arbitrary file paths or external references.
 
 A small bounded batch of original frames is decoded using exact integer PTS
 selection; actual showinfo integer PTS/time-base equality, frame count,
-SDR geometry, and lossless RGB8 PNG stream structure are checked. No
+SDR geometry, and uncompressed lossless BGR24 bitmap structure are checked. No
 wrong/missing presentation is returned. One response permit spans the
 image body lifetime; duplicate composition requests are refused, one
 bounded in-memory batch is retained, and cancellation kills the decoder.

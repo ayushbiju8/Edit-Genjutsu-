@@ -1,6 +1,6 @@
 //! Export-only original VP8 frame decoding. No preview proxy or caller path.
 //! A job pins a validated timing index and source identity, then uses a
-//! seekable regular-file descriptor and verifies *decoded* PTS and PNGs.
+//! seekable regular-file descriptor and verifies *decoded* PTS and lossless BGR24 BMP frames.
 use axum::body::Bytes;
 use serde::{Deserialize,Serialize};
 use serde_json::Value;
@@ -132,26 +132,28 @@ impl NativeSource{
         pts.partition_point(|p|*p<=target+0.00025).checked_sub(1)
     }
     fn batch_count(&self,index:usize)->usize{
-        // Lossless RGB rows plus generous PNG/filter overhead. Hard
-        // stdout cap remains independent of this conservative estimate.
-        let per=(self.info.width as usize*self.info.height as usize*3).saturating_add(256*1024);
-        MAX_BATCH_FRAMES.min((MAX_BATCH_BYTES/per).max(1)).min(self.ticks.len().saturating_sub(index))
+        // Fixed-size uncompressed BGR24 BMP; stride includes row padding.
+        let Some((_,per))=bmp_lengths(&self.info)else{return 0};
+        MAX_BATCH_FRAMES.min(MAX_BATCH_BYTES/per).min(self.ticks.len().saturating_sub(index))
     }
     async fn decode_batch(&self,index:usize,n:usize,budget:Duration,mut cancel:watch::Receiver<bool>)->Result<Vec<Bytes>,DecodeFailure>{
         if *cancel.borrow(){return Err("Export cancelled".into())}
         if n==0||n>self.batch_count(index){return Err("Invalid original presentation index".into())}
         let expected=&self.ticks[index..index+n];
         let first=expected[0];let last=expected[n-1];
-        let seek=(first as f64*self.tb.0 as f64/self.tb.1 as f64-0.5).max(0.);
+        // ffmpeg's accurate input seek starts from a valid preceding
+        // keyframe. Floor the exact stream PTS to its microsecond unit,
+        // rather than backing up 500ms and potentially crossing another GOP.
+        let seek=seek_floor(first,self.tb).ok_or("Invalid original seek timestamp")?;
         let filter=format!("select='between(pts,{first},{last})',showinfo");
         let file=self.open_pinned()?;
         let mut cmd=Command::new("ffmpeg");
         cmd.args(["-hide_banner","-nostdin","-v","info","-protocol_whitelist","fd","-f","matroska","-threads","2",
-            "-ss",&format!("{seek:.9}"),"-copyts","-fd","0","-i","fd:","-map","0:V:0","-an","-sn","-dn",
-            "-filter_threads","1","-vf",&filter,"-frames:v",&n.to_string(),"-fps_mode","passthrough","-pix_fmt","rgb24","-threads","2",
-            // Faster DEFLATE is still lossless RGB8. Keep the exact PTS,
-            // dimension, frame-count and byte-limit checks unchanged.
-            "-c:v","png","-compression_level","1","-f","image2pipe","pipe:1"])
+            "-ss",&seek,"-copyts","-fd","0","-i","fd:","-map","0:V:0","-an","-sn","-dn",
+            "-filter_threads","1","-vf",&filter,"-frames:v",&n.to_string(),"-fps_mode","passthrough","-pix_fmt","bgr24","-threads","2",
+            // No compression or color quantization: the BGR24 bitmap
+            // transports the same 8-bit RGB samples in reverse channel order.
+            "-c:v","bmp","-f","image2pipe","pipe:1"])
             .stdin(Stdio::from(file)).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         let mut child=cmd.spawn().map_err(|_|"Could not start native original decoder")?;
         let stdout=child.stdout.take().ok_or("Native decoder stdout unavailable")?;
@@ -163,7 +165,7 @@ impl NativeSource{
                 let (image,log)=tokio::try_join!(bounded_read(stdout,MAX_BATCH_BYTES),bounded_read(stderr,256*1024)).map_err(|_|"Native frame decode exceeded bounded output")?;
                 if !child.wait().await.map_err(|_|"Native original decoder failed")?.success(){return Err("Native original decoder failed".into())}
                 verify_diagnostics(&log,expected,self.tb,&self.info)?;
-                split_pngs(image,n,&self.info)
+                split_bmps(image,n,&self.info)
             })=>match outcome{Ok(x)=>x.map_err(DecodeFailure::Rejected),Err(_)=>Err(DecodeFailure::Timeout)}
         };
         if result.is_err(){
@@ -204,24 +206,40 @@ fn verify_diagnostics(log:&[u8],expected:&[i64],tb:(i64,i64),info:&NativeInfo)->
     }
     if count!=expected.len(){return Err("Missing verified decoded original presentation frame".into())}Ok(())
 }
-fn u32_at(b:&[u8],i:usize)->Option<u32>{Some(u32::from_be_bytes(b.get(i..i+4)?.try_into().ok()?))}
-fn split_pngs(data:Vec<u8>,count:usize,info:&NativeInfo)->Result<Vec<Bytes>,String>{
-    let b=Bytes::from(data);let mut out=Vec::with_capacity(count);let mut pos=0usize;
-    for _ in 0..count{
-        let start=pos;if b.get(pos..pos+8)!=Some(b"\x89PNG\r\n\x1a\n"){return Err("Invalid native PNG signature".into())}pos+=8;
-        if b.get(pos+4..pos+8)!=Some(b"IHDR")||u32_at(&b,pos)!=Some(13)||u32_at(&b,pos+8)!=Some(info.width)||u32_at(&b,pos+12)!=Some(info.height)||b.get(pos+16..pos+21)!=Some(&[8,2,0,0,0]){return Err("Native PNG dimensions or RGB8 format do not match original".into())}
-        let mut idat=false;
-        loop{
-            let len=u32_at(&b,pos).ok_or("Truncated native PNG")? as usize;
-            let kind=b.get(pos+4..pos+8).ok_or("Truncated native PNG chunk")?;
-            let end=pos.checked_add(12).and_then(|p|p.checked_add(len)).filter(|e|*e<=b.len()&&*e-start<=MAX_FRAME_BYTES).ok_or("Native PNG exceeds frame bounds")?;
-            if kind==b"IDAT"{idat=true}
-            if kind==b"IEND"{if len!=0||!idat{return Err("Invalid native PNG end".into())}pos=end;break}
-            pos=end;
-        }
-        out.push(b.slice(start..pos));
+fn seek_floor(tick:i64,tb:(i64,i64))->Option<String>{
+    if tick<0||tb.0<=0||tb.1<=0{return None}
+    let u=(tick as i128).checked_mul(tb.0 as i128)?.checked_mul(1_000_000)?/(tb.1 as i128);
+    let u=u64::try_from(u).ok()?;
+    Some(format!("{}.{:06}",u/1_000_000,u%1_000_000))
+}
+fn u32_le(b:&[u8],i:usize)->Option<u32>{Some(u32::from_le_bytes(b.get(i..i+4)?.try_into().ok()?))}
+fn u16_le(b:&[u8],i:usize)->Option<u16>{Some(u16::from_le_bytes(b.get(i..i+2)?.try_into().ok()?))}
+fn bmp_lengths(info:&NativeInfo)->Option<(usize,usize)>{
+    if info.width==0||info.height==0||u64::from(info.width)*u64::from(info.height)>MAX_PIXELS{return None}
+    let stride=(info.width as usize).checked_mul(3)?.checked_add(3)?&!3;
+    let pixels=stride.checked_mul(info.height as usize)?;
+    let frame=54usize.checked_add(pixels)?;
+    (frame<=MAX_FRAME_BYTES).then_some((pixels,frame))
+}
+fn split_bmps(data:Vec<u8>,count:usize,info:&NativeInfo)->Result<Vec<Bytes>,String>{
+    let (pixels,stride)=bmp_lengths(info).ok_or("Native bitmap dimensions exceed bounds")?;
+    if count==0||count>MAX_BATCH_FRAMES||stride.checked_mul(count)!=Some(data.len())||data.len()>MAX_BATCH_BYTES{
+        return Err("Native bitmap count or byte length does not match original".into())
     }
-    if pos!=b.len(){return Err("Unexpected extra native PNG data".into())}
+    let b=Bytes::from(data);let mut out=Vec::with_capacity(count);
+    for i in 0..count{
+        let start=i*stride;let v=b.slice(start..start+stride);
+        // FFmpeg's fixed BITMAPINFOHEADER, no compression, palette,
+        // bitfields, alternate header, metadata, or variable payload.
+        if v.get(..2)!=Some(b"BM")||u32_le(&v,2)!=Some(stride as u32)
+            ||u32_le(&v,6)!=Some(0)||u32_le(&v,10)!=Some(54)||u32_le(&v,14)!=Some(40)
+            ||u32_le(&v,18)!=Some(info.width)||u32_le(&v,22)!=Some(info.height)
+            ||u16_le(&v,26)!=Some(1)||u16_le(&v,28)!=Some(24)||u32_le(&v,30)!=Some(0)
+            ||u32_le(&v,34)!=Some(pixels as u32)||u32_le(&v,46)!=Some(0)||u32_le(&v,50)!=Some(0){
+            return Err("Invalid native BGR24 bitmap header".into())
+        }
+        out.push(v);
+    }
     Ok(out)
 }
 // A soft timeout on speculative batch prefetch may retry *only* the same
@@ -363,6 +381,27 @@ mod tests{
         assert!(c.reserve_request(&r,0).is_ok());assert!(c.reserve_request(&r,0).is_err());
         let r2=FrameRequest{output_frame:1,..r};assert!(c.reserve_request(&r2,1).is_ok());assert_eq!(c.requests.len(),1);
     }
+    #[test]
+    fn exact_seek_floor_and_uncompressed_bitmap_bounds(){
+        assert_eq!(seek_floor(18120,(1,1000)).as_deref(),Some("18.120000"));
+        assert_eq!(seek_floor(1,(1,30000)).as_deref(),Some("0.000033"));
+        assert_eq!(seek_floor(0,(1,1000)).as_deref(),Some("0.000000"));
+        assert!(seek_floor(-1,(1,1000)).is_none());
+        let info=NativeInfo{width:3,height:2,duration:1.};
+        assert_eq!(bmp_lengths(&info),Some((24,78)));
+        let mut b=vec![0u8;78];b[..2].copy_from_slice(b"BM");
+        for (offset,value) in [(2,78u32),(10,54),(14,40),(18,3),(22,2),(34,24)]{
+            b[offset..offset+4].copy_from_slice(&value.to_le_bytes());
+        }
+        b[26..28].copy_from_slice(&1u16.to_le_bytes());b[28..30].copy_from_slice(&24u16.to_le_bytes());
+        assert_eq!(split_bmps([b.clone(),b.clone()].concat(),2,&info).unwrap().len(),2);
+        assert!(split_bmps(b[..77].to_vec(),1,&info).is_err());
+        assert!(split_bmps([b.clone(),vec![0]].concat(),1,&info).is_err());
+        for i in [2,6,10,14,18,22,26,28,30,34,46,50]{
+            let mut invalid=b.clone();invalid[i]^=1;
+            assert!(split_bmps(invalid,1,&info).is_err());
+        }
+    }
     #[tokio::test]
     async fn native_batch_recovery_retries_only_a_soft_timeout_with_smaller_count(){
         let (_tx,rx)=watch::channel(false);
@@ -405,11 +444,10 @@ mod tests{
         assert!(!f.is_empty()&&!g.is_empty()&&f!=g);
         assert_eq!(cache.first,175);assert!(cache.frames.len()>1);
         for (idx,actual) in [(175,&f),(176,&g)]{
-            // Verify the *decoded pixels*, not the PNG representation:
-            // lower compression changes bytes but must not change the RGB.
-            let png=root.join(format!("verified-{idx}.png"));
-            fs::write(&png,actual.as_ref()).unwrap();
-            let decoded=Command::new("ffmpeg").args(["-v","error","-i"]).arg(&png)
+            // Verify decoded RGB independent of lossless BMP representation.
+            let bmp=root.join(format!("verified-{idx}.bmp"));
+            fs::write(&bmp,actual.as_ref()).unwrap();
+            let decoded=Command::new("ffmpeg").args(["-v","error","-i"]).arg(&bmp)
                 .args(["-frames:v","1","-pix_fmt","rgb24","-threads","1","-f","rawvideo","pipe:1"]).output().await.unwrap();
             let result=Command::new("ffmpeg").args(["-v","error","-threads","1","-i"]).arg(&source).args(["-map","0:V:0","-an","-vf",&format!("select='eq(n,{idx})'"),"-frames:v","1","-fps_mode","passthrough","-pix_fmt","rgb24","-threads","1","-f","rawvideo","pipe:1"]).output().await.unwrap();
             assert!(decoded.status.success()&&result.status.success());

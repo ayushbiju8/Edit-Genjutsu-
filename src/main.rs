@@ -3365,7 +3365,7 @@ async fn original_frame(State(a):State<App>,Path(id):Path<String>,headers:Header
     {let i=a.inner.lock().await;validate_original_job(&i,&headers,&id,&r)?;}
     let mut response=Response::new(Body::from(Bytes::from_owner(native_original::ResponseBytes{bytes,_permit:permit})));
     let h=response.headers_mut();
-    h.insert(axum::http::header::CONTENT_TYPE,axum::http::HeaderValue::from_static("image/png"));
+    h.insert(axum::http::header::CONTENT_TYPE,axum::http::HeaderValue::from_static("image/bmp"));
     h.insert(axum::http::header::CACHE_CONTROL,axum::http::HeaderValue::from_static("no-store"));
     for (key,value) in [("x-eg-source-index",index.to_string()),("x-eg-source-pts",timing.pts[index].to_string()),("x-eg-source-width",source.info.width.to_string()),("x-eg-source-height",source.info.height.to_string())]{
         h.insert(key,axum::http::HeaderValue::from_str(&value).map_err(err)?);

@@ -28,7 +28,7 @@ try:
  start=time.monotonic();status,_,b=req(f"/api/export/{job['id']}/abort",{})
  t.join(timeout=10);elapsed=time.monotonic()-start
  assert status==200 and not t.is_alive() and len(outcome)==1,(status,b,outcome)
- native_status,ctype,body=outcome[0];assert native_status!=200 and ctype!='image/png',(native_status,ctype,len(body))
+ native_status,ctype,body=outcome[0];assert native_status!=200 and ctype!='image/bmp',(native_status,ctype,len(body))
  assert not list((data/'exports').glob('*.mp4')) and not list((data/'frames').glob('*/render.mp4'))
  result=dict(native_status=native_status,error=body.decode(errors='replace'),abort_seconds=elapsed,no_committed_output=True)
  (root/'native-cancel-result.json').write_text(json.dumps(result,indent=2));print('PASS actual native original cancellation',result,flush=True)
