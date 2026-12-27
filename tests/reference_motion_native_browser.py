@@ -2,16 +2,18 @@
 
 Run --fixtures-only to create the source videos/manifest without browser work.
 Default uses actual native import/analyze/generate, not a manual timeline.
-No export/render is performed here; full decoded export is a separate future QA.
+Preview and optional --export verify original raw frame fingerprint, full source corners, contained scale and PCM.
 """
-import argparse,hashlib,json,os,subprocess,time
+import argparse,base64,hashlib,io,json,os,pathlib,shutil,subprocess,time
 import numpy as np
+from PIL import Image
 from playwright.sync_api import sync_playwright
 import reference_edit_browser as fixture
 fixture.PORT=int(os.environ.get("EG_TEST_PORT","17998"))
 fixture.BASE=f"http://127.0.0.1:{fixture.PORT}"
 ROOT=fixture.ROOT; RAW=fixture.RAW_PATH; REF=ROOT/"original-coherent-pan-reference.mp4"
 SR=8; W=192; H=108; FPS=fixture.FPS
+CHECK_W,CHECK_H=384,216
 
 def make_motion_video(path,seconds,reference):
     """Independent original random textures and a two-sample-grid-pixel pan
@@ -55,7 +57,15 @@ def make_motion_video(path,seconds,reference):
     rgb.unlink();wav.unlink()
 
 def fixtures():
-    make_motion_video(REF,8,True);make_motion_video(RAW,fixture.RAWSEC,False)
+    # Test-only exact original reuse across candidates. Verify input hashes
+    # before import; never use a user-media path in production.
+    evidence=os.environ.get("EG_MOTION_FIXTURE_EVIDENCE")
+    if evidence:
+        src=pathlib.Path(evidence);old=json.loads((src/"motion-fixture-manifest.json").read_text())["hashes"]
+        for p in (REF,RAW):
+            assert hashlib.sha256((src/p.name).read_bytes()).hexdigest()==old[p.name]
+            shutil.copyfile(src/p.name,p)
+    else:make_motion_video(REF,8,True);make_motion_video(RAW,fixture.RAWSEC,False)
     hashes={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in (REF,RAW)}
     (ROOT/"motion-fixture-manifest.json").write_text(json.dumps(dict(hashes=hashes,sampling_fps=SR,grid_side=48,
         known_translation_pixels_per_sample=2,raw_block_seconds=4,raw_stable_blocks="even",raw_mobile_blocks="odd"),indent=2))
@@ -103,8 +113,141 @@ def normalized(project):
         result.append(x)
     return result
 
-def run():
+
+def scale_at(clip,frame):
+    keys=motion_keys(clip)
+    if not keys:return clip.get("scale",1.)
+    local=frame-fixture.frame(clip["start"])
+    if local<=keys[0]["frame"]:return keys[0]["value"]
+    def cubic(b,c,t):return 3*(1-t)**2*t*b+3*(1-t)*t*t*c+t*t*t
+    for k,j in zip(keys,keys[1:]):
+        if local<=j["frame"]:
+            x=(local-k["frame"])/(j["frame"]-k["frame"]);lo,hi=0.,1.
+            curve=k["curve"]
+            for _ in range(32):
+                mid=(lo+hi)/2
+                if cubic(curve[0],curve[2],mid)<x:lo=mid
+                else:hi=mid
+            return k["value"]+(j["value"]-k["value"])*cubic(curve[1],curve[3],(lo+hi)/2)
+    return keys[-1]["value"]
+
+def normalized_corr(a,b):
+    a=np.asarray(a,dtype=np.float64).ravel();b=np.asarray(b,dtype=np.float64).ravel()
+    a=a-a.mean();b=b-b.mean()
+    return float(np.dot(a,b)/(np.sqrt(np.dot(a,a)*np.dot(b,b))+1e-12))
+
+def full_source_view(image,scale):
+    # Native Clean/contain uses a centered full-bleed 16:9 geometry. Inverse
+    # sample the *entire* predicted source rectangle, not just its center;
+    # a cropped/shrunken/wrong transform will shift random edge textures.
+    iw,ih=image.size;rw=iw*scale;rh=ih*scale
+    box=((iw-rw)/2,(ih-rh)/2,(iw+rw)/2,(ih+rh)/2)
+    return np.asarray(image.transform((W,H),Image.Transform.EXTENT,box,Image.Resampling.BILINEAR),dtype=np.float64).mean(axis=2)
+
+def pixel_proof(image,clip,frame,raw_frames,strict=True):
+    expected_scale=scale_at(clip,frame)
+    source_t=clip["source_in"]+frame/FPS-clip["start"]
+    expected_frame=min(len(raw_frames)-1,max(0,int(np.floor(source_t*SR+1e-6))))
+    full=full_source_view(image,expected_scale)
+    observed=sum(int(float(np.mean(full[H-8:H-4,9+bit*4:11+bit*4]))>110)<<bit for bit in range(8))
+    # Fingerprint is unique over exact 256 source frames. Allow one 8fps
+    # decoder hold-frame rounding, never a fabricated or reference frame.
+    if abs(observed-expected_frame)>1:
+        raise AssertionError(("wrong original raw fingerprint",frame,expected_frame,observed))
+    reference=raw_frames[observed].astype(np.float64).mean(axis=2)
+    # A slight output/downsample boundary rounding is harmless. Compare
+    # four actual corner patches and full frame, allowing legal grade.
+    roi=lambda a:a[2:-10,2:-2]
+    corr=normalized_corr(roi(full),roi(reference))
+    corners=[normalized_corr(full[y:y+12,x:x+12],reference[y:y+12,x:x+12])
+             for x,y in ((2,2),(W-14,2),(2,H-25),(W-14,H-25))]
+    # Independent best-fit inverse scale from original pixels (no use of
+    # renderer internals); only exact source texture can correlate strongly.
+    candidates=np.arange(.92,1.001,.005)
+    scored=[(normalized_corr(roi(full_source_view(image,float(s))),roi(reference)),float(s)) for s in candidates]
+    score,measured=max(scored)
+    assert corr>.88 and min(corners)>.72,(frame,expected_scale,corr,corners,measured)
+    assert abs(measured-expected_scale)<=.012,(frame,expected_scale,measured,score)
+    return dict(frame=frame,source_expected=expected_frame,source_fingerprint=observed,
+                expected_scale=expected_scale,measured_scale=measured,whole_source_corr=corr,corner_corr=corners)
+
+def sample_points(project):
+    ms=clips(project);scenes=fixture.tr(project,"Scenes")
+    animated=next(i for i,c in enumerate(ms) if motion_keys(c))
+    mobile=None
+    for i,(c,sc) in enumerate(zip(ms,scenes)):
+        start=c["source_in"]+sc["start"]-c["start"]+(sc["duration"]-1)/2
+        if not motion_keys(c) and sc["duration"]>=1 and int(start//4)%2==1 and int((start+1-1e-7)//4)==int(start//4):
+            mobile=i;break
+    assert mobile is not None
+    points=[]
+    for i in (animated,mobile):
+        c=ms[i];sc=scenes[i];start=fixture.frame(sc["start"]);end=fixture.frame(sc["start"]+sc["duration"])-1
+        outgoing=fixture.frame(scenes[i+1]["start"]-ms[i+1]["start"]) if i+1<len(ms) else 0
+        end-=outgoing
+        assert end-start>=FPS//2
+        # Sample the stable shot at both ends of its real non-overlap core;
+        # sample the already mobile shot once. All sampled frames have one
+        # active Media source, avoiding mixed-frame correlation.
+        frames=[start+1,end-1] if i==animated else [(start+end)//2]
+        for k in frames:
+            active=[x for x in ms if fixture.frame(x["start"])<=k<fixture.frame(x["start"]+x["duration"])]
+            assert len(active)==1,(k,active);points.append((k,c))
+    assert scale_at(points[1][1],points[1][0])-scale_at(points[0][1],points[0][0])>=.012
+    return points
+
+def preview_and_check(page,project,raw_frames,points):
+    result={};frames={}
+    for k,c in points:
+        page.locator("#scrub").evaluate("(el,t)=>{el.value=t;el.dispatchEvent(new Event('input'))}",k/FPS)
+        last=None
+        for _ in range(20):
+            page.wait_for_timeout(300)
+            png=base64.b64decode(page.locator("#canvas").evaluate("el=>el.toDataURL('image/png')").split(",",1)[1])
+            image=Image.open(io.BytesIO(png)).convert("RGB").resize((CHECK_W,CHECK_H),Image.Resampling.LANCZOS)
+            try:proof=pixel_proof(image,c,k,raw_frames);break
+            except AssertionError as exc:last=exc
+        else:
+            image.save(ROOT/f"preview-motion-unsettled-{k}.png")
+            raise AssertionError(("native preview not settled/source framing mismatch",k,last))
+        image.save(ROOT/f"motion-preview-{k}.png")
+        result[str(k)]=proof;frames[k]=np.asarray(image,dtype=np.int16)
+    print("actual native preview pixel proof",result,flush=True)
+    return result,frames
+
+def strict_export(page,project,raw_frames,points,previews):
+    previous=page.locator("#resultLink").get_attribute("href") or ""
+    page.locator("#exportQuality").select_option("720p");page.locator("#export").click()
+    page.wait_for_function("(old)=>!document.querySelector('#resultLink').hidden&&document.querySelector('#resultLink').getAttribute('href')!==old",arg=previous,timeout=600000)
+    movie=fixture.DATA/page.locator("#resultLink").get_attribute("href").lstrip("/")
+    fixture.ff("-i",movie,"-f","null","-")
+    info=json.loads(subprocess.check_output(["ffprobe","-v","error","-show_entries","stream=codec_type,width,height,nb_frames","-of","json",str(movie)]))["streams"]
+    v=next(s for s in info if s["codec_type"]=="video")
+    assert (v["width"],v["height"],int(v["nb_frames"]))==(1280,720,450),info
+    assert any(s["codec_type"]=="audio" for s in info)
+    pixels=fixture.ff("-i",movie,"-an","-vf",f"scale={CHECK_W}:{CHECK_H}:flags=area","-pix_fmt","rgb24","-threads",1,"-f","rawvideo","pipe:1")
+    decoded=np.frombuffer(pixels,np.uint8).reshape(-1,CHECK_H,CHECK_W,3);assert len(decoded)==450
+    checks=[]
+    for k,c in points:
+        proof=pixel_proof(Image.fromarray(decoded[k]),c,k,raw_frames)
+        err=float(np.mean(abs(decoded[k].astype(np.int16)-previews[k])))
+        assert err<15,(k,err)
+        proof.update(preview_export_mae=err);checks.append(proof)
+    # Reconstruct exact raw audio intervals/fades against actual native
+    # extracted WAV and decoded final AAC. This fixture uses a unique chirp;
+    # the inherited frequency-band check is not used as evidence of reference
+    # rejection for this fixture (source identity/correlation are).
+    audio=fixture.verify_audio(movie,project)
+    (ROOT/"motion-export-path.txt").write_text(str(movie))
+    result=dict(decoded_frames=450,source_picture_checks=checks,audio=audio,export_sha256=hashlib.sha256(movie.read_bytes()).hexdigest())
+    (ROOT/"motion-export-proof.json").write_text(json.dumps(result,indent=2))
+    print("actual strict native motion export",result,flush=True)
+    return result
+
+def run(do_export=False):
     hashes=fixtures()
+    raw_frames=np.frombuffer(fixture.ff("-i",RAW,"-an","-pix_fmt","rgb24","-f","rawvideo","pipe:1"),np.uint8).reshape(-1,H,W,3)
+    assert len(raw_frames)==fixture.RAWSEC*SR
     env=dict(os.environ,EG_DATA=str(fixture.DATA),EG_PORT=str(fixture.PORT),EG_OPEN_BROWSER="0")
     for k in list(env):
         if k.startswith("EG_ACTION_") or k in {"EG_LLM_KEY","EG_ALLOW_AGY","EG_PEXELS_KEY","EG_ELEVENLABS_KEY","EG_ELEVENLABS_API_KEY","EG_ALLOW_MCP"}:
@@ -147,7 +290,11 @@ def run():
                 assert sent.value.post_data_json["preserve_original_audio"]
                 p,events=fixture.wait_job(page,before)
                 metrics=fixture.check_project(p,raw,ref,profile,True)
-                if label=="motion":metrics.update(verify_motion(p))
+                if label=="motion":
+                    metrics.update(verify_motion(p))
+                    points=sample_points(p);proof,previews=preview_and_check(page,p,raw_frames,points)
+                    metrics["preview_picture_checks"]=proof
+                    if do_export:metrics["export"]=strict_export(page,p,raw_frames,points,previews)
                 else:assert all(not motion_keys(c) for c in clips(p))
                 assert all(c.get("asset_id")!=ref["id"] for c in p["clips"])
                 (ROOT/(label+"-project.json")).write_text(json.dumps(p,indent=2))
@@ -166,6 +313,6 @@ def run():
     assert all(hashlib.sha256(p.read_bytes()).hexdigest()==hashes[p.name] for p in (REF,RAW))
 
 if __name__=="__main__":
-    parser=argparse.ArgumentParser();parser.add_argument("--fixtures-only",action="store_true");args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument("--fixtures-only",action="store_true");parser.add_argument("--export",action="store_true");args=parser.parse_args()
     if args.fixtures_only:print(fixtures(),ROOT)
-    else:run()
+    else:run(args.export)
