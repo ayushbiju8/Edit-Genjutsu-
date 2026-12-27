@@ -173,6 +173,10 @@ pub struct Project {
     pub fact_research: Option<crate::topic_research::FactPack>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub data_story: Option<crate::data_story::DataStory>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub data_story_images: Vec<crate::data_story::DataStoryImage>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub research_comparison: Option<crate::research_comparison::ResearchComparison>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub reference_edit: Option<crate::reference_edit::ReferenceEditSnapshot>,
     #[serde(default,skip_serializing_if="crate::sports_build::BuildMode::is_base")]
@@ -195,6 +199,8 @@ impl Default for Project {
             sports_dataset: None,
             fact_research: None,
             data_story: None,
+            data_story_images:vec![],
+            research_comparison: None,
             reference_edit: None,
             sports_build_mode:Default::default(),
             sports_media: Default::default(),
@@ -268,11 +274,20 @@ impl Project {
         )) {
             return Err("Landscape supports Clean/Cinema footage and text, not legacy layouts or sports graphics".into());
         }
+        if let Some(comparison)=&self.research_comparison {
+            if self.is_landscape() || self.data_story.is_some() || self.fact_research.is_some() || self.reference_edit.is_some() || self.sports_dataset.is_some(){
+                return Err("Research Comparison is a separate portrait workflow".into());
+            }
+            crate::research_comparison::validate(comparison)?;
+        }
         if let Some(story)=&self.data_story {
             if self.is_landscape() || self.fact_research.is_some() || self.reference_edit.is_some() || self.sports_dataset.is_some(){
                 return Err("Data Story is a separate portrait workflow".into());
             }
             crate::data_story::validate(story)?;
+            crate::data_story::validate_images(story,&self.assets,&self.data_story_images,true)?;
+        }else if !self.data_story_images.is_empty(){
+            return Err("Data Story illustrations require their reviewed Data Story".into());
         }
         if let Some(style)=&self.reference_edit {
             crate::reference_edit::validate_snapshot(style)?;
@@ -516,6 +531,8 @@ impl Project {
                 p.sports_dataset = None;
                 p.fact_research = None;
                 p.data_story = None;
+                p.data_story_images.clear();
+                p.research_comparison = None;
                 p.reference_edit = None;
                 p.sports_build_mode=Default::default();
                 p.sports_media.clear();
@@ -536,6 +553,8 @@ impl Project {
                 p.sports_dataset = Some(dataset);
                 p.fact_research = None;
                 p.data_story = None;
+                p.data_story_images.clear();
+                p.research_comparison = None;
                 p.reference_edit = None;
                 p.sports_build_mode=mode;
                 p.sports_media = media;

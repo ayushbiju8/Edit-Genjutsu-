@@ -1367,6 +1367,13 @@ pub fn credits(project: &Project) -> Option<String> {
         count+=1;
         out.push_str(&crate::data_story::credits_for_project(story,project));
     }
+    if let Some(comparison)=&project.research_comparison {
+        count+=1;
+        match crate::research_comparison::credits_for_project(comparison,project) {
+            Ok(credits)=>out.push_str(&credits),
+            Err(_)=>out.push_str("WARNING: Research comparison snapshot invalid; no source claim is established.\n"),
+        }
+    }
     (count > 0).then_some(out)
 }
 pub async fn module() -> impl IntoResponse {

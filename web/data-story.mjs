@@ -1,5 +1,6 @@
 // Reviewed local structured comparisons. No lookup, network, model or source
-// media selection: values and attribution are supplied and reviewed by the user.
+// media discovery: values, attribution and optional row illustrations are reviewed locally.
+import {createDataStoryImageWidget} from "./data-story-images.mjs";
 export const DATA_STORY_DESIGN='data_story';
 export const MAX_DATA_STORY_IMPORT_BYTES=16*1024;
 const INVALID_TEXT=/[\p{Cc}\p{Cf}]/u;
@@ -67,10 +68,10 @@ export function syntheticDataStory(){
   {label:'Workshop C',value:154.25,source_title:'Original synthetic example'}
  ]};
 }
-let ctx,ui,approval=null,projectKey='',revisionKey=null,loading=false,importSerial=0,lastActive=false,importError='';
+let ctx,ui,images,approval=null,projectKey='',revisionKey=null,loading=false,importSerial=0,lastActive=false,importError='';
 export function dataStoryActive(){return $('provider')?.value==='local'&&$('localDesign')?.value===DATA_STORY_DESIGN;}
 export function dataStoryBusy(){return loading}
-function currentContext(){const c=ctx.getContext();return {projectId:c.projectId,revision:c.project?.revision}}
+function currentContext(){const c=ctx.getContext();return {projectId:c.projectId,revision:c.project?.revision,assets:c.project?.assets||[]}}
 function status(text,error=false){ui.status.textContent=text;ui.status.classList.toggle('data-story-error',error)}
 function invalidate(){approval=null;ui.review.checked=false;ui.narrate.checked=false;}
 function blank(){return {title:'',metric:'',unit:'',as_of:'',rows:[{label:'',value:'',source_title:'',source_url:''},{label:'',value:'',source_title:'',source_url:''}]}}
@@ -103,7 +104,7 @@ function addRow(row={}){
 function renderDraft(draft){
  ui.title.value=draft.title;ui.metric.value=draft.metric;ui.unit.value=draft.unit;ui.asOf.value=draft.as_of??'';
  ui.rows.replaceChildren();for(const row of draft.rows)addRow(row);
- invalidate();
+ invalidate();images?.reset();
 }
 function updateReview(){
  let story=null,error='';
@@ -125,7 +126,8 @@ function updateReview(){
  ui.orientation.hidden=!wide;
  if(wide)invalidate();
  const blocked=!!c.blocked||loading||!dataStoryActive();
- const matching=story&&approval&&approval.projectId===c.projectId&&approval.revision===c.project?.revision&&approval.fingerprint===JSON.stringify(story)&&ui.review.checked;
+ if(images.sync(story,currentContext(),blocked||wide||!c.project))invalidate();
+ const matching=story&&images.ready()&&approval&&approval.projectId===c.projectId&&approval.revision===c.project?.revision&&approval.fingerprint===JSON.stringify(story)&&ui.review.checked;
  ui.open.disabled=blocked||!c.project;
  ui.review.disabled=blocked||!story||wide||!c.project;
  ui.generate.disabled=blocked||!matching||wide||!c.project;
@@ -141,12 +143,13 @@ function updateReview(){
  if(dataStoryActive()&&(!matching||wide||blocked||!c.project))$('run').disabled=true;
  return matching&&!wide;
 }
-function edited(){importError='';invalidate();ctx.changed();syncDataStory();}
+function edited(){importError='';invalidate();images.reset();ctx.changed();syncDataStory();}
 export function dataStoryPayload(){
  if(!dataStoryActive())return null;
  const c=ctx.getContext();
  if(c.project?.width>c.project?.height)throw Error('Data Story requires a portrait project.');
- return reviewedDataStoryPayload(formData(),ui.review.checked?approval:null,currentContext());
+ const story=formData(),context=currentContext();
+ return {...reviewedDataStoryPayload(story,ui.review.checked?approval:null,context),...images.payload(story,context)};
 }
 export function syncDataStory(){
  if(!ui)return;
@@ -155,7 +158,7 @@ export function syncDataStory(){
   projectKey=nextKey;revisionKey=nextRev;importSerial++;importError='';
   let draft=blank();try{if(c.project?.data_story){draft=validateDataStory(c.project.data_story);$('provider').value='local';$('localDesign').disabled=false;$('localDesign').value=DATA_STORY_DESIGN}}catch{}
   renderDraft(draft);
- }else if(nextRev!==revisionKey){revisionKey=nextRev;importSerial++;importError='';invalidate();}
+ }else if(nextRev!==revisionKey){revisionKey=nextRev;importSerial++;importError='';invalidate();images.reset();}
  const active=dataStoryActive();
  const share=$('shareLabels');if(share){share.disabled=active;if(active)share.checked=false;}
  // Ignore unreviewed scopes for this local story, and bypass the generic
@@ -169,7 +172,7 @@ export function syncDataStory(){
   if(c.project?.data_story){refine.disabled=true;refine.title='Reviewed Data Story: edit clips manually or review and generate updated data.';}
   else refine.title='Revise this timeline without replacing it';
  }
- if(active!==lastActive){lastActive=active;invalidate();if(!active&&ui.dialog.open&&!loading)ui.dialog.close();}
+ if(active!==lastActive){lastActive=active;invalidate();images.reset();if(!active&&ui.dialog.open&&!loading)ui.dialog.close();}
  ui.open.hidden=!active;
  updateReview();
 }
@@ -181,9 +184,9 @@ function open(){
 async function importLocal(){
  const file=ui.import.files?.[0];ui.import.value='';
  if(!file||loading||!dataStoryActive())return;
- if(file.size>MAX_DATA_STORY_IMPORT_BYTES){importError='JSON file must be no larger than 16 KiB.';invalidate();ctx.changed();syncDataStory();return;}
+ if(file.size>MAX_DATA_STORY_IMPORT_BYTES){importError='JSON file must be no larger than 16 KiB.';invalidate();images.reset();ctx.changed();syncDataStory();return;}
  const serial=++importSerial,before=currentContext();
- loading=true;importError='';invalidate();ctx.changed();
+ loading=true;importError='';invalidate();images.reset();ctx.changed();
  try{
   const text=await file.text(),after=currentContext();
   if(serial!==importSerial||before.projectId!==after.projectId||before.revision!==after.revision||!dataStoryActive())throw Error('Project changed during import. Import again.');
@@ -196,9 +199,10 @@ export function initDataStory(options){
  const button=node('button','◈ Review comparison data','small-btn');button.id='dataStoryButton';button.type='button';design.parentElement.after(button);
  const dialog=node('dialog');dialog.id='dataStoryDialog';
  // Fixed markup only. Draft fields, rows, source labels and URLs use textContent.
- dialog.innerHTML='<h2>Data Story · reviewed comparison</h2><p class="muted">Build an editable portrait comparison from your own reviewed data. Enter one common metric and unit, then 2–4 exact values. The cited sources are supplied by you, not fetched or independently verified. No network, model, or external AI is used. Source URLs are optional and are stored with the edit and export credits; never paste private or authenticated URLs, tokens, or secrets.</p><p id="dataStoryOrientation" class="data-story-error" hidden>Data Story requires a portrait project. Open or create one before generating.</p><div class="data-story-fields"><label class="data-story-field">Story title<input id="dataStoryTitle" maxlength="42" autocomplete="off" placeholder="e.g. Compare on-road prices"></label><label class="data-story-field">Common metric<input id="dataStoryMetric" maxlength="42" autocomplete="off" placeholder="e.g. On-road price"></label><label class="data-story-field">Common unit<input id="dataStoryUnit" maxlength="12" autocomplete="off" placeholder="e.g. INR"></label><label class="data-story-field">As of (optional)<input id="dataStoryAsOf" maxlength="40" autocomplete="off" placeholder="e.g. 27 Dec 2026"></label></div><div id="dataStoryRows"></div><div class="data-story-actions"><button id="dataStoryAdd" type="button">＋ Comparison row</button><button id="dataStorySample" type="button">Load synthetic example</button><label class="small-btn data-story-file">Import local JSON<input id="dataStoryImport" type="file" accept=".json,application/json"></label></div><p class="muted">Tip: prefer 45 seconds for three or four rows, especially with narration. Short edits can be rejected to preserve reading time.</p><div id="dataStoryStatus" role="status"></div><section id="dataStorySummary" aria-label="Exact data to be generated"></section><label class="topic-check"><input type="checkbox" id="dataStoryReview"> I reviewed these exact values and sources. All rows use the same metric, unit and comparable basis. Generate a portrait Data Story, replacing the current timeline (Undo available).</label><label class="topic-check"><input type="checkbox" id="dataAutoNarrate" disabled> Automatically narrate the exact supplied data with configured local Piper (optional).</label><div class="dialog-actions"><button type="button" id="dataStoryClose">Close</button><button type="button" id="dataStoryGenerate" class="primary" disabled>Generate Data Story</button></div>';
+ dialog.innerHTML='<h2>Data Story · reviewed comparison</h2><p class="muted">Build an editable portrait comparison from your own reviewed data. Enter one common metric and unit, then 2–4 exact values. The cited sources are supplied by you, not fetched or independently verified. No network, model, or external AI is used. Source URLs are optional and are stored with the edit and export credits; never paste private or authenticated URLs, tokens, or secrets.</p><p id="dataStoryOrientation" class="data-story-error" hidden>Data Story requires a portrait project. Open or create one before generating.</p><div class="data-story-fields"><label class="data-story-field">Story title<input id="dataStoryTitle" maxlength="42" autocomplete="off" placeholder="e.g. Compare on-road prices"></label><label class="data-story-field">Common metric<input id="dataStoryMetric" maxlength="42" autocomplete="off" placeholder="e.g. On-road price"></label><label class="data-story-field">Common unit<input id="dataStoryUnit" maxlength="12" autocomplete="off" placeholder="e.g. INR"></label><label class="data-story-field">As of (optional)<input id="dataStoryAsOf" maxlength="40" autocomplete="off" placeholder="e.g. 27 Dec 2026"></label></div><div id="dataStoryRows"></div><div class="data-story-actions"><button id="dataStoryAdd" type="button">＋ Comparison row</button><button id="dataStorySample" type="button">Load synthetic example</button><label class="small-btn data-story-file">Import local JSON<input id="dataStoryImport" type="file" accept=".json,application/json"></label></div><p class="muted">Tip: prefer 45–60 seconds for three or four rows, especially with narration. Short edits can be rejected to preserve reading time.</p><div id="dataStoryStatus" role="status"></div><section id="dataStorySummary" aria-label="Exact data to be generated"></section><div id="dataStoryImages"></div><label class="topic-check"><input type="checkbox" id="dataStoryReview"> I reviewed these exact values and sources. All rows use the same metric, unit and comparable basis. Generate a portrait Data Story, replacing the current timeline (Undo available).</label><label class="topic-check"><input type="checkbox" id="dataAutoNarrate" disabled> Automatically narrate the exact supplied data with configured local Piper (optional).</label><div class="dialog-actions"><button type="button" id="dataStoryClose">Close</button><button type="button" id="dataStoryGenerate" class="primary" disabled>Generate Data Story</button></div>';
  document.body.append(dialog);
  ui={open:button,dialog,title:$('dataStoryTitle'),metric:$('dataStoryMetric'),unit:$('dataStoryUnit'),asOf:$('dataStoryAsOf'),rows:$('dataStoryRows'),add:$('dataStoryAdd'),sample:$('dataStorySample'),import:$('dataStoryImport'),status:$('dataStoryStatus'),summary:$('dataStorySummary'),orientation:$('dataStoryOrientation'),review:$('dataStoryReview'),narrate:$('dataAutoNarrate'),generate:$('dataStoryGenerate'),close:$('dataStoryClose')};
+ images=createDataStoryImageWidget($('dataStoryImages'),{onChange:()=>{invalidate();ctx.changed();syncDataStory()},onReview:()=>{ui.narrate.checked=false;ctx.changed();syncDataStory()}});
  renderDraft(blank());
  button.onclick=open;ui.close.onclick=()=>dialog.close();dialog.addEventListener('cancel',e=>{if(loading)e.preventDefault()});
  for(const el of [ui.title,ui.metric,ui.unit,ui.asOf])el.addEventListener('input',edited);

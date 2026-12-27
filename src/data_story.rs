@@ -1,7 +1,7 @@
 //! Local, user-supplied quantitative storytelling. No retrieval, inferred
 //! ranking, unit conversion, interpolation or claim of independent verification.
 use crate::{graphics::{GraphicEase,GraphicItem,GraphicKind,GraphicLayout,GraphicSpec,GraphicTheme},
-    model::{Clip,Command,Project},presentation::ScenePresentation,typography::Typography};
+    model::{Asset,Clip,Command,Project},presentation::ScenePresentation,typography::Typography};
 use serde::{Deserialize,Serialize};
 use std::collections::HashSet;
 
@@ -24,6 +24,40 @@ pub struct DataRow {
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub source_url:Option<String>,
 }
+/// Explicitly reviewed association with already-imported image media.
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DataStoryImage {
+    pub row_index:usize,
+    pub asset_id:String,
+}
+
+fn eligible_image(a:&Asset)->bool{
+    let id=&a.id;
+    let id_valid=id.len()==32&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b));
+    let exact_url=id_valid&&["png","jpg","jpeg","webp"].iter().any(|ext|a.url==format!("/media/{id}.{ext}"));
+    a.kind=="image"&&exact_url&&clean(&a.name,512)&&a.efhub_capture.is_none()&&a.voiceover.is_none()
+        &&a.source.as_ref().is_none_or(|s|[&s.author,&s.license,&s.title,&s.source_id,&s.page,&s.license_url].iter().all(|x|clean(x,512)))
+}
+
+pub fn validate_images(story:&DataStory,assets:&[Asset],mappings:&[DataStoryImage],confirmed:bool)->Result<(),String>{
+    if mappings.len()>4||mappings.len()>story.rows.len()||(!mappings.is_empty()&&!confirmed){
+        return Err("Review and confirm all row-image associations; choose at most one illustration per row".into());
+    }
+    let mut rows=HashSet::new();
+    let mut ids=HashSet::new();
+    for m in mappings{
+        if m.row_index>=story.rows.len()||!rows.insert(m.row_index)||!ids.insert(&m.asset_id){
+            return Err("Each illustration needs a distinct valid row and current-project image".into());
+        }
+        let mut matching=assets.iter().filter(|a|a.id==m.asset_id);
+        if !matching.next().is_some_and(eligible_image)||matching.next().is_some(){
+            return Err("Illustrations must be eligible current-project images with valid local import URLs".into());
+        }
+    }
+    Ok(())
+}
+
 fn clean(s:&str,max:usize)->bool{
     !s.is_empty() && s==s.trim() && s.chars().count()<=max
         && !s.chars().any(|c|c.is_control()||matches!(c,
@@ -96,7 +130,11 @@ fn card(at:f64,dur:f64,label:&str,value:&str,source:&str,accent:&str,hero:bool)-
 }
 pub struct DataTimeline{pub project:Project,pub requested:f64,pub rows:usize}
 pub fn compose(snapshot:&Project,story:&DataStory,requested:f64)->Result<DataTimeline,String>{
+    compose_with_images(snapshot,story,requested,&[],false)
+}
+pub fn compose_with_images(snapshot:&Project,story:&DataStory,requested:f64,mappings:&[DataStoryImage],confirmed:bool)->Result<DataTimeline,String>{
     validate(story)?;
+    validate_images(story,&snapshot.assets,mappings,confirmed)?;
     if snapshot.is_landscape(){return Err("Data Story uses portrait format; choose 9:16 before generating".into());}
     if !requested.is_finite()||!(15. ..=60.).contains(&requested)||![24,25,30].contains(&snapshot.fps){
         return Err("Data Story requires 15–60 seconds at a supported frame rate".into());
@@ -127,7 +165,10 @@ pub fn compose(snapshot:&Project,story:&DataStory,requested:f64)->Result<DataTim
         lengths[i]+=1;surplus-=1;
     }
     let mut p=snapshot.apply(Command::Reset{title:story.title.clone(),duration:total as f64/f,brief:"User-reviewed Data Story (not independently verified)".into()})?;
-    p.data_story=Some(story.clone());let mut start=0u32;
+    p.data_story=Some(story.clone());
+    p.data_story_images=mappings.to_vec();
+    p.data_story_images.sort_by_key(|m|m.row_index);
+    let mut start=0u32;
     let accents=["#69e7ce","#8ab9ff","#e4bd82","#c4a9ff"];
     for (i,&len) in lengths.iter().enumerate(){
         let at=start as f64/f;let dur=len as f64/f;
@@ -151,8 +192,40 @@ pub fn compose(snapshot:&Project,story:&DataStory,requested:f64)->Result<DataTim
             p.clips.push(chart);
         }else{
             let r=&story.rows[i-1];
-            p.clips.push(card(at,dur,&r.label,&display_value(r.value,&story.unit),
-                &format!("User-supplied · Source: {}",r.source_title),accent,i%2==1));
+            let hero=i%2==1;
+            let mut row_card=card(at,dur,&r.label,&display_value(r.value,&story.unit),
+                &format!("User-supplied · Source: {}",r.source_title),accent,hero);
+            if let Some(m)=mappings.iter().find(|m|m.row_index==i-1){
+                // Native fact-card aperture, independent from the reviewed source
+                // card. Keep the entire original foreground, never cover/crop.
+                let mut image=Clip::new("Media",at,dur,"");
+                image.asset_id=m.asset_id.clone();image.style="media".into();
+                image.motion="none".into();image.color=accent.into();
+                image.effects.fit="contain".into();image.effects.frame=false;
+                image.effects.inset=Some(if hero{
+                    crate::effects::MediaInset{x:0.07,y:0.46,width:0.86,height:0.46}
+                }else{
+                    crate::effects::MediaInset{x:0.07,y:0.07,width:0.86,height:0.49}
+                });
+                // Bounded scale keyframes preserve contain-fit at all frames.
+                let (from,to)=if hero{(0.96,1.)}else{(1.,0.96)};
+                image.keyframes=vec![
+                    crate::keyframes::Keyframe::new(crate::keyframes::Property::Scale,0,from,[0.42,0.,0.58,1.]),
+                    crate::keyframes::Keyframe::new(crate::keyframes::Property::Scale,len-1,to,crate::keyframes::LINEAR),
+                ];
+                p.clips.push(image);
+                row_card.y=0.;row_card.scale=1.;
+                p.clips.push(row_card);
+                // Distinguish illustration from evidence on the face of the
+                // video; the label lives in the gap between photo and card.
+                let mut label=Clip::new("Graphics",at,dur,"USER-SELECTED ILLUSTRATION");
+                label.style="paper".into();label.motion="none".into();label.rotation=0.05_f64.to_degrees();
+                label.y=if hero{-551.}else{-241.};
+                label.typography=Some(Typography{size:32,weight:700,color:"#f6f4ec".into(),plate:false,shadow:true,max_lines:1,
+                    enter:"none".into(),enter_frames:0,exit:"none".into(),exit_frames:0,..Typography::default()});
+                p.clips.push(label);
+            }else{
+            p.clips.push(row_card);
             // Metric sits above/below the central card's safe zone; exact
             // row label and value remain intact on the card.
             let mut heading=Clip::new("Graphics",at,dur,&story.metric);
@@ -161,6 +234,7 @@ pub fn compose(snapshot:&Project,story:&DataStory,requested:f64)->Result<DataTim
             heading.typography=Some(Typography{size:64,weight:700,color:"#f6f4ec".into(),plate:false,shadow:true,
                 max_lines:2,enter:"rise".into(),enter_frames:14,..Typography::default()});
             p.clips.push(heading);
+            }
         }
         start+=len;
     }
@@ -195,6 +269,14 @@ pub fn credits_for_project(story:&DataStory,project:&Project)->String{
     }else{
         out.push_str("Snapshot check: matching original comparison chart and row cards remain in the timeline. This does not verify the source claims, later edits, visibility or narration.\n");
     }
+    if !project.data_story_images.is_empty(){
+        out.push_str("\nUSER-SELECTED ILLUSTRATIONS (ASSOCIATED BY THE USER, NOT FACTUAL PROOF)\nThese associations reflect the reviewed input snapshot, not verification of the image, its depicted subject, edited timeline or numeric claim. Existing licensed image attribution appears separately if applicable.\n");
+        for m in &project.data_story_images{
+            if let Some(row)=story.rows.get(m.row_index){
+                out.push_str(&format!("{}: user-selected illustration\n",row.label));
+            }
+        }
+    }
     out
 }
 
@@ -223,6 +305,89 @@ mod tests{
         let mut x=s.clone();x.rows[0].source_title="a\u{061c}b".into();assert!(validate(&x).is_err());
         let mut j=serde_json::to_value(&s).unwrap();j["rows"][0]["unknown"]=serde_json::json!(true);
         assert!(serde_json::from_value::<DataStory>(j).is_err());
+    }
+    fn image(n:u8)->Asset{
+        let id=format!("{n:032x}");
+        Asset{id:id.clone(),name:format!("Private photo {n}.png"),kind:"image".into(),url:format!("/media/{id}.png"),
+            duration:0.,source:None,efhub_capture:None,voiceover:None}
+    }
+    fn map(i:usize,a:&Asset)->DataStoryImage{DataStoryImage{row_index:i,asset_id:a.id.clone()}}
+    #[test]fn strict_associations(){
+        let s=fixture();let mut p=Project::default();
+        let a=image(1);let b=image(2);p.assets=vec![a.clone(),b.clone()];
+        let good=vec![map(0,&a),map(2,&b)];
+        assert!(validate_images(&s,&p.assets,&good,true).is_ok());
+        assert!(validate_images(&s,&p.assets,&good,false).is_err());
+        assert!(validate_images(&s,&p.assets,&[],false).is_ok());
+        for mappings in [vec![map(0,&a),map(0,&b)],vec![map(0,&a),map(1,&a)],vec![map(3,&a)],vec![map(0,&image(8))]]{
+            assert!(validate_images(&s,&p.assets,&mappings,true).is_err());
+        }
+        for bad in [Asset{kind:"video".into(),..a.clone()},Asset{url:"https://example.org/x.png".into(),..a.clone()},
+            Asset{url:format!("/media/{}.png?x",a.id),..a.clone()},Asset{url:b.url.clone(),..a.clone()},
+            Asset{url:format!("/media/{}.svg",a.id),..a.clone()},Asset{name:"\nInjected".into(),..a.clone()}]{
+            assert!(validate_images(&s,&[bad,b.clone()],&good,true).is_err());
+        }
+        assert!(validate_images(&s,&[a.clone(),a.clone(),b.clone()],&good,true).is_err());
+        assert!(serde_json::from_value::<DataStoryImage>(serde_json::json!({"row_index":0,"asset_id":a.id,"remote_url":"https://example.org/x"})).is_err());
+        let mut orphan=p.clone();orphan.data_story_images=good.clone();assert!(orphan.validate().is_err());
+        assert_eq!(p,Project{assets:vec![a,b],..Project::default()});
+    }
+    #[test]fn mapped_illustrations_preserve_exact_scenes_and_snapshot(){
+        let s=fixture();let a=image(1);let b=image(2);let unused=image(3);
+        let snapshot=Project{assets:vec![a.clone(),b.clone(),unused.clone()],..Project::default()};
+        for fps in [24,25,30]{
+            let mut before=snapshot.clone();before.fps=fps;
+            let plain=compose(&before,&s,60.).unwrap().project;
+            let mapped=compose_with_images(&before,&s,60.,&[map(1,&b),map(0,&a)],true).unwrap().project;
+            assert_eq!(before.assets,mapped.assets);
+            assert_eq!(mapped.data_story_images,[map(0,&a),map(1,&b)]);
+            let scenes=mapped.clips.iter().filter(|c|c.track=="Scenes").collect::<Vec<_>>();
+            let old_scenes=plain.clips.iter().filter(|c|c.track=="Scenes").collect::<Vec<_>>();
+            assert_eq!(scenes.iter().map(|c|(c.start,c.duration,&c.text,&c.narration)).collect::<Vec<_>>(),
+                old_scenes.iter().map(|c|(c.start,c.duration,&c.text,&c.narration)).collect::<Vec<_>>());
+            assert_eq!(mapped.duration,plain.duration);
+            for (row,img) in [(0,&a),(1,&b)]{
+                let c=mapped.clips.iter().find(|c|c.asset_id==img.id).unwrap();
+                assert_eq!((c.start,c.duration),(scenes[row+1].start,scenes[row+1].duration));
+                assert_eq!(c.effects.fit,"contain");assert!(!c.effects.frame);assert!(c.effects.inset.is_some());
+                assert!(c.keyframes.iter().all(|k|k.value>=0.96&&k.value<=1.));
+                assert!(mapped.clips.iter().any(|v|v.text=="USER-SELECTED ILLUSTRATION"&&v.start==c.start&&v.duration==c.duration));
+            }
+            assert!(!mapped.clips.iter().any(|c|c.asset_id==unused.id));
+            assert_eq!(mapped.clips.iter().filter(|c|!c.asset_id.is_empty()).count(),2);
+            let chart=|p:&Project|p.clips.iter().find_map(|c|c.graphic.clone()).unwrap();
+            assert_eq!(chart(&mapped),chart(&plain));assert!(plain.data_story_images.is_empty());
+            let credits=crate::sources::credits(&mapped).unwrap();assert!(credits.contains("NOT FACTUAL PROOF"));
+            for img in [&a,&b,&unused]{assert!(!credits.contains(&img.name));assert!(!credits.contains(&img.id));}
+            assert!(credits.contains("Alpha: user-selected illustration")&&credits.contains("Beta: user-selected illustration"));
+            assert!(!credits.contains("Gamma: user-selected illustration"));
+            let restored:Project=serde_json::from_str(&serde_json::to_string(&mapped).unwrap()).unwrap();assert_eq!(restored,mapped);
+            let reset=mapped.apply(Command::Reset{title:"New".into(),duration:20.,brief:"".into()}).unwrap();
+            assert!(reset.data_story.is_none()&&reset.data_story_images.is_empty());
+            assert!(reset.clips.is_empty());assert_eq!(reset.assets,mapped.assets);
+        }
+    }
+    #[test]fn associated_licensed_and_local_credit_separation(){
+        // Original fixture provenance, no external URL is fetched. A real
+        // source import is validated by the separate Commons import tests.
+        let local=image(1);
+        let licensed=Asset{source:Some(crate::sources::Provenance{
+            source_id:"commons:42".into(),title:"Synthetic licensed illustration".into(),
+            author:"Fixture creator".into(),page:"https://commons.wikimedia.org/wiki/File:Synthetic-fixture.png".into(),
+            license:"CC BY 4.0".into(),license_url:"https://creativecommons.org/licenses/by/4.0/".into(),
+        }),..image(2)};
+        let unrelated=Asset{source:Some(crate::sources::Provenance{
+            title:"Unrelated licensed fixture".into(),..licensed.source.clone().unwrap()
+        }),..image(3)};
+        let snapshot=Project{assets:vec![local.clone(),licensed.clone(),unrelated.clone()],..Project::default()};
+        let story=fixture();
+        let p=compose_with_images(&snapshot,&story,60.,&[map(0,&local),map(1,&licensed)],true).unwrap().project;
+        let out=crate::sources::credits(&p).unwrap();
+        assert!(out.contains("Synthetic licensed illustration")&&out.contains("Fixture creator")
+            &&out.contains("CC BY 4.0")&&out.contains("https://creativecommons.org/licenses/by/4.0/"));
+        assert!(out.contains("Alpha: user-selected illustration")&&out.contains("Beta: user-selected illustration")&&out.contains("NOT FACTUAL PROOF"));
+        assert!(!out.contains(&unrelated.source.unwrap().title));
+        for asset in [&local,&licensed]{assert!(!out.contains(&asset.id)&&!out.contains(&asset.name));}
     }
     #[test]fn native_frame_coverage_and_credit_snapshot(){
         let s=fixture();

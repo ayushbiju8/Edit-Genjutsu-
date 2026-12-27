@@ -10,6 +10,7 @@ mod graphics;
 mod footage;
 mod fact_explainer;
 mod data_story;
+mod research_comparison;
 mod topic_research;
 mod reference_style;
 mod reference_edit;
@@ -292,6 +293,9 @@ async fn reference_preview(State(a):State<App>,headers:HeaderMap,Json(r):Json<Re
 }
 async fn fact_card_js_module() -> impl IntoResponse {
     ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/fact-card.mjs"))
+}
+async fn data_story_images_js_module() -> impl IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/data-story-images.mjs"))
 }
 async fn data_story_js_module() -> impl IntoResponse {
     ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/data-story.mjs"))
@@ -692,6 +696,20 @@ struct Generate {
     #[serde(default)]
     data_story_revision: Option<u64>,
     #[serde(default)]
+    data_story_images: Vec<data_story::DataStoryImage>,
+    #[serde(default)]
+    data_story_images_confirmed: bool,
+    #[serde(default)]
+    research_comparison_review_id: Option<String>,
+    #[serde(default)]
+    research_comparison_property_id: Option<String>,
+    #[serde(default)]
+    research_comparison_confirmed: bool,
+    #[serde(default)]
+    research_comparison_project_id: Option<String>,
+    #[serde(default)]
+    research_comparison_revision: Option<u64>,
+    #[serde(default)]
     reference_asset_id: Option<String>,
     #[serde(default)]
     reference_authorized: bool,
@@ -714,7 +732,7 @@ fn job_skills(root: &FsPath, provider: &str, selections: &[skill_library::SkillR
     skill_library::selected_context(root, selections)
 }
 async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Generate>) -> Api<Value> {
-    if (g.brief.trim().is_empty() && !matches!(g.local_design, typography::LocalDesign::Sports | typography::LocalDesign::Highlights | typography::LocalDesign::FactExplainer | typography::LocalDesign::DataStory) && g.footage_asset_id.is_none())
+    if (g.brief.trim().is_empty() && !matches!(g.local_design, typography::LocalDesign::Sports | typography::LocalDesign::Highlights | typography::LocalDesign::FactExplainer | typography::LocalDesign::DataStory | typography::LocalDesign::ResearchComparison) && g.footage_asset_id.is_none())
         || g.brief.len() > 8000
         || !g.duration.is_finite()
         || g.duration < 5.
@@ -749,10 +767,34 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
             return Err(conflict("Project or revision changed; review your data again"));
         }
         let story=g.data_story.as_ref().ok_or_else(||err("Import or enter a reviewed Data Story first"))?;
-        Some(data_story::compose(&i.p,story,g.duration).map_err(err)?)
+        if g.data_story_images.is_empty() && g.data_story_images_confirmed {
+            return Err(err("No reviewed image associations were selected"));
+        }
+        Some(data_story::compose_with_images(&i.p,story,g.duration,&g.data_story_images,g.data_story_images_confirmed).map_err(err)?)
     } else {
-        if g.data_story.is_some() || g.data_story_confirmed || g.data_story_project_id.is_some() || g.data_story_revision.is_some() {
+        if g.data_story.is_some() || g.data_story_confirmed || g.data_story_project_id.is_some() || g.data_story_revision.is_some() || !g.data_story_images.is_empty() || g.data_story_images_confirmed {
             return Err(err("Reviewed data belongs to the Data Story local theme"));
+        }
+        None
+    };
+    let comparison_plan=if g.local_design==typography::LocalDesign::ResearchComparison {
+        if g.provider!="local" || !g.research_comparison_confirmed || !skills.is_empty() || g.share_skills
+            || g.share_asset_labels || g.audio_roles.is_some() || g.visual_asset_ids.is_some()
+            || g.footage_asset_id.is_some() || g.caption_mode!=transcribe::CaptionMode::Segment {
+            return Err(err("Research Comparison is local-only; explicitly review the server-sourced common quantity and do not use unrelated media or model scopes"));
+        }
+        if headers.get("x-eg-project").is_none() || g.research_comparison_project_id.as_deref()!=Some(i.active_id.as_str())
+            || g.research_comparison_revision!=Some(i.p.revision) {
+            return Err(conflict("Project or revision changed; research and review the comparison again"));
+        }
+        let review=g.research_comparison_review_id.as_deref().ok_or_else(||err("Research and review exact public quantities first"))?;
+        let property=g.research_comparison_property_id.as_deref().ok_or_else(||err("Choose one common property to compare"))?;
+        let snapshot=a.topic_research.selected_comparison(&i.active_id,i.p.revision,review,property).await.map_err(err)?;
+        Some(research_comparison::compose(&i.p,&snapshot,g.duration).map_err(err)?)
+    }else{
+        if g.research_comparison_review_id.is_some()||g.research_comparison_property_id.is_some()||g.research_comparison_confirmed
+            ||g.research_comparison_project_id.is_some()||g.research_comparison_revision.is_some(){
+            return Err(err("Public comparison review requires the local Research Comparison theme"));
         }
         None
     };
@@ -782,7 +824,7 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
         if g.reference_asset_id.is_some()||g.reference_authorized||g.reference_soft_backdrop{return Err(err("Reference options require Reference Edit theme"));}
         None
     };
-    let footage = if reference_pair.is_some()||data_plan.is_some(){None}else{highlight_source(&i.p.assets, &g).map_err(err)?};
+    let footage = if reference_pair.is_some()||data_plan.is_some()||comparison_plan.is_some(){None}else{highlight_source(&i.p.assets, &g).map_err(err)?};
     if g.local_design == typography::LocalDesign::Sports {
         if g.visual_asset_ids.is_some() {
             return Err(err(
@@ -830,7 +872,7 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
         &mut i,
         "Director",
         "planning",
-        if reference_pair.is_some() { "Preparing reference-style edit from separate raw footage" } else if fact_plan.is_some() { "Preparing native video from the reviewed public fact pack" } else if data_plan.is_some() { "Preparing a native comparison from reviewed user-supplied values" } else if footage.is_some() { "Preparing a local edit of the imported footage" } else { "Reading brief and requesting creative plan" },
+        if reference_pair.is_some() { "Preparing reference-style edit from separate raw footage" } else if fact_plan.is_some() { "Preparing native video from the reviewed public fact pack" } else if data_plan.is_some() { "Preparing a native comparison from reviewed user-supplied values" } else if comparison_plan.is_some() { "Preparing a native comparison from reviewed Wikidata structured quantities" } else if footage.is_some() { "Preparing a local edit of the imported footage" } else { "Reading brief and requesting creative plan" },
         None,
     );
     if !skills.is_empty() { event(&mut i, "Director", "planning", &format!("Loaded {} explicitly approved skill guide(s) for the structured planner", skills.len()), None); }
@@ -842,6 +884,8 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
             run_fact_workers(&a,plan).await
         } else if let Some(plan)=data_plan {
             run_data_workers(&a,plan).await
+        } else if let Some(plan)=comparison_plan {
+            run_comparison_workers(&a,plan).await
         } else {
             match footage {
                 Some(asset) => run_highlight_workers(&a, g, asset).await,
@@ -891,8 +935,8 @@ async fn revise(State(a): State<App>, headers: HeaderMap, Json(r): Json<Revise>)
     {
         return Err(conflict("Finish the active job or media import first"));
     }
-    if i.p.data_story.is_some() {
-        return Err(err("Reviewed Data Story uses local manual clip edits. Review updated source data and generate again instead of automatically rewriting its factual comparison."));
+    if i.p.data_story.is_some() || i.p.research_comparison.is_some() {
+        return Err(err("Reviewed comparison stories use local manual clip edits. Review updated source data and generate again instead of automatically rewriting the factual comparison."));
     }
     let skills = job_skills(&a.root, &r.provider, &r.skill_selections, r.share_skills).map_err(err)?;
     let scope = revision::Scope::new(&i.p, r.clip_id.as_deref()).map_err(err)?;
@@ -1004,8 +1048,46 @@ async fn job_commit(a: &App, w: &str, cmd: Command, msg: &str) -> Result<(), Str
     sleep(Duration::from_millis(100)).await;
     Ok(())
 }
+async fn run_comparison_workers(a:&App,plan:research_comparison::ResearchComparisonTimeline)->Result<(),String>{
+    job_event(a,"Assets","editing",&format!("Reviewed Wikidata quantity statements from {} distinct public entities; no independent fact verification",plan.rows)).await;
+    job_event(a,"Script","editing","Using the exact admitted values, common unit and source identifiers; no invented ranking").await;
+    job_event(a,"Motion","editing","Preparing native editable comparison cards and original abstract composition").await;
+    let mut i=a.inner.lock().await;
+    if a.cancel.load(Ordering::SeqCst)||plan.project.revision!=i.p.revision.checked_add(1).ok_or("Revision overflow")? {
+        return Err("Timeline changed or editing was cancelled; previous project preserved".into());
+    }
+    plan.project.validate()?;
+    let mut history=i.history.clone();history.push(i.p.clone());projects::bound(&mut history);
+    save_current(&a.root,&i,&plan.project,&history,&[])?;
+    i.history=history;i.redo.clear();i.p=plan.project;
+    let clips=i.p.clips.clone();
+    for c in &clips {
+        let (worker,message)=match c.track.as_str(){
+            "Scenes"=>("Script","Placed editable common-unit source scene and authored script"),
+            "Media"=>("Assets","Placed original native abstract motion"),
+            "Graphics" if c.graphic.is_some()=>("Motion","Placed exact editable reviewed Wikidata comparison chart"),
+            "Graphics"=>("Motion","Placed exact source value and item/revision attribution"),
+            _=>("Motion","Placed native comparison layer"),
+        };
+        event(&mut i,worker,"committed",message,Some(c));
+    }
+    event(&mut i,"Script","done","Exact reviewed quantities and authored scripts saved",None);
+    event(&mut i,"Assets","done","Original abstract motion only; no invented footage",None);
+    event(&mut i,"Motion","done","Zero-based common-unit chart and source cards committed",None);
+    event(&mut i,"Captions","done","Exact source values are visible; no inferred speech captions",None);
+    event(&mut i,"Colour","done","Native comparison palette applied",None);
+    event(&mut i,"Sound","done","No soundtrack invented; optional local authored-script narration can follow",None);
+    if i.p.duration+0.001<plan.requested {
+        let d=i.p.duration;
+        event(&mut i,"Cut","done",&format!("Limited the edit to {d:.1}s of admitted values instead of unsupported filler"),None);
+    }else{event(&mut i,"Cut","done","Reviewed Comparison covers the requested frame duration",None);}
+    event(&mut i,"QA","done","Validated reviewed source snapshot, common unit and editable chart; export checks follow encoding",None);
+    event(&mut i,"Director","done","Reviewed Research Comparison ready",None);
+    Ok(())
+}
+
 async fn run_data_workers(a:&App,plan:data_story::DataTimeline)->Result<(),String>{
-    job_event(a,"Assets","editing",&format!("Reviewed user-supplied comparison: {} rows. No sources fetched or independently verified.",plan.rows)).await;
+    job_event(a,"Assets","editing",&format!("Reviewed user-supplied comparison: {} rows, {} explicit image association(s). No sources fetched or independently verified.",plan.rows,plan.project.data_story_images.len())).await;
     job_event(a,"Script","editing","Building exact supplied value scenes and a common-unit comparison; no inferred claims").await;
     job_event(a,"Motion","editing","Preparing editable original comparison graphics").await;
     let mut i=a.inner.lock().await;
@@ -1020,6 +1102,7 @@ async fn run_data_workers(a:&App,plan:data_story::DataTimeline)->Result<(),Strin
     for c in &clips{
         let (worker,message)=match c.track.as_str(){
             "Scenes"=>("Script","Placed editable scene and supplied-data narration script"),
+            "Media" if !c.asset_id.is_empty()=>("Assets","Placed explicitly associated local illustration; not factual proof"),
             "Media"=>("Assets","Placed original native abstract composition"),
             "Graphics" if c.graphic.is_some()=>("Motion","Placed exact editable common-unit comparison chart"),
             "Graphics"=>("Motion","Placed supplied metric and source disclosure"),
@@ -1028,7 +1111,7 @@ async fn run_data_workers(a:&App,plan:data_story::DataTimeline)->Result<(),Strin
         event(&mut i,worker,"committed",message,Some(c));
     }
     event(&mut i,"Script","done","Supplied values and scene scripts saved; sources not independently verified",None);
-    event(&mut i,"Assets","done","Original local abstract motion only; no remote media requested",None);
+    event(&mut i,"Assets","done","Original abstract motion or explicitly selected local illustrations; no remote media requested",None);
     event(&mut i,"Motion","done","Comparison chart and supplied-data cards committed",None);
     event(&mut i,"Captions","done","Exact supplied values are visible; no inferred speech captions",None);
     event(&mut i,"Colour","done","Native comparison palette applied",None);
@@ -3519,8 +3602,10 @@ async fn main() {
         .route("/fact-card.mjs", get(fact_card_js_module))
         .route("/topic-research.mjs", get(topic_research_js_module))
         .route("/data-story.mjs", get(data_story_js_module))
+        .route("/data-story-images.mjs", get(data_story_images_js_module))
         .route("/api/topic-research/search", post(topic_research::search).layer(DefaultBodyLimit::max(4096)))
         .route("/api/topic-research/resolve", post(topic_research::resolve).layer(DefaultBodyLimit::max(4096)))
+        .route("/api/research-comparison/research", post(topic_research::research_comparison).layer(DefaultBodyLimit::max(4096)))
         .route("/skills.mjs", get(skill_js_module))
         .route("/api/skills", get(skill_library::list))
         .route("/api/skills/detail", post(skill_library::detail))

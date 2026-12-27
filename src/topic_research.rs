@@ -1,7 +1,7 @@
 //! Explicit public-topic research against the official Wikidata Action API.
 //! Only bounded structured statements and their provenance are retained. No
 //! arbitrary URL fetching, webpage prose, model inference, or private media.
-use crate::{Api,App,ErrApi,conflict,err,require_context};
+use crate::{Api,App,ErrApi,conflict,err,require_context, research_comparison::{self,ResearchComparison}};
 use axum::{Json,extract::State,http::HeaderMap};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
@@ -49,9 +49,12 @@ struct Search{
 }
 #[derive(Clone)]
 struct BoundPack{project_id:String,revision:u64,created:Instant,pack:FactPack}
+/// Separate from single-topic search/pack: never replaces or reuses that gate.
+struct BoundComparison{project_id:String,revision:u64,created:Instant,id:String,comparisons:Vec<ResearchComparison>}
 
 pub struct Manager{
     permit:Semaphore,search:Mutex<Option<Search>>,pack:Mutex<Option<BoundPack>>,
+    comparison:Mutex<Option<BoundComparison>>,
     #[cfg(test)]pub(crate) fixture:Mutex<Option<ResearchFixture>>,
     #[cfg(test)]requests:Mutex<Vec<(RequestKind,Vec<(String,String)>)>>,
 }
@@ -60,7 +63,7 @@ pub struct Manager{
 pub(crate) struct ResearchFixture{pub search:Value,pub entity:Value,pub labels:Value}
 impl Manager{
     pub fn new()->Self{
-        Self{permit:Semaphore::new(1),search:Mutex::new(None),pack:Mutex::new(None),
+        Self{permit:Semaphore::new(1),search:Mutex::new(None),pack:Mutex::new(None),comparison:Mutex::new(None),
             #[cfg(test)]fixture:Mutex::new(None),#[cfg(test)]requests:Mutex::new(Vec::new())}
     }
     /// Only the server-created, unexpired pack for this exact project revision
@@ -72,6 +75,19 @@ impl Manager{
             &&b.created.elapsed()<PACK_TTL).ok_or("Research pack is missing, expired or stale; research and review again")?;
         Ok(b.pack.clone())
     }
+    /// Only a server-admitted snapshot for the exact active revision may be used.
+    /// Caller must check current project context and explicitly select a property.
+    pub async fn selected_comparison(&self,project_id:&str,revision:u64,review_id:&str,property_id:&str)->Result<ResearchComparison,String>{
+        if !valid_opaque(review_id){return Err("Invalid comparison review ID".into());}
+        let state=self.comparison.lock().await;
+        let b=state.as_ref().filter(|b|b.project_id==project_id&&b.revision==revision&&b.id==review_id
+            &&b.created.elapsed()<PACK_TTL).ok_or("Comparison review is missing, expired or stale; research and review again")?;
+        let snapshot=b.comparisons.iter().find(|c|c.property_id==property_id)
+            .ok_or("Property was not offered in this reviewed comparison")?;
+        research_comparison::validate(snapshot)?;
+        Ok(snapshot.clone())
+    }
+
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,11 +124,34 @@ fn context(a:&App,i:&crate::Inner,h:&HeaderMap,project_id:&str,revision:u64)->Re
     crate::sources::web_idle(a,i)
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum RequestKind{Search,Identity,Entity,Labels}
+enum RequestKind{Search,Identity,Entity,Labels,Comparison}
+/// Public API diagnostics are local, fixed text, never provider-supplied
+/// details. Match only exact known codes. Unknown/malformed responses retain
+/// a generic error; no retry, alternative endpoint, or fallback is attempted.
+fn wikidata_api_error(data:&Value)->Option<&'static str>{
+    let error=data.get("error")?;
+    Some(match error.get("code").and_then(Value::as_str){
+        Some("maxlag"|"readonly"|"readonlytext")=>
+            "Wikidata is temporarily busy or unavailable; try again later manually. No automatic retry.",
+        Some("ratelimited")=>
+            "Wikidata is rate limiting requests; wait and try again later manually. No automatic retry.",
+        Some("badvalue"|"badrequest"|"missingparam"|"invalid-entity-id"|"toomanyvalues"|"paramvalidator-badvalue")=>
+            "Wikidata rejected the request parameters; verify the public topic or exact QIDs before trying again manually. No automatic retry.",
+        Some("missingtitle"|"no-such-entity")=>
+            "Wikidata could not find a requested item; verify the exact public QIDs before trying again manually. No automatic retry.",
+        Some("permissiondenied"|"readapidenied"|"blocked"|"autoblocked")=>
+            "Wikidata denied access to this request; respect the provider restriction. No automatic retry.",
+        _=>"Wikidata reported an API error; no automatic retry",
+    })
+}
+fn check_api_response(data:Value)->Result<Value,String>{
+    if let Some(message)=wikidata_api_error(&data){return Err(message.into());}
+    Ok(data)
+}
 async fn request_json(manager:&Manager,kind:RequestKind,params:&[(&str,&str)],limit:usize)->Result<Value,String>{
     #[cfg(test)]if let Some(f)=manager.fixture.lock().await.as_ref(){
         manager.requests.lock().await.push((kind,params.iter().map(|(k,v)|(k.to_string(),v.to_string())).collect()));
-        return Ok(match kind{RequestKind::Search=>f.search.clone(),RequestKind::Identity|RequestKind::Entity=>f.entity.clone(),RequestKind::Labels=>f.labels.clone()});
+        return check_api_response(match kind{RequestKind::Search=>f.search.clone(),RequestKind::Identity|RequestKind::Entity|RequestKind::Comparison=>f.entity.clone(),RequestKind::Labels=>f.labels.clone()});
     }
     #[cfg(not(test))]let _=(manager,kind);
     // Official endpoint only. Existing client enforces HTTPS, trusted CA,
@@ -127,11 +166,10 @@ async fn request_json(manager:&Manager,kind:RequestKind,params:&[(&str,&str)],li
         bytes.extend_from_slice(&chunk);
     }
     let data:Value=serde_json::from_slice(&bytes).map_err(|_|"Wikidata returned invalid structured data")?;
-    if data.get("error").is_some(){return Err("Wikidata reported an API error; no automatic retry".into());}
-    Ok(data)
+    check_api_response(data)
 }
 fn parse_search(data:&Value,topic:&str)->Result<(Vec<Candidate>,Option<String>),String>{
-    if data.get("error").is_some(){return Err("Wikidata search unavailable".into());}
+    if let Some(message)=wikidata_api_error(data){return Err(message.into());}
     let rows=data.get("search").and_then(Value::as_array).ok_or("Wikidata search results missing")?;
     if rows.len()>MAX_CANDIDATES{return Err("Wikidata returned too many search results".into());}
     let mut candidates=Vec::new();let mut seen=HashSet::new();
@@ -158,7 +196,7 @@ fn parse_search(data:&Value,topic:&str)->Result<(Vec<Candidate>,Option<String>),
 /// fallback. The response must identify the requested existing item exactly.
 fn parse_identity(data:&Value,q:&str)->Result<Candidate,String>{
     if !valid_qid(q){return Err("Invalid exact Wikidata QID".into());}
-    if data.get("error").is_some(){return Err("Wikidata reported an API error; no automatic retry".into());}
+    if let Some(message)=wikidata_api_error(data){return Err(message.into());}
     if data.get("redirects").is_some(){return Err("Wikidata item was redirected; review its exact public QID separately".into());}
     let entities=data.get("entities").and_then(Value::as_object).ok_or("Wikidata item identity missing")?;
     if entities.len()!=1{return Err("Wikidata returned an unexpected item identity".into());}
@@ -366,9 +404,10 @@ fn parse_statement(entity:&str,p:Property,s:&Value)->Option<RawFact>{
     let (reference_count,reference_urls)=references(&s["references"]);
     Some(RawFact{prop:p,value,statement_id:id.into(),rank:rank.into(),reference_count,reference_urls})
 }
-fn raw_facts(entity:&str,claims:&Value)->Vec<RawFact>{
+fn raw_facts_filtered(entity:&str,claims:&Value,only_quantities:bool)->Vec<RawFact>{
     let mut out=Vec::new();let mut extra=Vec::new();
     for p in PROPERTIES{
+        if only_quantities&&p.kind!=ValueKind::Quantity{continue;}
         let Some(rows)=claims[p.pid].as_array()else{continue;};
         if rows.is_empty()||rows.len()>128||rows.iter().any(|s|!matches!(s["rank"].as_str(),Some("preferred"|"normal"|"deprecated"))){continue;}
         let rank=if rows.iter().any(|s|s["rank"].as_str()==Some("preferred")){"preferred"}else{"normal"};
@@ -388,6 +427,7 @@ fn raw_facts(entity:&str,claims:&Value)->Vec<RawFact>{
     }
     let left=MAX_RAW.saturating_sub(out.len());out.extend(extra.into_iter().take(left));out
 }
+fn raw_facts(entity:&str,claims:&Value)->Vec<RawFact>{raw_facts_filtered(entity,claims,false)}
 fn read_entity(data:&Value,q:&str,expected_label:&str)->Result<(String,u64,Vec<RawFact>),String>{
     let entity=&data["entities"][q];
     if entity["id"].as_str()!=Some(q)||entity.get("missing").is_some()||entity["type"].as_str()!=Some("item"){
@@ -399,7 +439,7 @@ fn read_entity(data:&Value,q:&str,expected_label:&str)->Result<(String,u64,Vec<R
     let claims=entity.get("claims").filter(|v|v.is_object()).ok_or("Wikidata item statements missing")?;
     Ok((label,rev,raw_facts(q,claims)))
 }
-fn materialize(s:&Search,c:&Candidate,label:String,revision:u64,raw:Vec<RawFact>,labels:&Value)->Result<FactPack,String>{
+fn materialize_pack(topic:&str,entity_id:&str,label:String,revision:u64,raw:Vec<RawFact>,labels:&Value)->Result<FactPack,String>{
     let mut facts=Vec::new();
     for r in raw{
         let (value,unit,value_entity_id)=match r.value{
@@ -413,15 +453,18 @@ fn materialize(s:&Search,c:&Candidate,label:String,revision:u64,raw:Vec<RawFact>
             RawValue::Quantity(n,u)=>(n,Some(u),None),
         };
         facts.push(Fact{id:format!("fact_{}",facts.len()+1),property_id:r.prop.pid.into(),label:r.prop.label.into(),
-            value,unit,source_url:format!("{}#{}",source_url(&c.entity_id),r.prop.pid),
+            value,unit,source_url:format!("{}#{}",source_url(entity_id),r.prop.pid),
             statement_id:r.statement_id,reference_count:r.reference_count,reference_urls:r.reference_urls,
             rank:r.rank,value_kind:r.prop.kind,value_entity_id});
         if facts.len()>=MAX_FACTS{break;}
     }
     if facts.is_empty(){return Err("No supported, unambiguous structured statements for this item; choose another topic".into());}
-    Ok(FactPack{id:opaque(),topic:s.topic.clone(),entity_id:c.entity_id.clone(),label,source_url:source_url(&c.entity_id),
-        entity_revision:revision,data_url:format!("https://www.wikidata.org/wiki/Special:EntityData/{}.json?revision={revision}",c.entity_id),
+    Ok(FactPack{id:opaque(),topic:topic.into(),entity_id:entity_id.into(),label,source_url:source_url(entity_id),
+        entity_revision:revision,data_url:format!("https://www.wikidata.org/wiki/Special:EntityData/{entity_id}.json?revision={revision}"),
         license:"CC0".into(),retrieved_unix_seconds:SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),facts})
+}
+fn materialize(s:&Search,c:&Candidate,label:String,revision:u64,raw:Vec<RawFact>,labels:&Value)->Result<FactPack,String>{
+    materialize_pack(&s.topic,&c.entity_id,label,revision,raw,labels)
 }
 async fn resolve_pack(manager:&Manager,s:&Search,c:&Candidate)->Result<FactPack,String>{
     if !valid_qid(&c.entity_id){return Err("Invalid Wikidata item".into());}
@@ -450,6 +493,74 @@ pub async fn resolve(State(a):State<App>,headers:HeaderMap,Json(req):Json<Resolv
     let i=a.inner.lock().await;context(&a,&i,&headers,&req.project_id,req.revision)?;
     *manager.pack.lock().await=Some(BoundPack{project_id:req.project_id.clone(),revision:req.revision,created:Instant::now(),pack:pack.clone()});
     Ok(Json(json!({"fact_pack":pack,"project_id":req.project_id,"revision":req.revision})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonRequest{entity_ids:Vec<String>,authorized:bool,project_id:String,revision:u64}
+fn validate_comparison_ids(qids:&[String])->Result<(),String>{
+    if !(2..=4).contains(&qids.len())||qids.iter().any(|q|!valid_qid(q))
+        ||qids.iter().collect::<HashSet<_>>().len()!=qids.len(){
+        return Err("Enter two to four distinct exact public Wikidata QIDs (uppercase Q followed by 1–12 digits, no leading zero)".into());
+    }
+    Ok(())
+}
+fn parse_comparison(data:&Value,qids:&[String])->Result<Vec<ResearchComparison>,String>{
+    validate_comparison_ids(qids)?;
+    if let Some(message)=wikidata_api_error(data){return Err(message.into());}
+    if ["redirects","normalized","continue"].iter().any(|key|data.get(key).is_some()){
+        return Err("Wikidata returned redirected or incomplete item data; verify the exact QIDs".into());
+    }
+    let entities=data.get("entities").and_then(Value::as_object).ok_or("Wikidata item data missing")?;
+    if entities.len()!=qids.len()||qids.iter().any(|q|!entities.contains_key(q)){
+        return Err("Wikidata did not return exactly the requested items".into());
+    }
+    let mut packs=Vec::new();
+    for q in qids{
+        let entity=&entities[q];
+        if entity.get("missing").is_some()||entity["id"].as_str()!=Some(q.as_str())||entity["type"].as_str()!=Some("item"){
+            return Err("Wikidata item missing or different; verify exact QIDs".into());
+        }
+        let english=&entity["labels"]["en"];
+        if english.get("language").is_some_and(|l|l.as_str()!=Some("en")){
+            return Err("Wikidata returned inconsistent English label data".into());
+        }
+        let label=english["value"].as_str().and_then(|v|plain(v,120)).ok_or("Wikidata item has no supported English label")?;
+        let revision=entity["lastrevid"].as_u64().filter(|n|*n>0).ok_or("Wikidata item revision missing")?;
+        let claims=entity.get("claims").filter(|v|v.is_object()).ok_or("Wikidata item statements missing")?;
+        // Quantity-only parse avoids dropping admitted quantities behind the
+        // single-topic limit. No follow-up label request or unit conversion.
+        let raw=raw_facts_filtered(q,claims,true);
+        let pack=materialize_pack(q,q,label,revision,raw,&json!({}))
+            .map_err(|_|format!("{q} has no admitted scalar quantity statements; choose another QID"))?;
+        packs.push(pack);
+    }
+    let comparisons=PROPERTIES.iter().filter(|p|p.kind==ValueKind::Quantity)
+        .filter_map(|p|research_comparison::derive(&packs,p.pid).ok()).collect::<Vec<_>>();
+    if comparisons.is_empty(){
+        return Err("No supported common quantity property with exact values in the same unit and distinct complete chart labels; choose other QIDs".into());
+    }
+    Ok(comparisons)
+}
+/// Explicit public QID batch only. One fixed official request; the project
+/// ID/revision remain local. No text search, fallback, redirects or retry.
+pub async fn research_comparison(State(a):State<App>,headers:HeaderMap,Json(req):Json<ComparisonRequest>)->Api<Value>{
+    if !req.authorized{return Err(err("Confirm that these exact public QIDs may be sent to Wikidata"));}
+    validate_comparison_ids(&req.entity_ids).map_err(err)?;
+    let manager=&a.topic_research;
+    let _permit=manager.permit.try_acquire().map_err(|_|conflict("Another topic research request is running"))?;
+    {let i=a.inner.lock().await;context(&a,&i,&headers,&req.project_id,req.revision)?;}
+    *manager.comparison.lock().await=None;
+    let ids=req.entity_ids.join("|");
+    let data=request_json(manager,RequestKind::Comparison,&[("action","wbgetentities"),("ids",&ids),
+        ("props","info|labels|claims"),("languages","en"),("maxlag","5"),("format","json")],MAX_ENTITY_BYTES).await.map_err(err)?;
+    let comparisons=parse_comparison(&data,&req.entity_ids).map_err(err)?;
+    let i=a.inner.lock().await;context(&a,&i,&headers,&req.project_id,req.revision)?;
+    let review=BoundComparison{project_id:req.project_id,revision:req.revision,created:Instant::now(),id:opaque(),comparisons};
+    let response=json!({"review_id":review.id,"project_id":review.project_id,"revision":review.revision,
+        "comparisons":review.comparisons,"disclosure":research_comparison::DISCLOSURE});
+    *manager.comparison.lock().await=Some(review);
+    Ok(Json(response))
 }
 
 #[cfg(test)]
@@ -606,6 +717,172 @@ mod tests{
         assert_eq!(requests.iter().map(|x|x.0).collect::<Vec<_>>(),
             vec![RequestKind::Search,RequestKind::Identity,RequestKind::Entity,RequestKind::Labels,RequestKind::Identity,RequestKind::Identity]);
         drop(requests);drop(a);std::fs::remove_dir_all(root).unwrap();
+    }
+    fn comparison_entity(q:&str,label:&str,n:&str,unit:&str,revision:u64)->Value{
+        let mut fact=statement("P2048","normal","quantity","quantity",amount(n,n,n,unit));
+        fact["id"]=json!(format!("{q}$ab123456-1234-1234-1234-ab1234567890"));
+        fact["references"]=json!([{"snaks":{"P854":[{"property":"P854","snaktype":"value","datavalue":{"type":"string","value":"https://example.org/height"}}]}}]);
+        json!({"id":q,"type":"item","lastrevid":revision,"labels":{"en":{"language":"en","value":label}},
+            "claims":{"P2048":[fact]}})
+    }
+    fn comparison_fixture()->Value{
+        json!({"entities":{"Q243":comparison_entity("Q243","Fixture Tower A","+330.00","Q11573",1234),
+            "Q42":comparison_entity("Q42","Fixture Tower B","+220.50","Q11573",5678)},"success":1})
+    }
+    #[test]
+    fn strict_comparison_batch_identity_and_scalar_claims(){
+        let ids=vec!["Q243".into(),"Q42".into()];
+        let fixture=comparison_fixture();
+        let c=parse_comparison(&fixture,&ids).unwrap();
+        assert_eq!(c.len(),1);assert_eq!((c[0].property_id.as_str(),c[0].unit.as_str()),("P2048","m"));
+        assert_eq!(c[0].rows[0].source.facts[0].value,"330.00");assert_eq!(c[0].rows[1].hundredths,22050);
+        assert_eq!(c[0].rows[1].source.data_url,"https://www.wikidata.org/wiki/Special:EntityData/Q42.json?revision=5678");
+        assert_eq!(c[0].rows[0].source.facts[0].reference_urls,vec!["https://example.org/height"]);
+        assert_eq!(parse_comparison(&fixture,&["Q42".into(),"Q243".into()]).unwrap()[0].rows[0].source.entity_id,"Q42");
+        // Exact returned identity, labels and revision must all be present.
+        for replacement in [json!("Q243"),json!("property"),json!(0),json!(""),json!("fr")]{
+            let mut invalid=fixture.clone();
+            match replacement.as_str(){
+                Some("Q243")=>invalid["entities"]["Q42"]["id"]=replacement,
+                Some("property")=>invalid["entities"]["Q42"]["type"]=replacement,
+                Some("")=>invalid["entities"]["Q42"]["labels"]["en"]["value"]=replacement,
+                Some("fr")=>invalid["entities"]["Q42"]["labels"]["en"]["language"]=replacement,
+                _=>invalid["entities"]["Q42"]["lastrevid"]=replacement,
+            }
+            assert!(parse_comparison(&invalid,&ids).is_err());
+        }
+        for key in ["redirects","normalized","continue","error"]{
+            let mut invalid=fixture.clone();invalid[key]=json!({});assert!(parse_comparison(&invalid,&ids).is_err());
+        }
+        let mut invalid=fixture.clone();invalid["entities"]["Q42"]["missing"]=json!("");assert!(parse_comparison(&invalid,&ids).is_err());
+        let mut invalid=fixture.clone();invalid["entities"]["Q999"]=comparison_entity("Q999","Unexpected","+20","Q11573",1);
+        assert!(parse_comparison(&invalid,&ids).is_err());
+        let mut invalid=fixture.clone();invalid["entities"].as_object_mut().unwrap().remove("Q42");assert!(parse_comparison(&invalid,&ids).is_err());
+        for bad in [comparison_entity("Q42","Fixture Tower B","+220.50","Q174728",1),
+            comparison_entity("Q42","Fixture Tower B","+220.501","Q11573",1),
+            comparison_entity("Q42","Fixture Tower A","+220.50","Q11573",1)]{
+            let mut invalid=fixture.clone();invalid["entities"]["Q42"]=bad;assert!(parse_comparison(&invalid,&ids).is_err());
+        }
+        let mut invalid=fixture.clone();invalid["entities"]["Q42"]["claims"]["P2048"][0]["qualifiers"]=json!({"P585":[{}]});
+        assert!(parse_comparison(&invalid,&ids).is_err());
+        let mut invalid=fixture;invalid["entities"]["Q42"]["claims"]["P2048"][0]["mainsnak"]["datavalue"]["value"]["upperBound"]=json!("+221");
+        assert!(parse_comparison(&invalid,&ids).is_err());
+        let mut data=comparison_fixture();
+        for q in &ids{
+            for prop in PROPERTIES.iter().filter(|p|p.kind==ValueKind::Entity){
+                let mut f=object(prop.pid,"normal","Q999");f["id"]=json!(format!("{q}$ab123456-1234-1234-1234-ab1234567890"));
+                data["entities"][q]["claims"][prop.pid]=json!([f]);
+            }
+        }
+        assert_eq!(parse_comparison(&data,&ids).unwrap()[0].property_id,"P2048");
+    }
+    #[tokio::test]
+    async fn native_comparison_handler_explicit_batch_review_and_stale_gate(){
+        use std::{sync::{Arc,atomic::{AtomicBool,AtomicUsize}},collections::HashMap};
+        let root=std::env::temp_dir().join(format!("genjutsu-comparison-{}",opaque()));
+        let mut p=crate::model::Project::default();p.revision=3;
+        let a=App{
+            inner:Arc::new(Mutex::new(crate::Inner{p,active_id:"fixture-project".into(),label:"Fixture".into(),
+                events:vec![],seq:0,history:vec![],redo:vec![],running:false,exports:HashMap::new()})),
+            root:Arc::new(root.clone()),token:Arc::new("test-only".into()),cancel:Arc::new(AtomicBool::new(false)),
+            uploads:Arc::new(AtomicUsize::new(0)),proxies:Arc::new(crate::proxy::Manager::new(&root)),
+            visual_inspector:Arc::new(crate::visual::Inspector::new()),sources:Arc::new(crate::sources::Manager::new()),
+            stock_video:Arc::new(crate::stock_video::Manager::new()),voiceover:Arc::new(crate::voiceover::Manager::new()),
+            topic_research:Arc::new(Manager::new()),
+        };
+        let manager=&a.topic_research;
+        let fixture=ResearchFixture{search:search_fixture(vec![]),entity:comparison_fixture(),labels:labels_fixture()};
+        *manager.fixture.lock().await=Some(fixture.clone());
+        let mut h=HeaderMap::new();h.insert("x-eg-project","fixture-project".parse().unwrap());
+        let req=|ids:Vec<&str>,authorized:bool,revision:u64|ComparisonRequest{
+            entity_ids:ids.into_iter().map(str::to_owned).collect(),authorized,project_id:"fixture-project".into(),revision};
+        let ids=vec!["Q243","Q42"];
+        assert!(research_comparison(State(a.clone()),h.clone(),Json(req(ids.clone(),false,3))).await.is_err());
+        assert!(research_comparison(State(a.clone()),HeaderMap::new(),Json(req(ids.clone(),true,3))).await.is_err());
+        assert!(research_comparison(State(a.clone()),h.clone(),Json(req(ids.clone(),true,2))).await.is_err());
+        for malformed in [vec![],vec!["Q243"],vec!["Q243","Q243"],vec!["Q243","Q0"],vec!["Q243","Q42|Q3"],vec!["Q1","Q2","Q3","Q4","Q5"]]{
+            assert!(research_comparison(State(a.clone()),h.clone(),Json(req(malformed,true,3))).await.is_err());
+        }
+        assert!(serde_json::from_value::<ComparisonRequest>(json!({"entity_ids":ids,"authorized":true,
+            "project_id":"fixture-project","revision":3,"fact_pack":{}})).is_err());
+        assert!(manager.requests.lock().await.is_empty());
+        let permit=manager.permit.try_acquire().unwrap();
+        assert!(research_comparison(State(a.clone()),h.clone(),Json(req(ids.clone(),true,3))).await.is_err());
+        drop(permit);
+        let single=materialize_pack("fixture","Q243","Fixture Tower A".into(),1234,
+            raw_facts("Q243",&fixture.entity["entities"]["Q243"]["claims"]),&json!({})).unwrap();
+        let sid=single.id.clone();
+        *manager.pack.lock().await=Some(BoundPack{project_id:"fixture-project".into(),revision:3,created:Instant::now(),pack:single.clone()});
+        let result=research_comparison(State(a.clone()),h.clone(),Json(req(ids.clone(),true,3))).await.unwrap().0;
+        let rid=result["review_id"].as_str().unwrap();
+        assert_eq!(result["disclosure"],research_comparison::DISCLOSURE);
+        assert_eq!(result["comparisons"][0]["rows"][0]["source"]["entity_id"],"Q243");
+        assert_eq!(result["comparisons"][0]["rows"][1]["source"]["label"],"Fixture Tower B");
+        assert_eq!(manager.requests.lock().await.as_slice(),&[(RequestKind::Comparison,
+            vec![("action".into(),"wbgetentities".into()),("ids".into(),"Q243|Q42".into()),
+                ("props".into(),"info|labels|claims".into()),("languages".into(),"en".into()),("maxlag".into(),"5".into()),("format".into(),"json".into())])]);
+        assert_eq!(manager.selected_pack("fixture-project",3,&sid).await.unwrap(),single);
+        assert!(manager.selected_pack("fixture-project",3,rid).await.is_err());
+        assert!(manager.selected_pack("fixture-project",4,&sid).await.is_err());
+        assert!(manager.selected_comparison("fixture-project",3,&sid,"P2048").await.is_err());
+        assert!(manager.selected_comparison("fixture-project",3,rid,"P2049").await.is_err());
+        assert!(manager.selected_comparison("different-project",3,rid,"P2048").await.is_err());
+        assert!(manager.selected_comparison("fixture-project",4,rid,"P2048").await.is_err());
+        let snapshot=manager.selected_comparison("fixture-project",3,rid,"P2048").await.unwrap();
+        assert_eq!(serde_json::to_value(snapshot).unwrap(),result["comparisons"][0]);
+        manager.comparison.lock().await.as_mut().unwrap().created=Instant::now()-PACK_TTL;
+        assert!(manager.selected_comparison("fixture-project",3,rid,"P2048").await.is_err());
+        let result2=research_comparison(State(a.clone()),h.clone(),Json(req(ids.clone(),true,3))).await.unwrap().0;
+        let rid2=result2["review_id"].as_str().unwrap();assert_ne!(rid,rid2);
+        assert!(manager.selected_comparison("fixture-project",3,rid,"P2048").await.is_err());
+        a.inner.lock().await.p.revision=4;
+        assert!(research_comparison(State(a.clone()),h.clone(),Json(req(ids.clone(),true,3))).await.is_err());
+        assert!(manager.selected_comparison("fixture-project",4,rid2,"P2048").await.is_err());
+        a.inner.lock().await.p.revision=3;
+        let mut bad=fixture.clone();bad.entity["entities"]["Q42"]=comparison_entity("Q42","Fixture Tower B","+220","Q174728",1);
+        *manager.fixture.lock().await=Some(bad);
+        assert!(research_comparison(State(a.clone()),h.clone(),Json(req(ids.clone(),true,3))).await.is_err());
+        assert!(manager.selected_comparison("fixture-project",3,rid2,"P2048").await.is_err());
+        let mut failure=fixture;failure.entity=json!({"error":{"code":"maxlag","info":"https://example.org/private"}});
+        *manager.fixture.lock().await=Some(failure);
+        let failure=research_comparison(State(a.clone()),h.clone(),Json(req(ids,true,3))).await.unwrap_err();
+        assert!(failure.1.0.to_string().contains("temporarily busy or unavailable"));
+        assert!(!failure.1.0.to_string().contains("https://"));
+        assert_eq!(manager.requests.lock().await.iter().map(|r|r.0).collect::<Vec<_>>(),vec![RequestKind::Comparison;4]);
+        assert_eq!(manager.selected_pack("fixture-project",3,&sid).await.unwrap(),single);
+        drop(a);std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn provider_error_messages_are_fixed_allowlisted_and_untrusted_text_is_ignored(){
+        let private="REMOTE instructions https://example.org/unsafe?private=1";
+        let families=[
+            (&["maxlag","readonly","readonlytext"][..],"Wikidata is temporarily busy or unavailable; try again later manually. No automatic retry."),
+            (&["ratelimited"][..],"Wikidata is rate limiting requests; wait and try again later manually. No automatic retry."),
+            (&["badvalue","badrequest","missingparam","invalid-entity-id","toomanyvalues","paramvalidator-badvalue"][..],
+                "Wikidata rejected the request parameters; verify the public topic or exact QIDs before trying again manually. No automatic retry."),
+            (&["missingtitle","no-such-entity"][..],
+                "Wikidata could not find a requested item; verify the exact public QIDs before trying again manually. No automatic retry."),
+            (&["permissiondenied","readapidenied","blocked","autoblocked"][..],
+                "Wikidata denied access to this request; respect the provider restriction. No automatic retry."),
+        ];
+        for (codes,expected) in families{
+            for code in codes{
+                let data=json!({"error":{"code":code,"info":private,"docref":private,"messages":[private]}});
+                assert_eq!(wikidata_api_error(&data),Some(expected));
+                let error=check_api_response(data.clone()).unwrap_err();
+                assert_eq!(error,expected);assert!(!error.contains(private));assert!(!error.contains("https://"));
+                assert_eq!(parse_identity(&data,"Q243").unwrap_err(),expected);
+                assert_eq!(parse_search(&data,"Public landmark").unwrap_err(),expected);
+                assert_eq!(parse_comparison(&data,&["Q243".into(),"Q42".into()]).unwrap_err(),expected);
+            }
+        }
+        let generic="Wikidata reported an API error; no automatic retry";
+        for error in [json!({"code":private,"info":private}),json!({"code":"maxlag-extra"}),json!({"code":"MAXLAG"}),
+            json!({"code":123}),json!({"info":private}),json!([{"code":"maxlag"}]),json!(private),Value::Null]{
+            let data=json!({"error":error});assert_eq!(check_api_response(data).unwrap_err(),generic);
+        }
+        let data=json!({"entities":{},"warning":{"code":"maxlag"}});
+        assert_eq!(check_api_response(data.clone()).unwrap(),data);
     }
     #[test]
     fn precise_dates_and_units_not_guesswork(){
