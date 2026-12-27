@@ -3720,6 +3720,9 @@ async fn timeline_module() -> impl IntoResponse {
         include_str!("../web/timeline.mjs"),
     )
 }
+async fn export_pipeline_module() -> impl IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/export-pipeline.mjs"))
+}
 async fn proxy_module() -> impl IntoResponse {
     (
         [(
@@ -3813,6 +3816,7 @@ async fn main() {
         .route("/audio.mjs", get(audio_module))
         .route("/voiceover.mjs", get(voiceover::module))
         .route("/proxy.mjs", get(proxy_module))
+        .route("/export-pipeline.mjs", get(export_pipeline_module))
         .route("/visual.mjs", get(visual_module))
         .route("/api/visual/{id}/inspect", post(inspect_visual_asset))
         .route("/sources.mjs", get(sources::module))

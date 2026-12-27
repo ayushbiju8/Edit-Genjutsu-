@@ -297,3 +297,20 @@ legacy, ambiguous, unreliable and unmeasured shots, or explicit
 no-motion/no-zoom instructions, receive no adaptation. Analyze reports
 reference evidence only; generation decides per raw core. See
 [REFERENCE_SAME_LAG_MOTION.md](REFERENCE_SAME_LAG_MOTION.md).
+
+## v0.30 — bounded strict export upload overlap
+
+A strict export captures original frames in serial painter order and
+awaits each JPEG93 callback as before. While one immutable JPEG is being
+acknowledged by the native encoder pipe, the browser may prepare the
+next strict frame. At most one frame POST is in flight and one next JPEG
+is prepared; the next POST is not issued until the previous accepted
+index is checked. Finalization waits for the last acknowledgement.
+The exact original PTS/compositor barriers, frame ordering, JPEG quality,
+native audio/FFmpeg encoder and frame-count validation are unchanged.
+Any capture error, rejected/mismatched acknowledgement or cancellation
+aborts the native stream and discards the prepared next frame without
+retrying a partial frame. This overlaps transport wait only, not video
+seeks or simultaneous rendering. Measured wall-clock results must be
+reported for specific source/host conditions; the overlap alone does
+not establish a universal speedup.
