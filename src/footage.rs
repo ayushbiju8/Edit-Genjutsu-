@@ -387,8 +387,43 @@ fn select_protected_windows(values:&[f64],source:u32,target:u32,fps:u32,protecte
 fn select_with_cadence(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cadence:Option<ReferenceCadence>)->Vec<Shot>{
     select_with_rhythm(values,source,target,fps,protected,quality,motion,cadence,&[],None)
 }
+/// Conservative frame bands around high-scoring abrupt source changes.
+/// These are measured discontinuities, not guaranteed semantic scene cuts.
+fn parse_source_discontinuities(data:&[u8],duration:f64,source:u32,fps:u32)->Result<Vec<(u32,u32)>,String>{
+    let text=std::str::from_utf8(data).map_err(|_|"Invalid local scene metadata")?;
+    let mut lines=text.lines().filter(|l|!l.trim().is_empty());
+    let mut bands:Vec<(u32,u32)>=Vec::new();let mut last=0.;let mut count=0;
+    while let Some(frame)=lines.next(){
+        let time=frame.split_whitespace().find_map(|s|s.strip_prefix("pts_time:")).and_then(|s|s.parse::<f64>().ok()).ok_or("Invalid local scene timestamp")?;
+        let score=lines.next().and_then(|l|l.trim().strip_prefix("lavfi.scene_score=")).and_then(|s|s.parse::<f64>().ok()).ok_or("Invalid local scene score")?;
+        count+=1;
+        if !time.is_finite()||time<=last||time>duration+0.05||!score.is_finite()||score<0.30||score>1.||count>1024{return Err("Invalid bounded scene evidence".into())}
+        last=time;
+        let lo=(time*fps as f64).floor() as u32;
+        let hi=(time*fps as f64).ceil() as u32;
+        let (lo,hi)=(lo.saturating_sub(1).min(source),hi.saturating_add(1).min(source));
+        if hi<=lo{continue}
+        if let Some(b)=bands.last_mut().filter(|b|lo<=b.1.saturating_add((fps/10).max(1))){b.1=b.1.max(hi);}
+        else{bands.push((lo,hi));}
+    }
+    Ok(bands)
+}
+async fn source_discontinuities(path:&Path,duration:f64,source:u32,fps:u32,cancel:&AtomicBool)->Result<Vec<(u32,u32)>,String>{
+    let mut cmd=Command::new("ffmpeg");
+    cmd.args(["-v","error","-nostdin","-threads","2","-protocol_whitelist","file,pipe","-format_whitelist",FORMATS,
+        "-t",&format!("{duration:.6}"),"-i"]).arg(path);
+    cmd.args(["-map","0:V:0","-an","-sn","-dn","-filter_threads","1",
+        "-vf","setpts=PTS-STARTPTS,scale=320:180:flags=area,select='gt(scene,0.30)',metadata=print:key=lavfi.scene_score:file=-",
+        "-f","null","-"]);
+    let data=bounded(&mut cmd,128*1024,Duration::from_secs(45),cancel,"Original abrupt source-change scan").await?;
+    parse_source_discontinuities(&data,duration,source,fps)
+}
+fn source_window_clear(cuts:&[(u32,u32)],start:u32,len:u32)->bool{
+    let Some(end)=start.checked_add(len)else{return false};
+    !cuts.iter().any(|&(lo,hi)|start<hi&&end>lo)
+}
 fn select_with_rhythm(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cadence:Option<ReferenceCadence>,rhythm:&[f64],fixed_lengths:Option<&[u32]>)->Vec<Shot>{
-    select_supported_rhythm(values,source,target,fps,protected,quality,motion,cadence,rhythm,fixed_lengths,None)
+    select_supported_rhythm(values,source,target,fps,protected,quality,motion,cadence,rhythm,fixed_lengths,None,&[])
 }
 fn positive_fraction(support:&[f64],source:u32,start:u32,len:u32)->f64{
     if support.is_empty()||len==0{return 0.}
@@ -401,10 +436,10 @@ fn positive_fraction(support:&[f64],source:u32,start:u32,len:u32)->f64{
     }
     if all>0.{seen/all}else{0.}
 }
-fn select_supported_rhythm(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cadence:Option<ReferenceCadence>,rhythm:&[f64],fixed_lengths:Option<&[u32]>,support:Option<&[f64]>)->Vec<Shot>{
+fn select_supported_rhythm(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cadence:Option<ReferenceCadence>,rhythm:&[f64],fixed_lengths:Option<&[u32]>,support:Option<&[f64]>,cuts:&[(u32,u32)])->Vec<Shot>{
 
     debug_assert!(target>0&&target<=source&&!values.is_empty());
-    if target==source{return vec![Shot{source_in_frames:0,frames:target,score:window_score(values,source,0,target)}];}
+    if target==source{return if source_window_clear(cuts,0,target){vec![Shot{source_in_frames:0,frames:target,score:window_score(values,source,0,target)}]}else{vec![]};}
     let gap=source-target;
     // Default Highlights remain byte-for-byte equivalent in shot selection.
     let style=cadence.and_then(|c|reference_lengths(target,gap,fps,c));
@@ -467,7 +502,7 @@ fn select_supported_rhythm(values:&[f64],source:u32,target:u32,fps:u32,protected
                 if contiguous>separated {chosen_previous=candidate;contiguous}
                 else{chosen_previous=best_start;separated}
             };
-            if !prior.is_finite(){continue;}
+            if !prior.is_finite()||!source_window_clear(cuts,start,len){continue;}
             // In explicit detector-led subject mode, every selected shot
             // must have measured focal support for most of its duration.
             // No constraint is added to ordinary/reference legacy callers.
@@ -523,7 +558,7 @@ pub async fn analyze_with_style(root:&Path,asset:&Asset,fps:u32,requested_frames
 /// Counts compare against the unchanged native cadence result; these are
 /// measured proximity hints, not beat detection or a guarantee of musicality.
 #[derive(Clone,Debug,Default,PartialEq)]
-pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32,pub diversity_replaced:usize,pub subject_first_applied:bool,pub subject_before:f64,pub subject_after:f64,pub detector:Option<crate::detection::Observations>,pub detector_class:Option<crate::detection::SubjectClass>,pub detector_applied:bool,pub detector_before:f64,pub detector_after:f64,pub detector_dense:Option<crate::detection::Observations>,pub dense_opener_refined:bool,pub detector_error:Option<&'static str>,pub detector_dense_error:Option<&'static str>}
+pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32,pub diversity_replaced:usize,pub subject_first_applied:bool,pub subject_before:f64,pub subject_after:f64,pub detector:Option<crate::detection::Observations>,pub detector_class:Option<crate::detection::SubjectClass>,pub detector_applied:bool,pub detector_before:f64,pub detector_after:f64,pub detector_dense:Option<crate::detection::Observations>,pub dense_opener_refined:bool,pub detector_error:Option<&'static str>,pub detector_dense_error:Option<&'static str>,pub source_cut_bands:usize,pub source_cut_safe:bool,pub source_cut_warning:bool}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct CadenceFidelityReport{
     pub preferred_shots:usize,pub canonical_shots:usize,pub selected_shots:usize,
@@ -700,7 +735,7 @@ fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
     };
     if baseline.len()<2{return (baseline,RhythmReport::default());}
     let before=rhythm_matches(&baseline,bonuses);
-    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0,diversity_replaced:0,subject_first_applied:false,subject_before:0.,subject_after:0.,detector:None,detector_class:None,detector_applied:false,detector_before:0.,detector_after:0.,detector_dense:None,dense_opener_refined:false,detector_error:None,detector_dense_error:None};
+    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0,diversity_replaced:0,subject_first_applied:false,subject_before:0.,subject_after:0.,detector:None,detector_class:None,detector_applied:false,detector_before:0.,detector_after:0.,detector_dense:None,dense_opener_refined:false,detector_error:None,detector_dense_error:None,source_cut_bands:0,source_cut_safe:false,source_cut_warning:false};
     // The canonical cadence may merge touching nominal windows. Searching
     // those nominal lengths could unmerge them, only to fail the real-shot
     // guard. Reoptimize the real canonical lengths, with no touching starts,
@@ -759,7 +794,7 @@ fn subject_first_candidate(values:&[f64],cues:&[f64],quality:&[f64],motion:&[cra
         ||cadence_quality_rejection_with_tradeoff(baseline,&candidate,quality,motion,protected,source,target,true).is_some(){return None}
     Some((candidate,before,after))
 }
-fn refine_detected_opening(shots:&mut[Shot],dense:&crate::detection::Observations,target_aspect:f64,raw:&[f64],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],source:u32,total:u32,fps:u32,earliest:u32)->bool{
+fn refine_detected_opening(shots:&mut[Shot],dense:&crate::detection::Observations,target_aspect:f64,raw:&[f64],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],source:u32,total:u32,fps:u32,earliest:u32,cuts:&[(u32,u32)])->bool{
     let Some(old)=shots.first().cloned()else{return false};
     if earliest>=old.source_in_frames{return false}
     let focal=crate::subject_track::focal_samples(dense,target_aspect);
@@ -775,6 +810,7 @@ fn refine_detected_opening(shots:&mut[Shot],dense:&crate::detection::Observation
     if old_cov>=0.9{return false}
     let before=shots.to_vec();let mut best=(old.clone(),old_cov,old_score);
     for start in (earliest..old.source_in_frames).step_by((fps/8).max(1)as usize){
+        if !source_window_clear(cuts,start,old.frames){continue}
         let (cov,score)=evidence(start,old.frames);
         if cov<old_cov+0.12||cov<0.78||score+0.04<old_score||cov+0.01<best.1||cov<=best.1+0.01&&score<=best.2+0.01{continue}
         let s=Shot{source_in_frames:start,frames:old.frames,score:window_score(raw,source,start,old.frames)};
@@ -788,7 +824,7 @@ fn refine_detected_opening(shots:&mut[Shot],dense:&crate::detection::Observation
 /// Candidate shot plans from actual target-crop-compatible detector
 /// hypotheses. The previous full-frame visual model is auxiliary here;
 /// it cannot force a low-visibility viewport into the output.
-fn detector_candidate(raw:&[f64],ranked:&[f64],support:&[f64],cells:&[[f64;64]],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],source:u32,target:u32,fps:u32,baseline:&[Shot],cadence:Option<ReferenceCadence>)->Option<(Vec<Shot>,f64,f64)>{
+fn detector_candidate(raw:&[f64],ranked:&[f64],support:&[f64],cells:&[[f64;64]],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],source:u32,target:u32,fps:u32,baseline:&[Shot],cadence:Option<ReferenceCadence>,cuts:&[(u32,u32)])->Option<(Vec<Shot>,f64,f64)>{
     if raw.len()!=support.len()||ranked.len()!=raw.len()||raw.len()!=quality.len()||motion.len()+1!=quality.len()||source<target.saturating_mul(2)||target<fps*8||target>fps*60||support.iter().filter(|&&x|x>0.24).count()<5{return None}
     let before=average_cue(baseline,support,source,target);
     let hook_score=|s:&Shot|window_score(support,source,s.source_in_frames,s.frames.min(fps));
@@ -811,7 +847,7 @@ fn detector_candidate(raw:&[f64],ranked:&[f64],support:&[f64],cells:&[[f64;64]],
         // The optional full-frame hypotheses contribute score, but cannot
         // protect visibly empty crop windows in explicit subject-first mode.
         // Preserve source frame and actual image quality guards instead.
-        let mut s=select_supported_rhythm(&weight,source,target,fps,&[],quality,motion,cadence,&[],Some(&lengths),Some(support));
+        let mut s=select_supported_rhythm(&weight,source,target,fps,&[],quality,motion,cadence,&[],Some(&lengths),Some(support),cuts);
         if s.len()!=lengths.len()||s.iter().map(|v|v.frames).sum::<u32>()!=target||s.windows(2).any(|w|w[0].source_in_frames+w[0].frames+fps/2>w[1].source_in_frames){eprintln!("Crop-aware candidate {} has no supported exact path",n);continue}
         // Prefer an earlier equally supported opening within a bounded
         // three-second neighborhood. This retains natural action lead-in
@@ -821,6 +857,7 @@ fn detector_candidate(raw:&[f64],ranked:&[f64],support:&[f64],cells:&[[f64;64]],
         let first_hook=hook_score(&opener);
         let earliest=opener.source_in_frames.saturating_sub(fps*3);
         for start in (earliest..opener.source_in_frames).step_by((fps/6).max(1)as usize){
+            if !source_window_clear(cuts,start,opener.frames){continue}
             let alt=Shot{source_in_frames:start,frames:opener.frames,score:window_score(raw,source,start,opener.frames)};
             if alt.score>=0.22&&positive_fraction(support,source,start,opener.frames)>=0.85
                 &&window_score(support,source,start,opener.frames)+0.04>=first_support&&hook_score(&alt)+0.035>=first_hook{
@@ -837,7 +874,7 @@ fn detector_candidate(raw:&[f64],ranked:&[f64],support:&[f64],cells:&[[f64;64]],
         let rejection=quality_rejection_with_tolerance(&old,&s,quality,motion,&[],source,target,tolerance);
         eprintln!("Crop-aware candidate {} support {:.3}->{:.3} hook {:.3}->{:.3}, raw salience {:.3}->{:.3}, guard {:?}, windows {:?}",n,before,after,old_hook,hook,average_quality(&old,target),average_quality(&s,target),rejection,s.iter().map(|x|(x.source_in_frames,x.frames,positive_fraction(support,source,x.source_in_frames,x.frames))).collect::<Vec<_>>());
         if hook<0.30||hook+0.03<old_hook||after<before+0.06||
-            s.iter().any(|v|positive_fraction(support,source,v.source_in_frames,v.frames)<0.52)||
+            s.iter().any(|v|positive_fraction(support,source,v.source_in_frames,v.frames)<0.52||!source_window_clear(cuts,v.source_in_frames,v.frames))||
             rejection.is_some(){continue}
         // Prefer a candidate with genuine adjacent viewpoint contrast,
         // strictly after meeting detector support and raw quality gates.
@@ -893,7 +930,7 @@ fn repeated_appearance(a:&[ShotAppearance])->f64{
             else{0.4*near(luma_distance(&a[i].mean,&a[j].mean))};
     }}total
 }
-fn diversify_supported_windows(cells:&[[f64;64]],raw:&[f64],support:&[f64],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],source:u32,target:u32,fps:u32,baseline:&[Shot])->(Vec<Shot>,usize){
+fn diversify_supported_windows(cells:&[[f64;64]],raw:&[f64],support:&[f64],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],source:u32,target:u32,fps:u32,baseline:&[Shot],cuts:&[(u32,u32)])->(Vec<Shot>,usize){
     if cells.len()!=raw.len()||support.len()!=raw.len()||baseline.len()<4||baseline.len()>12{return(baseline.to_vec(),0)}
     let mut shots=baseline.to_vec();
     let mut desc=shots.iter().map(|s|appearance(cells,source,s,fps)).collect::<Vec<_>>();
@@ -908,6 +945,7 @@ fn diversify_supported_windows(cells:&[[f64;64]],raw:&[f64],support:&[f64],quali
         let step=(fps/3).max((hi-lo)/48).max(1);
         let mut chosen=(old.clone(),old_desc,penalty);
         for start in (lo..=hi).step_by(step as usize).chain(std::iter::once(hi)){
+            if !source_window_clear(cuts,start,old.frames){continue}
             let coverage=positive_fraction(support,source,start,old.frames);
             let supported_delta=if coverage>=0.85{0.14}else{0.06};
             if start.abs_diff(old.source_in_frames)<fps/2||coverage<0.66||
@@ -1094,9 +1132,22 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
                     Ok(obs) if (obs.aspect()/display_aspect-1.).abs()<0.025=>{
                         let support=crate::subject_track::support_grid(&obs,aspect,duration,values.len());
                         let cells=crop_luma_cells(&pixels,&obs,aspect,duration);
-                        if let Some((candidate,before,after))=detector_candidate(&original_values,&values,&support,&cells,&quality,&motion,source_frames,target,fps,&shots,cadence){
+                        // Exact hard-cut subject-first mode: scan the original
+                        // only for abrupt changes and constrain whole windows.
+                        // Smooth transition mode needs separate handle-aware
+                        // validation and remains unchanged.
+                        let cut_requested=brief.is_some_and(crate::reference_hard_cut_requested);
+                        let cuts=if cut_requested{
+                            match source_discontinuities(&path,duration,source_frames,fps,cancel).await{
+                                Ok(cuts)=>cuts,
+                                Err(e) if e==CANCELLED=>return Err(e),
+                                Err(_)=>{rhythm_report.source_cut_warning=true;vec![]},
+                            }
+                        }else{vec![]};
+                        rhythm_report.source_cut_bands=cuts.len();
+                        if let Some((candidate,before,after))=detector_candidate(&original_values,&values,&support,&cells,&quality,&motion,source_frames,target,fps,&shots,cadence,&cuts){
                             shots=candidate;rhythm_report.detector_applied=true;rhythm_report.detector_before=before;rhythm_report.detector_after=after;
-                            let (varied,changed)=diversify_supported_windows(&cells,&original_values,&support,&quality,&motion,source_frames,target,fps,&shots);
+                            let (varied,changed)=diversify_supported_windows(&cells,&original_values,&support,&quality,&motion,source_frames,target,fps,&shots,&cuts);
                             shots=varied;rhythm_report.diversity_replaced=changed;
                             rhythm_report.detector_after=average_cue(&shots,&support,source_frames,target);
                             let mut ranges=shots.iter().map(|s|(s.source_in_frames as f64/fps as f64,(s.source_in_frames+s.frames)as f64/fps as f64)).collect::<Vec<_>>();
@@ -1108,13 +1159,17 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
                             let earliest=(ranges[0].0*fps as f64).ceil()as u32;
                             match crate::detection::infer_ranges(&path.canonicalize().map_err(|_|"Original media unavailable")?,duration,class,&ranges,cancel).await?{
                                 Ok(dense) if (dense.aspect()/display_aspect-1.).abs()<0.025=>{
-                                    rhythm_report.dense_opener_refined=refine_detected_opening(&mut shots,&dense,aspect,&original_values,&quality,&motion,source_frames,target,fps,earliest);
+                                    rhythm_report.dense_opener_refined=refine_detected_opening(&mut shots,&dense,aspect,&original_values,&quality,&motion,source_frames,target,fps,earliest,&cuts);
                                     rhythm_report.detector_after=average_cue(&shots,&support,source_frames,target);
                                     rhythm_report.detector_dense=Some(dense);
                                 }
                                 Ok(_)=>rhythm_report.detector_dense_error=Some("detector display geometry mismatch"),
                                 Err(reason)=>rhythm_report.detector_dense_error=Some(reason),
                             }
+                        }
+                        if cut_requested&&!rhythm_report.source_cut_warning{
+                            rhythm_report.source_cut_safe=shots.iter().all(|s|source_window_clear(&cuts,s.source_in_frames,s.frames));
+                            if !rhythm_report.source_cut_safe{rhythm_report.source_cut_warning=true;}
                         }
                         rhythm_report.detector=Some(obs);rhythm_report.detector_class=Some(class);
                     }
@@ -1158,6 +1213,28 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_discontinuity_metadata_is_bounded_and_windows_do_not_cross(){
+        let data=b"frame:0 pts:120 pts_time:4.0\nlavfi.scene_score=0.74\nframe:1 pts:121 pts_time:4.04\nlavfi.scene_score=0.58\nframe:2 pts:240 pts_time:8.0\nlavfi.scene_score=0.8\n";
+        let cuts=parse_source_discontinuities(data,12.,360,30).unwrap();
+        assert_eq!(cuts,vec![(119,123),(239,241)]);
+        assert!(source_window_clear(&cuts,50,69));
+        assert!(!source_window_clear(&cuts,50,70));
+        assert!(!source_window_clear(&cuts,120,90));
+        assert!(source_window_clear(&cuts,123,116));
+        assert!(!source_window_clear(&cuts,u32::MAX,2));
+        assert!(parse_source_discontinuities(b"frame:0 pts_time:NaN\nlavfi.scene_score=0.8",12.,360,30).is_err());
+        assert!(parse_source_discontinuities(b"frame:0 pts_time:4.0\nlavfi.scene_score=0.1",12.,360,30).is_err());
+        assert!(parse_source_discontinuities(b"frame:0 pts_time:4.0",12.,360,30).is_err());
+        assert!(parse_source_discontinuities(b"frame:0 pts_time:4.0\nlavfi.scene_score=0.8\nframe:1 pts_time:3.0\nlavfi.scene_score=0.9",12.,360,30).is_err());
+        assert!(parse_source_discontinuities(b"",12.,360,30).unwrap().is_empty());
+        let values=vec![0.9;24];let support=vec![0.9;24];let quality=vec![0.9;24];
+        let selected=select_supported_rhythm(&values,360,180,30,&[],&quality,&[],None,&[],Some(&[60,60,60]),Some(&support),&cuts);
+        assert_eq!(selected.iter().map(|s|s.frames).sum::<u32>(),180);
+        assert!(selected.iter().all(|s|source_window_clear(&cuts,s.source_in_frames,s.frames)));
+        assert!(selected.windows(2).all(|w|w[0].source_in_frames+w[0].frames+15<=w[1].source_in_frames));
+        assert!(select_supported_rhythm(&values,360,360,30,&[],&quality,&[],None,&[],None,Some(&support),&cuts).is_empty());
+    }
     #[tokio::test]
     #[ignore="requires actual CC0 original and validated local detector probe"]
     async fn actual_crop_aware_detector_candidate(){
@@ -1170,13 +1247,13 @@ mod tests {
         let c=ReferenceCadence{target_seconds:1.,confidence:0.792799104,tempo_fractions:[0.,8./9.,1./9.,0.],fast_abrupt_target:None,hook_priority:true};
         let (base,_)=choose_rhythm_plan(&values,source,target,30,&[],&quality,&motion,Some(c),None);
         let cells=crop_luma_cells(&pixels,&o,9./16.,duration);
-        let candidate=detector_candidate(&values,&values,&support,&cells,&quality,&motion,source,target,30,&base,Some(c));
+        let candidate=detector_candidate(&values,&values,&support,&cells,&quality,&motion,source,target,30,&base,Some(c),&[]);
         println!("ACTUAL DETECTOR SUPPORT {} POSITIVE OF {}, BASE {:?}",support.iter().filter(|&&v|v>0.2).count(),support.len(),base.iter().map(|s|(s.source_in_frames,s.frames)).collect::<Vec<_>>());
         println!("ACTUAL DETECTOR CANDIDATE {:?}",candidate);
         if let Some((shots,b,a))=candidate{
             assert_eq!(shots.iter().map(|s|s.frames).sum::<u32>(),target);assert!(a>b);
             let cells=crop_luma_cells(&pixels,&o,9./16.,duration);
-            let (varied,changed)=diversify_supported_windows(&cells,&values,&support,&quality,&motion,source,target,30,&shots);
+            let (varied,changed)=diversify_supported_windows(&cells,&values,&support,&quality,&motion,source,target,30,&shots,&[]);
             println!("CROP-AWARE DIVERSITY {} {:?}, support {}",changed,varied.iter().map(|s|(s.source_in_frames,s.frames)).collect::<Vec<_>>(),average_cue(&varied,&support,source,target));
             for shot in varied{println!("CROP PATH AT {} {:?}",shot.source_in_frames,crate::subject_track::crop_path(&o,9./16.,shot.source_in_frames as f64/30.,shot.frames as f64/30.,30));}
         }

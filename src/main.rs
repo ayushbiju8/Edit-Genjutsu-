@@ -2008,6 +2008,11 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     if rhythm.subject_first_applied{
         job_event(a,"Cut","planning",&format!("Subject-first: selected {} sustained original shots after measured focal-cue improvement {:.3} to {:.3}; no claim of object recognition.",plan.shots.len(),rhythm.subject_before,rhythm.subject_after)).await;
     }
+    if rhythm.source_cut_warning{
+        job_event(a,"Cut","planning","Original visual discontinuity guard could not verify all selected cores; no claim of uninterrupted shot selection").await;
+    }else if rhythm.source_cut_safe&&rhythm.source_cut_bands>0{
+        job_event(a,"Cut","planning",&format!("Avoided {} measured abrupt source-change bands inside the selected hard-cut cores",rhythm.source_cut_bands)).await;
+    }
     if rhythm.diversity_replaced>0{
         job_event(a,"Cut","planning",&format!("Replaced {} repeated crop layouts with detector-supported distinct nearby source windows, preserving duration and source gaps",rhythm.diversity_replaced)).await;
     }

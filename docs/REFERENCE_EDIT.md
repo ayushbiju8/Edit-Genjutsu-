@@ -224,3 +224,13 @@ precedence, and explicitly strong grading without a conflicting natural-look
 instruction continues to use the existing relative-grade path. Worker events
 report the actual applied range. These are bounded whole-frame sample checks,
 not object-region color correction or a guarantee against every clipped pixel.
+
+For explicit hard-cut, subject-first Reference Edit with the optional local
+object detector, an additional bounded original-only source-change scan
+measures high-scoring abrupt visual discontinuities. Candidate windows,
+opening refinements, and diversity replacements cannot overlap a measured
+discontinuity band. If the scan or exact-duration constraint cannot establish
+that result, the job reports the limitation rather than claiming continuity.
+Scene-change evidence is not semantics: foreground occlusion, a person in the
+background, or an interrupted sports maneuver may still fail editorial QA.
+Smooth-transition handle evaluation and legacy edit modes are unchanged.
