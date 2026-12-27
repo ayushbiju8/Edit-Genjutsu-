@@ -9,7 +9,7 @@ use std::{
     path::{Path,PathBuf},
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration,Instant},
 };
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -21,6 +21,17 @@ const MAX_FRAME_BYTES:usize=32*1024*1024;
 const MAX_BATCH_BYTES:usize=48*1024*1024;
 const MAX_BATCH_FRAMES:usize=8;
 const MAX_PIXELS:u64=8_294_400;
+const DECODE_BUDGET:Duration=Duration::from_secs(25);
+const BATCH_SOFT_BUDGET:Duration=Duration::from_secs(14);
+#[derive(Debug)]
+enum DecodeFailure { Timeout, Rejected(String) }
+impl From<String> for DecodeFailure{fn from(s:String)->Self{Self::Rejected(s)}}
+impl From<&str> for DecodeFailure{fn from(s:&str)->Self{Self::Rejected(s.into())}}
+impl DecodeFailure{fn message(self)->String{match self{
+    Self::Timeout=>"Native original decoder exceeded 25 seconds".into(),
+    Self::Rejected(s)=>s,
+}}}
+
 
 #[derive(Clone,Debug,Serialize)]
 pub struct NativeInfo { pub width:u32,pub height:u32,pub duration:f64 }
@@ -126,9 +137,9 @@ impl NativeSource{
         let per=(self.info.width as usize*self.info.height as usize*3).saturating_add(256*1024);
         MAX_BATCH_FRAMES.min((MAX_BATCH_BYTES/per).max(1)).min(self.ticks.len().saturating_sub(index))
     }
-    async fn decode_batch(&self,index:usize,mut cancel:watch::Receiver<bool>)->Result<Vec<Bytes>,String>{
+    async fn decode_batch(&self,index:usize,n:usize,budget:Duration,mut cancel:watch::Receiver<bool>)->Result<Vec<Bytes>,DecodeFailure>{
         if *cancel.borrow(){return Err("Export cancelled".into())}
-        let n=self.batch_count(index);if n==0{return Err("Invalid original presentation index".into())}
+        if n==0||n>self.batch_count(index){return Err("Invalid original presentation index".into())}
         let expected=&self.ticks[index..index+n];
         let first=expected[0];let last=expected[n-1];
         let seek=(first as f64*self.tb.0 as f64/self.tb.1 as f64-0.5).max(0.);
@@ -137,7 +148,7 @@ impl NativeSource{
         let mut cmd=Command::new("ffmpeg");
         cmd.args(["-hide_banner","-nostdin","-v","info","-protocol_whitelist","fd","-f","matroska","-threads","2",
             "-ss",&format!("{seek:.9}"),"-copyts","-fd","0","-i","fd:","-map","0:V:0","-an","-sn","-dn",
-            "-vf",&filter,"-frames:v",&n.to_string(),"-fps_mode","passthrough","-pix_fmt","rgb24","-threads","2",
+            "-filter_threads","1","-vf",&filter,"-frames:v",&n.to_string(),"-fps_mode","passthrough","-pix_fmt","rgb24","-threads","2",
             // Faster DEFLATE is still lossless RGB8. Keep the exact PTS,
             // dimension, frame-count and byte-limit checks unchanged.
             "-c:v","png","-compression_level","1","-f","image2pipe","pipe:1"])
@@ -145,16 +156,24 @@ impl NativeSource{
         let mut child=cmd.spawn().map_err(|_|"Could not start native original decoder")?;
         let stdout=child.stdout.take().ok_or("Native decoder stdout unavailable")?;
         let stderr=child.stderr.take().ok_or("Native decoder diagnostics unavailable")?;
-        let result=tokio::select!{
+        let result:Result<Vec<Bytes>,DecodeFailure>=tokio::select!{
+            biased;
             _=cancel.wait_for(|x|*x)=>Err("Export cancelled".into()),
-            outcome=timeout(Duration::from_secs(25),async{
+            outcome=timeout(budget,async{
                 let (image,log)=tokio::try_join!(bounded_read(stdout,MAX_BATCH_BYTES),bounded_read(stderr,256*1024)).map_err(|_|"Native frame decode exceeded bounded output")?;
                 if !child.wait().await.map_err(|_|"Native original decoder failed")?.success(){return Err("Native original decoder failed".into())}
                 verify_diagnostics(&log,expected,self.tb,&self.info)?;
                 split_pngs(image,n,&self.info)
-            })=>outcome.unwrap_or_else(|_|Err("Native original decoder exceeded 25 seconds".into()))
+            })=>match outcome{Ok(x)=>x.map_err(DecodeFailure::Rejected),Err(_)=>Err(DecodeFailure::Timeout)}
         };
-        if result.is_err(){let _=child.start_kill();let _=timeout(Duration::from_secs(2),child.wait()).await;}
+        if result.is_err(){
+            let _=child.start_kill();
+            // Retry only when the old child has exited. A stuck teardown is
+            // a terminal error, not a second simultaneous decoder.
+            if !matches!(timeout(Duration::from_secs(2),child.wait()).await,Ok(Ok(_))){
+                return Err("Native original decoder could not be reaped".into())
+            }
+        }
         self.check_identity()?;
         result
     }
@@ -205,12 +224,33 @@ fn split_pngs(data:Vec<u8>,count:usize,info:&NativeInfo)->Result<Vec<Bytes>,Stri
     if pos!=b.len(){return Err("Unexpected extra native PNG data".into())}
     Ok(out)
 }
+// A soft timeout on speculative batch prefetch may retry *only* the same
+// requested original PTS with fewer frames. Both attempts share one wall
+// budget; no retry of corruption, mismatch, identity or cancellation errors.
+async fn decode_with_recovery<F,Fut>(count:usize,cancel:watch::Receiver<bool>,mut decode:F)->Result<(Vec<Bytes>,Option<usize>),DecodeFailure>
+where F:FnMut(usize,Duration,watch::Receiver<bool>)->Fut,Fut:std::future::Future<Output=Result<Vec<Bytes>,DecodeFailure>>{
+    if count==0||*cancel.borrow(){return Err("Invalid or cancelled native decode".into())}
+    let start=Instant::now();
+    let initial=if count>1{BATCH_SOFT_BUDGET}else{DECODE_BUDGET};
+    match decode(count,initial,cancel.clone()).await{
+        Ok(frames)=>Ok((frames,None)),
+        Err(DecodeFailure::Timeout) if count>1&&!(*cancel.borrow())=>{
+            let remaining=DECODE_BUDGET.saturating_sub(start.elapsed());
+            if remaining.is_zero(){return Err(DecodeFailure::Timeout)}
+            let reduced=(count/2).max(1);
+            let frames=decode(reduced,remaining,cancel.clone()).await?;
+            if *cancel.borrow(){return Err("Export cancelled".into())}
+            Ok((frames,Some(reduced)))
+        }
+        Err(e)=>Err(e),
+    }
+}
 /// Exactly one native decoder runs per export. Cache owns at most one
 /// verified bounded batch, not a persistent disk proxy. Drop on finish.
 #[derive(Default)]
-pub struct Cache{asset:String,first:usize,frames:Vec<Bytes>,requests:HashSet<(u32,u32,String)>}
+pub struct Cache{asset:String,first:usize,frames:Vec<Bytes>,requests:HashSet<(u32,u32,String)>,adaptive_limit:Option<usize>}
 impl Cache{
-    pub fn clear(&mut self){self.frames.clear();self.asset.clear();self.first=0;self.requests.clear();}
+    pub fn clear(&mut self){self.frames.clear();self.asset.clear();self.first=0;self.requests.clear();self.adaptive_limit=None;}
     pub fn reserve_request(&mut self,r:&FrameRequest,next:u32)->Result<(),String>{
         self.requests.retain(|(out,_,_)|*out>=next);
         if self.requests.len()>=512||!self.requests.insert((r.output_frame,r.composition_frame,r.clip_id.clone())){
@@ -224,7 +264,9 @@ impl Cache{
         if self.asset==id&&index>=self.first{if let Some(b)=self.frames.get(index-self.first){return Ok(b.clone())}}
         // Drop old batch before allocating bounded new output.
         self.frames.clear();self.asset.clear();
-        let frames=source.decode_batch(index,cancel.clone()).await?;
+        let count=source.batch_count(index).min(self.adaptive_limit.unwrap_or(MAX_BATCH_FRAMES));
+        let (frames,next_limit)=decode_with_recovery(count,cancel.clone(),|n,budget,rx|source.decode_batch(index,n,budget,rx)).await.map_err(DecodeFailure::message)?;
+        if let Some(limit)=next_limit{self.adaptive_limit=Some(limit);}
         if *cancel.borrow(){return Err("Export cancelled".into())}
         self.asset=id.to_owned();self.first=index;self.frames=frames;
         self.frames.first().cloned().ok_or("Native original frame unavailable".into())
@@ -320,6 +362,27 @@ mod tests{
         let mut c=Cache::default();let r=FrameRequest{output_frame:0,composition_frame:0,clip_id:"clip".into(),expected_index:0};
         assert!(c.reserve_request(&r,0).is_ok());assert!(c.reserve_request(&r,0).is_err());
         let r2=FrameRequest{output_frame:1,..r};assert!(c.reserve_request(&r2,1).is_ok());assert_eq!(c.requests.len(),1);
+    }
+    #[tokio::test]
+    async fn native_batch_recovery_retries_only_a_soft_timeout_with_smaller_count(){
+        let (_tx,rx)=watch::channel(false);
+        let mut calls=Vec::new();
+        let (result,limit)=decode_with_recovery(7,rx,|n,budget,_|{
+            calls.push((n,budget));
+            std::future::ready(if n==7{Err(DecodeFailure::Timeout)}else{Ok(vec![Bytes::from_static(b"same-verified-frame")])})
+        }).await.unwrap();
+        assert_eq!(calls.len(),2);assert_eq!(calls[0],(7,BATCH_SOFT_BUDGET));
+        assert_eq!(calls[1].0,3);assert!(calls[1].1<=DECODE_BUDGET);
+        assert_eq!(limit,Some(3));assert_eq!(result[0],Bytes::from_static(b"same-verified-frame"));
+        let (_tx,rx)=watch::channel(false);let mut calls=0;
+        let failure=decode_with_recovery(7,rx,|_,_,_|{calls+=1;std::future::ready(Err(DecodeFailure::Rejected(String::from("PTS mismatch"))))}).await;
+        assert_eq!(calls,1);assert!(matches!(failure,Err(DecodeFailure::Rejected(_))));
+        let (_tx,rx)=watch::channel(false);let mut calls=0;
+        let failure=decode_with_recovery(1,rx,|_,_,_|{calls+=1;std::future::ready(Err(DecodeFailure::Timeout))}).await;
+        assert_eq!(calls,1);assert!(matches!(failure,Err(DecodeFailure::Timeout)));
+        let (tx,rx)=watch::channel(false);let mut calls=0;
+        let failure=decode_with_recovery(7,rx,|_,_,_|{calls+=1;tx.send_replace(true);std::future::ready(Err(DecodeFailure::Timeout))}).await;
+        assert_eq!(calls,1);assert!(failure.is_err());
     }
     #[tokio::test]
     #[ignore="requires verified original real VP8 fixture and ffmpeg fd protocol"]
