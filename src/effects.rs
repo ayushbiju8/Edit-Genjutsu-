@@ -53,6 +53,10 @@ pub struct MediaEffects {
     pub crop_focus_x: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop_focus_y: Option<f64>,
+    /// Optional extra magnification of the covered source, inside the fixed
+    /// aperture. Defaults to 1; this never moves or resizes the media layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_zoom: Option<f64>,
 }
 fn is_false(v: &bool) -> bool { !*v }
 impl Default for MediaEffects {
@@ -69,6 +73,7 @@ impl Default for MediaEffects {
             inset: None,
             crop_focus_x: None,
             crop_focus_y: None,
+            crop_zoom: None,
         }
     }
 }
@@ -90,6 +95,11 @@ impl MediaEffects {
         for v in [self.crop_focus_x,self.crop_focus_y].into_iter().flatten(){
             if self.fit!="cover"||!v.is_finite()||!(0.0..=1.0).contains(&v){
                 return Err("Crop focus must be within original source and cover fit".into());
+            }
+        }
+        if let Some(v) = self.crop_zoom {
+            if self.fit != "cover" || !v.is_finite() || !(1.0..=1.18).contains(&v) {
+                return Err("Crop zoom must be within 1.0–1.18 and cover fit".into());
             }
         }
         if let Some(inset) = &self.inset {
@@ -132,6 +142,23 @@ mod tests {
         e.crop_focus_x=Some(0.25);assert!(e.validate().is_ok());
         e.crop_focus_x=Some(1.1);assert!(e.validate().is_err());
         e.crop_focus_x=Some(0.25);e.fit="contain".into();assert!(e.validate().is_err());
+    }
+    #[test]
+    fn optional_crop_zoom_is_bounded_and_cover_only() {
+        let mut e = MediaEffects::default();
+        assert!(serde_json::to_value(&e).unwrap().get("crop_zoom").is_none());
+        assert!(serde_json::from_str::<MediaEffects>(r#"{"crop_zoom":1.12,"crop_focus_x":0.3,"crop_focus_y":0.7}"#).unwrap().validate().is_ok());
+        for v in [1.0, 1.12, 1.18] {
+            e.crop_zoom = Some(v);
+            assert!(e.validate().is_ok());
+        }
+        for v in [0.999, 1.181, f64::NAN, f64::INFINITY] {
+            e.crop_zoom = Some(v);
+            assert!(e.validate().is_err());
+        }
+        e.crop_zoom = Some(1.0);
+        e.fit = "contain".into();
+        assert!(e.validate().is_err());
     }
     #[test]
     fn range_validation() {

@@ -1045,7 +1045,7 @@ pub async fn raw_shot_evidence(root:&Path,raw:&Asset,plan:&crate::footage::Foota
 }
 
 /// Bounded actual RGB samples for optional explicit cover reframing.
-pub async fn raw_crop_focus(root:&Path,raw:&Asset,plan:&crate::footage::FootagePlan,fps:u32,cancel:&AtomicBool)->Result<Vec<Option<crate::reframe::Focus>>,String>{
+pub async fn raw_crop_samples(root:&Path,raw:&Asset,plan:&crate::footage::FootagePlan,fps:u32,cancel:&AtomicBool)->Result<Vec<Option<Vec<u8>>>,String>{
     stopped(cancel)?;
     let mut result=vec![None;plan.shots.len()];
     if ![24,25,30].contains(&fps)||plan.shots.is_empty()||plan.shots.len()>MAX_MOTION_SHOTS{return Ok(result)}
@@ -1067,7 +1067,7 @@ pub async fn raw_crop_focus(root:&Path,raw:&Asset,plan:&crate::footage::FootageP
             "-vf","fps=fps=4:start_time=0,scale=96:96:flags=area,format=rgb24","-frames:v","4","-pix_fmt","rgb24","-threads:v","1","-f","rawvideo","pipe:1"]);
         let n=4*crate::reframe::RGB_BYTES;
         match bounded(&mut c,n,left.min(Duration::from_secs(5)),cancel,"Raw crop evidence").await{
-            Ok(data) if data.len()==n=>result[i]=crate::reframe::stable_focus(&data),
+            Ok(data) if data.len()==n=>result[i]=Some(data),
             Err(e) if e==CANCELLED=>return Err(e),
             _=>{}
         }
@@ -1146,7 +1146,7 @@ mod tests{
         let mut clips=p.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();clips.sort_by(|a,b|a.start.total_cmp(&b.start));
         let shots=clips.iter().map(|c|crate::footage::Shot{source_in_frames:(c.source_in*30.).round()as u32,frames:(c.duration*30.).round()as u32,score:0.8}).collect();
         let plan=crate::footage::FootagePlan{shots,source_frames:(raw.duration*30.).floor()as u32,sample_count:100,has_audio:false,duration_frames:450,display_aspect:1920./1012.,landscape:true};
-        let cancel=AtomicBool::new(false);let f=raw_crop_focus(&root,&raw,&plan,30,&cancel).await.unwrap();
+        let cancel=AtomicBool::new(false);let f=raw_crop_samples(&root,&raw,&plan,30,&cancel).await.unwrap().iter().map(|d|d.as_deref().and_then(crate::reframe::stable_focus)).collect::<Vec<_>>();
         println!("ICE FOCUS {:?}",f);assert_eq!(f.len(),14);assert!(f.iter().flatten().count()>=1);
     }
     #[test]

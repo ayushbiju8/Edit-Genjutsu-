@@ -501,7 +501,7 @@ pub async fn analyze_with_style(root:&Path,asset:&Asset,fps:u32,requested_frames
 /// Counts compare against the unchanged native cadence result; these are
 /// measured proximity hints, not beat detection or a guarantee of musicality.
 #[derive(Clone,Debug,Default,PartialEq,Eq)]
-pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32}
+pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32,pub diversity_replaced:usize}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct CadenceFidelityReport{
     pub preferred_shots:usize,pub canonical_shots:usize,pub selected_shots:usize,
@@ -676,7 +676,7 @@ fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
     };
     if baseline.len()<2{return (baseline,RhythmReport::default());}
     let before=rhythm_matches(&baseline,bonuses);
-    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0};
+    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0,diversity_replaced:0};
     // The canonical cadence may merge touching nominal windows. Searching
     // those nominal lengths could unmerge them, only to fail the real-shot
     // guard. Reoptimize the real canonical lengths, with no touching starts,
@@ -693,6 +693,85 @@ fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
 }
 pub async fn analyze_with_style_and_rhythm(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:&str,cancel:&AtomicBool,target_shot_seconds:f64,confidence:f64,tempo_fractions:[f64;4],rhythm_strength:f64,fast_abrupt_target:Option<f64>,hook_priority:bool)->Result<(FootagePlan,crate::semantic::Report,RhythmReport),String>{
     analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions,fast_abrupt_target,hook_priority}),rhythm_strength).await
+}
+// Low-resolution luma layout from already decoded original source frames.
+// Only explicit silent montage can exchange a low-novelty window for an
+// unused, similarly salient nearby source interval; this is not semantics.
+fn visual_luma_cells(pixels:&[u8])->Vec<[f64;64]>{
+    pixels.chunks_exact(PIXELS).map(|f|{
+        let mut cells=[0.;64];
+        for y in 0..SIDE{for x in 0..SIDE{
+            cells[(y/8)*8+x/8]+=f[y*SIDE+x]as f64/(64.*255.);
+        }}
+        cells
+    }).collect()
+}
+fn window_cells(cells:&[[f64;64]],source:u32,start:u32,len:u32)->[f64;64]{
+    let lo=start as f64*cells.len()as f64/source as f64;
+    let hi=(start+len)as f64*cells.len()as f64/source as f64;
+    let mut a=[0.;64];let mut weight=0.;
+    for i in lo.floor()as usize..(hi.ceil()as usize).min(cells.len()){
+        let w=(hi.min(i as f64+1.)-lo.max(i as f64)).max(0.);
+        for k in 0..64{a[k]+=cells[i][k]*w;}weight+=w;
+    }
+    if weight>0.{for x in &mut a{*x/=weight;}}a
+}
+fn luma_distance(a:&[f64;64],b:&[f64;64])->f64{
+    // Spatial layout, not only overall brightness.
+    let ma=a.iter().sum::<f64>()/64.;let mb=b.iter().sum::<f64>()/64.;
+    0.75*a.iter().zip(b).map(|(x,y)|((x-ma)-(y-mb)).abs()).sum::<f64>()/64.
+        +0.25*(ma-mb).abs()
+}
+fn novelty_penalty(descriptors:&[[f64;64]])->f64{
+    let mut p=0.;
+    for i in 0..descriptors.len(){for j in i+1..descriptors.len(){
+        let d=luma_distance(&descriptors[i],&descriptors[j]);
+        let weight=if j==i+1{2.0}else{0.5};
+        p+=weight*(1.-d/0.115).clamp(0.,1.);
+    }}p
+}
+fn diversify_windows(pixels:&[u8],values:&[f64],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],source:u32,target:u32,fps:u32,baseline:&[Shot])->(Vec<Shot>,usize){
+    let cells=visual_luma_cells(pixels);
+    if cells.len()!=values.len()||quality.len()!=values.len()||motion.len()+1!=quality.len()||baseline.len()<5||baseline.len()>24||source<target.saturating_mul(2){return(baseline.to_vec(),0)}
+    let mut shots=baseline.to_vec();
+    let mut descriptors=shots.iter().map(|s|window_cells(&cells,source,s.source_in_frames,s.frames)).collect::<Vec<_>>();
+    let initial=novelty_penalty(&descriptors);let mut best=initial;let mut moved=0;
+    let gap=(fps/2).max(1);
+    // Preserve first/last source windows, exact lengths and protected
+    // chronological gaps. Two passes are enough; bounded candidates.
+    for _ in 0..2{
+        for i in 1..shots.len()-1{
+            let old=shots[i].clone();let old_desc=descriptors[i];
+            let lo=shots[i-1].source_in_frames+shots[i-1].frames+gap;
+            let Some(hi)=shots[i+1].source_in_frames.checked_sub(old.frames+gap)else{continue};
+            if hi<=lo||old.source_in_frames<lo||old.source_in_frames>hi{continue}
+            let step=(fps/3).max((hi-lo)/32).max(1);
+            let mut chosen=(old.clone(),old_desc,best);
+            for start in (lo..=hi).step_by(step as usize).chain(std::iter::once(hi)){
+                if start.abs_diff(old.source_in_frames)<fps/2{continue}
+                let score=window_score(values,source,start,old.frames);
+                if score<0.22||score+0.08<old.score{continue}
+                let d=window_cells(&cells,source,start,old.frames);
+                descriptors[i]=d;
+                let penalty=novelty_penalty(&descriptors);
+                if penalty+0.12>=chosen.2{continue}
+                shots[i]=Shot{source_in_frames:start,frames:old.frames,score};
+                if cadence_quality_rejection_with_tradeoff(baseline,&shots,quality,motion,&[],source,target,false).is_none(){
+                    chosen=(shots[i].clone(),d,penalty);
+                }
+            }
+            shots[i]=chosen.0;descriptors[i]=chosen.1;best=chosen.2;
+            if shots[i].source_in_frames!=old.source_in_frames{moved+=1;}
+        }
+    }
+    if initial-best<0.25||moved==0||shots.iter().map(|s|s.frames).sum::<u32>()!=target||
+        shots.windows(2).any(|w|w[0].source_in_frames+w[0].frames+gap>w[1].source_in_frames)||
+        cadence_quality_rejection_with_tradeoff(baseline,&shots,quality,motion,&[],source,target,false).is_some(){
+        (baseline.to_vec(),0)
+    }else{
+        let changed=shots.iter().zip(baseline).filter(|(a,b)|a.source_in_frames!=b.source_in_frames).count();
+        (shots,changed)
+    }
 }
 async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:Option<&str>,cancel:&AtomicBool,cadence:Option<ReferenceCadence>,rhythm_strength:f64)->Result<(FootagePlan,crate::semantic::Report,RhythmReport),String>{
     stopped(cancel)?;
@@ -769,6 +848,15 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
             }
         }
     }
+    // Only opt-in hard-cut short-form montage, with no audio, rhythm,
+    // semantic protection, or title-prefix adjustment.
+    if !has_audio&&bonuses.is_none()&&protected.is_empty()&&rhythm_report.opening_trim_frames==0
+        &&!matches!(&report,crate::semantic::Report::Inferred{relevant,..} if *relevant>0)
+        &&cadence.is_some_and(|c|c.hook_priority&&c.fast_abrupt_target.is_some())
+        &&brief.is_some_and(crate::shortform::diverse_montage_allowed){
+        let (candidate,changed)=diversify_windows(&pixels,&values,&quality,&motion,source_frames,target,fps,&shots);
+        shots=candidate;rhythm_report.diversity_replaced=changed;
+    }
     stopped(cancel)?;
     Ok((FootagePlan{shots,source_frames,sample_count:values.len(),has_audio,duration_frames:target,display_aspect,landscape:display_aspect>1.},report,rhythm_report))
 }
@@ -776,6 +864,25 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn visual_window_diversity_preserves_exact_disjoint_source_and_quality(){
+        // Thirty 1s source cells, six selected one-second clips, repeated
+        // bright left/right layouts, and unused distinct alternatives.
+        let frame=|shift:usize| {let mut p=vec![35u8;PIXELS];for y in 0..SIDE{for x in 0..SIDE{
+            if ((x/8+y/8*3+shift)%8)<3{p[y*SIDE+x]=220;}
+        }}p};
+        let mut pixels=Vec::new();
+        for i in 0..30{let n=if [0,5,10,15,20,25].contains(&i){0}else{i%7+1};pixels.extend(frame(n));}
+        let values=vec![0.8;30];let quality=vec![0.8;30];
+        let motion=vec![crate::shot_quality::MotionMetrics::default();29];
+        let baseline=(0..6).map(|i|Shot{source_in_frames:i*150,frames:30,score:0.8}).collect::<Vec<_>>();
+        let (out,changed)=diversify_windows(&pixels,&values,&quality,&motion,900,180,30,&baseline);
+        assert!(changed>0);assert_eq!(out.iter().map(|s|s.frames).sum::<u32>(),180);
+        assert_eq!(out.first(),baseline.first());assert_eq!(out.last(),baseline.last());
+        assert!(out.windows(2).all(|p|p[0].source_in_frames+p[0].frames+15<=p[1].source_in_frames));
+        let (same,n)=diversify_windows(&frame(0).repeat(30),&values,&quality,&motion,900,180,30,&baseline);
+        assert_eq!(same,baseline);assert_eq!(n,0);
+    }
     #[test]
     fn long_reference_target_keeps_exact_budget_and_only_genuine_gaps(){
         let source=1106;let target=900;let fps=30;
@@ -819,6 +926,11 @@ mod tests {
         println!("CREATIVE PLAN {} shots, median {}, longest {} frames, {:?}, reports {:?} {:?}",candidate.len(),median_shot_seconds(&candidate,30),candidate.iter().map(|s|s.frames).max().unwrap(),candidate.iter().map(|x|(x.source_in_frames,x.frames,x.score)).collect::<Vec<_>>(),report.cadence_fidelity,report.fast_cadence_fidelity);
         assert_eq!(candidate.iter().map(|s|s.frames).sum::<u32>(),450);
         assert!(candidate.len()>=10&&median_shot_seconds(&candidate,30)<=1.5&&candidate.iter().all(|s|s.frames<=90),"creative pace gate");
+        let (diverse,changed)=diversify_windows(&pixels,&values,&quality,&motion,source,target,30,&candidate);
+        println!("DIVERSE WINDOW PLAN {} changes: {:?}",changed,diverse.iter().map(|s|(s.source_in_frames,s.frames,s.score)).collect::<Vec<_>>());
+        assert_eq!(diverse.iter().map(|s|s.frames).sum::<u32>(),450);
+        assert_eq!(diverse.iter().map(|s|s.frames).collect::<Vec<_>>(),candidate.iter().map(|s|s.frames).collect::<Vec<_>>());
+
     }
     #[test]
     fn explicit_shortform_tradeoff_never_admits_low_quality_or_protected_loss(){

@@ -67,6 +67,18 @@ pub fn stable_focus(pixels:&[u8])->Option<Focus>{
         prominence:median(found.iter().map(|a|a.area as f64/PIXELS as f64).collect())})
 }
 
+/// Approve small crop magnification only when all measured matching color
+/// observations remain inside a margin of the proposed clamped aperture.
+pub fn zoom_confident(pixels:&[u8],focus:Focus,source_aspect:f64,target_aspect:f64,zoom:f64)->bool{
+    if pixels.len()!=4*RGB_BYTES||!source_aspect.is_finite()||!target_aspect.is_finite()||source_aspect<=0.||target_aspect<=0.||!(1.0..=1.18).contains(&zoom){return false}
+    let w=(target_aspect/source_aspect).min(1.)/zoom;
+    let h=(source_aspect/target_aspect).min(1.)/zoom;
+    let left=(focus.x-w/2.).clamp(0.,1.-w);
+    let top=(focus.y-h/2.).clamp(0.,1.-h);
+    let found=pixels.chunks_exact(RGB_BYTES).filter_map(one).collect::<Vec<_>>();
+    found.len()>=3&&found.iter().all(|c|c.x>=left+w*0.10&&c.x<=left+w*0.90&&c.y>=top+h*0.10&&c.y<=top+h*0.90)
+}
+
 #[cfg(test)]
 mod tests{
  use super::*;

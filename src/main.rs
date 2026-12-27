@@ -15,6 +15,7 @@ mod topic_research;
 mod reference_style;
 mod reference_edit;
 mod reframe;
+mod diversity;
 mod shortform;
 mod footage_audio;
 mod semantic;
@@ -1977,6 +1978,9 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     }else if plan.duration_frames>plan.source_frames.saturating_mul(3).saturating_div(4){
         job_event(a,"Director","planning","Honoring the selected duration; limited unused original footage may require fewer genuine cuts than the reference.").await;
     }
+    if rhythm.diversity_replaced>0{
+        job_event(a,"Cut","planning",&format!("Replaced {} low-novelty windows with distinct nearby actual source frames, preserving exact duration and source gaps",rhythm.diversity_replaced)).await;
+    }
     if rhythm.opening_trim_frames>0{
         job_event(a,"Cut","planning",&format!("Omitted {:.2}s of a high-confidence static sparse raw opening card while retaining the selected duration.",rhythm.opening_trim_frames as f64/fps as f64)).await;
     }
@@ -2012,10 +2016,11 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
         }else if want_muted{job_event(a,"Colour","editing","Muted-look calibration lacked a safe comparable alternative; retained conservative grade").await;}
         (motions,muted.map(|m|m.grades))
     }else{(vec![],None)};
-    let focus=if g.reference_short_form&&g.reference_fill_crop{
+    let crop_samples=if g.reference_short_form&&g.reference_fill_crop{
         job_event(a,"Motion","editing","Measuring stable, distinctive raw color clusters for optional crop focus; not subject recognition").await;
-        reference_style::raw_crop_focus(&a.root,&raw,&plan,fps,&a.cancel).await?
+        reference_style::raw_crop_samples(&a.root,&raw,&plan,fps,&a.cancel).await?
     }else{vec![]};
+    let focus=crop_samples.iter().map(|d|d.as_deref().and_then(reframe::stable_focus)).collect::<Vec<_>>();
     // Validate native clip coverage and aggregate grade BEFORE deriving audio.
     compose_reference_with_analysis(&snapshot,&g,&raw,&reference,&plan,&profile,None,&raw_motion,grade_override.as_deref())?;
     let original=if g.preserve_original_audio&&plan.has_audio{
@@ -2034,8 +2039,10 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
         let mut ordered_plan=plan.clone();
         let polish=if g.reference_short_form{
             if g.reference_fill_crop{
-                let allow_montage=!plan.has_audio&&shortform::montage_allowed(&g.brief);
-                (ordered_plan,framing)=shortform::apply_framing(&mut next,&plan,&focus,allow_montage)?;
+                let semantic_order_safe=match &report{semantic::Report::Inferred{relevant,..}=>*relevant==0,_=>true};
+                let allow_montage=!plan.has_audio&&semantic_order_safe&&shortform::montage_allowed(&g.brief);
+                let diverse=allow_montage&&shortform::diverse_montage_allowed(&g.brief);
+                (ordered_plan,framing)=shortform::apply_framing(&mut next,&plan,&focus,&crop_samples,allow_montage,diverse)?;
             }
             let hook=shortform::hook_text(g.reference_hook.as_deref(),&g.brief);
             shortform::apply(&mut next,&ordered_plan,hook.as_deref(),accents.as_ref(),original.is_some())
@@ -2083,8 +2090,9 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
         event(&mut i,"Motion","done",&format!("Native direct cuts and moving-frame handles follow broad style; {animated} raw shots received evidence-gated contained scale motion (no copied path)."),None);
         if g.reference_soft_backdrop {event(&mut i,"Colour","done","User-enabled soft raw-frame backdrop fills aspect-ratio bars where present; full foreground stays contained",None);}
         if g.reference_fill_crop{
-            event(&mut i,"Motion","done",&format!("User-enabled full-frame crop; {} shots use measured stable color-cluster focus, other shots stay centered. Crop remains editable.",framing.focused),None);
-            if framing.reordered{event(&mut i,"Cut","done","Opened on an existing strong measured visual beat; other original montage intervals keep their relative order.",None);}
+            event(&mut i,"Motion","done",&format!("User-enabled full-frame crop; {} shots use shifted focus, {} use modest subject-cue magnification. Crop remains editable.",framing.focused,framing.zoomed),None);
+            if framing.diverse_order{event(&mut i,"Cut","done",&format!("Explicit montage: reduced visually near-repeated cut neighbors from {} to {} using actual sampled apertures; all selected intervals preserved.",framing.near_before,framing.near_after),None);}
+            else if framing.reordered{event(&mut i,"Cut","done","Opened on an existing strong measured visual beat; other original montage intervals keep their relative order.",None);}
         }
         if polish.hook{event(&mut i,"Motion","done","Added one original editable hook from the creative brief; no reference text copied",None);}
         if polish.accents>0||polish.ambience{event(&mut i,"Sound","done",&format!("Added {} original non-musical local cut accents{}; no reference sound copied",polish.accents,if polish.ambience{" and a quiet synthetic air texture"}else{""}),None);}

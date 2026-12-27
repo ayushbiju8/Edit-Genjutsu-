@@ -86,16 +86,21 @@ pub fn cleanup(root:&Path,asset:&Asset){
     if asset.id.len()==32&&asset.id.bytes().all(|b|b.is_ascii_hexdigit())&&asset.url==format!("/media/{}.wav",asset.id){let _=fs::remove_file(root.join("media").join(format!("{}.wav",asset.id)));}
 }
 #[derive(Default,Debug)]
-pub struct FramingReport{pub focused:usize,pub reordered:bool}
+pub struct FramingReport{pub focused:usize,pub reordered:bool,pub zoomed:usize,pub diverse_order:bool,pub near_before:usize,pub near_after:usize}
 pub fn montage_allowed(brief:&str)->bool{
     let b=brief.to_lowercase();
     (b.contains("montage")||b.contains("reel")||(b.contains("cinematic")&&b.contains("short")))
-        &&!["chronological","keep order","preserve order","keep original order","keep chronology","preserve chronology","no reorder","don't reorder","do not reorder","uncut","no cuts"].iter().any(|x|b.contains(x))
+        &&!["chronological","keep order","preserve order","keep original order","keep chronology","preserve chronology","no reorder","don't reorder","do not reorder","uncut","no cuts","no montage","not a montage"].iter().any(|x|b.contains(x))
+}
+pub fn diverse_montage_allowed(brief:&str)->bool{
+    let b=brief.to_lowercase();
+    montage_allowed(brief)&&(b.contains("montage")||b.contains("reorder shots"))
+        &&!["chronology","story order","narrative order","in sequence","step by step","tutorial","dialogue","interview"].iter().any(|x|b.contains(x))
 }
 /// Stable crop focus is editable and leaves the aperture fixed. For explicit
 /// silent montage, favor one existing early confident visual beat as hook;
 /// do not duplicate footage or change the remaining relative source order.
-pub fn apply_framing(p:&mut Project,plan:&FootagePlan,focus:&[Option<crate::reframe::Focus>],allow_montage:bool)->Result<(FootagePlan,FramingReport),String>{
+pub fn apply_framing(p:&mut Project,plan:&FootagePlan,focus:&[Option<crate::reframe::Focus>],samples:&[Option<Vec<u8>>],allow_montage:bool,allow_diverse:bool)->Result<(FootagePlan,FramingReport),String>{
     let mut report=FramingReport::default();let mut ordered=plan.clone();
     if focus.len()!=plan.shots.len(){return Ok((ordered,report))}
     let mut media=p.clips.iter().enumerate().filter(|(_,c)|c.track=="Media").map(|(i,c)|(i,c.start)).collect::<Vec<_>>();
@@ -106,6 +111,17 @@ pub fn apply_framing(p:&mut Project,plan:&FootagePlan,focus:&[Option<crate::refr
     for (k,m) in media.iter().enumerate(){
         let Some(f)=focus[k]else{continue};let c=&mut p.clips[m.0];
         if c.effects.fit!="cover"{continue}
+        // A modest local aperture magnification only for a stable,
+        // prominent focal cue away from vertical source boundaries.
+        // Preserve wide contextual and final establishing beats.
+        if allow_montage&&k+1<focus.len()&&(0.001..=0.02).contains(&f.prominence)
+            &&(0.18..=0.82).contains(&f.y)&&(0.12..=0.88).contains(&f.x)
+            &&samples.get(k).and_then(|d|d.as_deref()).is_some_and(|d|crate::reframe::zoom_confident(d,f,plan.display_aspect,target,1.12)){
+            c.effects.crop_zoom=Some(1.12);
+            c.effects.crop_focus_x=Some(f.x.clamp(0.,1.));
+            c.effects.crop_focus_y=Some(f.y.clamp(0.,1.));
+            report.zoomed+=1;
+        }
         if plan.display_aspect>target+0.01&&(f.x-0.5).abs()>0.03{
             c.effects.crop_focus_x=Some(f.x.clamp(0.,1.));report.focused+=1;
         }else if plan.display_aspect+0.01<target&&(f.y-0.5).abs()>0.03{
@@ -120,7 +136,7 @@ pub fn apply_framing(p:&mut Project,plan:&FootagePlan,focus:&[Option<crate::refr
     let best=focus.iter().enumerate().skip(1).take((focus.len()/2).max(1))
         .filter_map(|(i,f)|f.filter(|f|f.prominence>=threshold&&(0.20..=0.78).contains(&f.y)).map(|f|(i,f.prominence)))
         .max_by(|a,b|a.1.total_cmp(&b.1)).map(|x|x.0);
-    if let Some(best)=best{
+    if best.is_some()||allow_diverse{
         let fps=p.fps as f64;
         // No dissolves, or source handles, may be moved nonchronologically.
         if media.iter().zip(&scenes).zip(&plan.shots).any(|((m,s),shot)|{
@@ -129,7 +145,18 @@ pub fn apply_framing(p:&mut Project,plan:&FootagePlan,focus:&[Option<crate::refr
               ||(a.duration*fps-shot.frames as f64).abs()>1e-5
               ||(a.source_in*fps-shot.source_in_frames as f64).abs()>1e-5
         }){return Ok((ordered,report))}
-        let order=std::iter::once(best).chain((0..media.len()).filter(|&k|k!=best)).collect::<Vec<_>>();
+        let mut order=if let Some(best)=best{std::iter::once(best).chain((0..media.len()).filter(|&k|k!=best)).collect::<Vec<_>>()}else{(0..media.len()).collect()};
+        if allow_diverse&&samples.len()==media.len(){
+            let evidence=media.iter().zip(samples).map(|(m,raw)|{
+                let fx=&p.clips[m.0].effects;
+                raw.as_deref().and_then(|data|crate::diversity::describe_cover(data,plan.display_aspect,target,fx.crop_focus_x,fx.crop_focus_y,fx.crop_zoom))
+            }).collect::<Vec<_>>();
+            let prominence=focus.iter().map(|x|x.map(|f|f.prominence)).collect::<Vec<_>>();
+            if let Some(proposal)=crate::diversity::improve_order(&evidence,&prominence,&order,true){
+                order=proposal.order;report.diverse_order=true;report.near_before=proposal.before.near_pairs;report.near_after=proposal.after.near_pairs;
+            }
+        }
+        if order.iter().copied().eq(0..media.len()){return Ok((ordered,report))}
         let mut start=0u32;
         for &k in &order{
             p.clips[media[k].0].start=start as f64/fps;
@@ -170,12 +197,12 @@ pub fn apply(p:&mut Project,plan:&FootagePlan,hook:Option<&str>,audio:Option<&As
             if len<2{continue}
             let mut c=Clip::new("SFX",start as f64/fps as f64,len as f64/fps as f64,"Original cut accent");
             c.asset_id=asset.id.clone();c.source_in=if i%2==0{0.}else{SWISH_START as f64/RATE as f64};
-            c.volume=if original_audio{0.28}else{0.85};c.fade_in=0.005;c.fade_out=0.02;
+            c.volume=if original_audio{0.28}else{0.95};c.fade_in=0.005;c.fade_out=0.02;
             p.clips.push(c);last=start;report.accents+=1;
         }
         if asset.duration>=1.+p.duration-1e-6{
             let mut bed=Clip::new("SFX",0.,p.duration,"Original atmospheric air texture");
-            bed.asset_id=asset.id.clone();bed.source_in=1.;bed.volume=if original_audio{0.16}else{0.35};bed.fade_in=0.2;bed.fade_out=0.35;
+            bed.asset_id=asset.id.clone();bed.source_in=1.;bed.volume=if original_audio{0.16}else{0.65};bed.fade_in=0.2;bed.fade_out=0.35;
             p.clips.push(bed);report.ambience=true;
         }
         if report.accents==0&&!report.ambience{p.assets.retain(|a|a.id!=asset.id);}
@@ -193,11 +220,11 @@ mod tests{
   let plan=FootagePlan{shots,source_frames:500,sample_count:35,has_audio:false,duration_frames:180,display_aspect:1.9,landscape:true};
   for i in 0..6{p.clips.push(Clip::new("Scenes",i as f64,1.,""));let mut m=Clip::new("Media",i as f64,1.,"raw");m.source_in=i as f64*50./30.;m.effects.fit="cover".into();p.clips.push(m);}
   let mut focus=vec![None;6];focus[2]=Some(Focus{x:0.25,y:0.5,prominence:0.004});
-  let (ordered,r)=apply_framing(&mut p,&plan,&focus,true).unwrap();
+  let (ordered,r)=apply_framing(&mut p,&plan,&focus,&[],true,false).unwrap();
   assert!(r.reordered);assert_eq!(r.focused,1);assert_eq!(ordered.shots[0].source_in_frames,100);
   let hook=p.clips.iter().find(|c|c.track=="Media"&&c.start==0.).unwrap();
   assert_eq!(hook.source_in,100./30.);assert_eq!(hook.effects.crop_focus_x,Some(0.25));
-  assert!(!montage_allowed("cinematic short, preserve order"));assert!(montage_allowed("cinematic fast short"));
+  assert!(!montage_allowed("cinematic short, preserve order"));assert!(montage_allowed("cinematic fast short"));assert!(!diverse_montage_allowed("cinematic fast short"));assert!(diverse_montage_allowed("silent montage"));assert!(!diverse_montage_allowed("tutorial montage"));assert!(!diverse_montage_allowed("no montage"));
  }
  #[test]fn edit_layers_are_bounded_and_cut_aligned(){
   use crate::footage::Shot;
