@@ -39,6 +39,17 @@ export function referenceRhythmSummary(rhythm){
  if(fraction<0.75||excess<0.35||Math.abs(r.confidence-Math.min(excess,0.85))>=1e-6)return 'No confident cut/onset coupling measured';
  return r.matched_cuts+'/'+r.cut_count+' estimated cuts near audio onsets · chance coverage '+(100*r.chance_fraction).toFixed(0)+'% · evidence '+r.confidence.toFixed(2);
 }
+// Mirror the native unordered mix evidence gate. This describes a possible
+// generation policy only; raw footage is not yet planned and a hard-cut
+// instruction can override it. No reference boundary order is retained.
+export function referenceTransitionMixSummary(profile={}){
+ const t=profile.transitions,counts=[t?.abrupt_candidates,t?.fade_dip_candidates,t?.dissolve_candidates];
+ const fallback='No qualifying mix · normal transition policy';
+ if(!t||!counts.every(n=>Number.isSafeInteger(n)&&n>=0)||!Number.isFinite(t.confidence)||t.confidence<0.60||t.confidence>0.85)return fallback;
+ const [abrupt,fade,dissolve]=counts,gradual=fade+dissolve,total=abrupt+gradual;
+ if(!Number.isSafeInteger(total)||total<4||abrupt<2||gradual<2||total!==profile.cadence?.cut_candidates)return fallback;
+ return gradual+'/'+total+' gradual (~'+Math.round(100*gradual/total)+'%) · '+abrupt+' abrupt; potential native dissolve target, subject to safe raw handles';
+}
 export function styleProfileRows(profile={}){
  const pace=profile.cadence||{},look=profile.look||{},transitions=profile.transitions;
  return [
@@ -47,6 +58,7 @@ export function styleProfileRows(profile={}){
   ['Pacing',number(pace.median_shot_seconds,2,' s median')+' · '+number(pace.shots_per_minute,1,' shots/min')],
   ['Cut estimates',number(pace.cut_candidates,0)+' candidates · '+printable(pace.confidence)],
   ['Transition character',transitions?number(transitions.abrupt_candidates,0)+' abrupt · '+number(transitions.fade_dip_candidates,0)+' fade/dip · '+number(transitions.dissolve_candidates,0)+' dissolve · evidence '+number(transitions.confidence):'Not measured confidently'],
+  ['Transition mix',referenceTransitionMixSummary(profile)],
   ['Cut/onset coupling',referenceRhythmSummary(profile.rhythm)],
   ['Color','Brightness '+number(look.brightness)+' · Contrast '+number(look.contrast)+' · Saturation '+number(look.saturation)],
   ['Motion','Global motion '+number(look.global_motion)+' · '+number(look.motion_samples,0)+' samples'],

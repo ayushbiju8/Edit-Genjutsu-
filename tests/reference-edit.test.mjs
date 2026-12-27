@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {referenceSelection,referenceCandidates,styleProfileRows,referenceRhythmSummary} from '../web/reference-edit.mjs';
+import {referenceSelection,referenceCandidates,styleProfileRows,referenceRhythmSummary,referenceTransitionMixSummary} from '../web/reference-edit.mjs';
 const p={assets:[{id:'a',kind:'video'},{id:'b',kind:'video'},{id:'x',kind:'video',source:{kind:'remote'}},{id:'y',kind:'video',efhub_capture:{}},{id:'z',kind:'audio'}]};
 test('distinct imported local video IDs, explicit authorization and audio defaults',()=>{
  assert.deepEqual(referenceCandidates(p).map(a=>a.id),['a','b']);
@@ -33,4 +33,15 @@ test('rhythm row reports only measured aggregate evidence, not beat detection or
   assert.equal(referenceRhythmSummary(invalid),'No confident cut/onset coupling measured');
  }
  assert.match(referenceRhythmSummary({cut_count:5,matched_cuts:5,chance_fraction:.04,confidence:.85}),/5\/5.*evidence 0.85/);
+});
+
+test('mixed transition hint requires repeated evidence in both families and all interior boundaries',()=>{
+ const profile={cadence:{cut_candidates:4},transitions:{abrupt_candidates:2,fade_dip_candidates:1,dissolve_candidates:1,confidence:.6}};
+ const summary=Object.fromEntries(styleProfileRows(profile))['Transition mix'];
+ assert.equal(summary,'2/4 gradual (~50%) · 2 abrupt; potential native dissolve target, subject to safe raw handles');
+ assert.equal(Object.fromEntries(styleProfileRows(profile))['Transition character'],'2 abrupt · 1 fade/dip · 1 dissolve · evidence 0.60');
+ assert.match(referenceTransitionMixSummary({cadence:{cut_candidates:5},transitions:{...profile.transitions,dissolve_candidates:2}}),/3\/5 gradual \(~60%\)/);
+ const fallback='No qualifying mix · normal transition policy';
+ for(const invalid of [{}, {...profile,cadence:{cut_candidates:3}}, {...profile,transitions:{...profile.transitions,confidence:.59}}, {...profile,transitions:{...profile.transitions,confidence:NaN}}, {...profile,transitions:{...profile.transitions,abrupt_candidates:1,dissolve_candidates:2}}, {...profile,transitions:{...profile.transitions,abrupt_candidates:3,dissolve_candidates:0}}, {...profile,transitions:{...profile.transitions,abrupt_candidates:1.5,dissolve_candidates:1.5}}])assert.equal(referenceTransitionMixSummary(invalid),fallback);
+ assert.doesNotMatch(summary,/already|applied|exact order|copied/i);
 });

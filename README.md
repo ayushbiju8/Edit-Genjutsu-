@@ -123,7 +123,7 @@ Data Story values and does not upload footage or use a paid model.
 
 ## Edit your footage using a reference
 
-Import an authorized reference video and distinct raw footage, choose **Reference Edit** with the local planner, then authorize analysis. Genjutsu measures broad cadence, motion, orientation and color and uses those aggregates to choose native raw-source cuts and editable effects. Raw original audio is optional; when strong reference cut/onset coupling is measured, the bounded hard-cut planner may align cuts to the raw audio’s own transients. Reference clips, music, exact captions and logos are never copied. See [Reference Edit](docs/REFERENCE_EDIT.md) for supported inputs and honest limits.
+Import an authorized reference video and distinct raw footage, choose **Reference Edit** with the local planner, then authorize analysis. Genjutsu measures broad cadence, motion, orientation and color and uses those aggregates to choose native raw-source cuts and editable effects. Strong mixed transition evidence may target an unordered proportion of native moving dissolves and hard cuts, limited by available raw handles; explicit hard cuts override the mix. Raw original audio is optional; when strong reference cut/onset coupling is measured and no mixed transition policy applies, the bounded hard-cut planner may align cuts to the raw audio’s own transients. Reference clips, music, exact captions and logos are never copied. See [Reference Edit](docs/REFERENCE_EDIT.md) for supported inputs and honest limits.
 
 ## Research a public topic into an editable Fact Explainer
 

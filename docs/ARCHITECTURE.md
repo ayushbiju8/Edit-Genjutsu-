@@ -254,3 +254,23 @@ chronological and original audio follows them without stretching. Weak
 evidence, poor source quality, uncut or muted footage retain the original
 deterministic plan. The worker report describes the observed fallback
 or adoption, not a copied beat grid or exact transition sequence.
+
+## v0.27 — confidence-gated mixed reference transitions
+
+An optional aggregate mixed transition policy requires at least two abrupt
+and two gradual interior candidates, confidence ≥0.60, and matching the
+combined candidate count to the measured cadence count. No exact source
+boundary order or time survives. The selected gradual fraction (fade/dip
+plus dissolve hypotheses) determines the rounded native moving-dissolve
+quota over raw scene boundaries. The quota is capped by independently
+available safe raw handles of at least three frames; even raw-index targets,
+then longer-handle and earlier-boundary tie breaks, make selection
+deterministic. Remaining cuts are hard. Existing moving-image and
+complementary original-audio fades retain selected raw intervals and
+frame coverage. Explicit hard-cut instructions override this policy; weak
+or single-family evidence retains the prior transition policy. Mixed
+profiles cannot activate raw-onset adjustment, even under a hard-cut
+override. Analyze only shows aggregate eligibility and a potential target;
+the worker log states actual applied versus requested counts after planning.
+This is bounded style adaptation, not copying transition timing or fidelity
+to an arbitrary trend.

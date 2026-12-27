@@ -26,6 +26,29 @@ Transition hypotheses are conservative and can miss complex/weak gradual
 changes or overcount cut-like samples. They are not trained classifiers or
 a guarantee of exact scene count on arbitrary references.
 
+### Optional mixed transition matching
+
+Strong, repeated evidence of both families (at least two abrupt and two
+gradual interior boundaries, confidence at least 0.60, with the combined
+count equal to the measured cut candidates) can select an unordered mixture.
+The gradual fraction includes fade/dip and dissolve hypotheses; it does not
+reconstruct the original fade or reproduce the reference effect. During
+Generate, the native planner rounds that fraction times the number of raw
+scene boundaries to a target dissolve count, then limits it to real safe
+raw handles of at least three frames. It spreads the selected moving
+dissolves across raw boundary indices, not the reference sequence; remaining
+boundaries stay hard cuts. Existing moving-frame and complementary raw
+audio crossfades are used only where handles permit.
+
+**Analyze** reports the potential aggregate target, not the actual applied
+transition count. Generate reports the actual and target counts in the
+Motion worker log. Explicit hard-cut instructions override the mixture.
+Weak/missing or single-family evidence retains the normal dominant-character
+or cadence policy. A short or tightly cut raw source may support fewer
+dissolves than the target, including none. A mixed reference never triggers
+raw audio onset alignment, even if hard cuts are explicitly requested.
+No reference transition order, clip, audio, or distinctive effect is reused.
+
 Generate uses the raw footage's local salience/quality analysis and
 adjusts preferred shot count and distribution based on the reference
 cadence, only when evidence is sufficient. Low-confidence measurements
