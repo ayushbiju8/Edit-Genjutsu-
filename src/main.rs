@@ -1983,6 +1983,7 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     if let Some(obs)=rhythm.detector.as_ref(){
         job_event(a,"Assets","editing",&format!("Local NanoDet visual hypotheses: {} original source samples, {} with requested-class boxes. No identity or action claim.",obs.sample_count,obs.frames.iter().filter(|f|!f.boxes.is_empty()).count())).await;
         if rhythm.detector_applied{job_event(a,"Cut","planning",&format!("Crop-aware focal selection: bounded observed support {:.3} to {:.3}, {} genuine shots.",rhythm.detector_before,rhythm.detector_after,plan.shots.len())).await;}
+        if let Some(dense)=rhythm.detector_dense.as_ref(){job_event(a,"Motion","editing",&format!("Refined actual selected shot cores at {} source timestamps for local crop tracking.",dense.sample_count)).await;}
     }
     if rhythm.subject_first_applied{
         job_event(a,"Cut","planning",&format!("Subject-first: selected {} sustained original shots after measured focal-cue improvement {:.3} to {:.3}; no claim of object recognition.",plan.shots.len(),rhythm.subject_before,rhythm.subject_after)).await;
@@ -2058,7 +2059,7 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
                     let target_aspect=next.width as f64/next.height as f64;
                     let mut tracked=0;
                     for c in next.clips.iter_mut().filter(|c|c.track=="Media"&&c.asset_id==raw.id&&c.effects.fit=="cover"&&c.effects.inset.is_none()){
-                        if let Some(points)=subject_track::crop_path(obs,target_aspect,c.source_in,c.duration,fps){
+                        if let Some(points)=rhythm.detector_dense.as_ref().and_then(|dense|subject_track::crop_path(dense,target_aspect,c.source_in,c.duration,fps)).or_else(||subject_track::crop_path(obs,target_aspect,c.source_in,c.duration,fps)){
                             // Dynamic crop is inside the unchanged aperture.
                             // Clear only automatic crop property keys; source
                             // PTS, layer transforms and prior authored keys remain.

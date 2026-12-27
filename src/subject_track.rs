@@ -20,13 +20,18 @@ fn viable(b:&ObservationBox,source_aspect:f64,target_aspect:f64)->Option<f64>{
     let on_screen=(p.h()/ch).min(1.);
     Some(b.score*(0.42+0.58*(on_screen/0.24).clamp(0.,1.))*coverage)
 }
+fn median_interval(o:&Observations)->f64{
+    let mut gaps=o.frames.windows(2).map(|w|w[1].time-w[0].time).filter(|x|x.is_finite()&&*x>0.).collect::<Vec<_>>();
+    if gaps.is_empty(){return 0.5}
+    gaps.sort_by(f64::total_cmp);gaps[gaps.len()/2]
+}
 /// Associate nearby, plausible boxes into coherent focal trajectories.
 /// Association means spatial continuity only, not the same identified person.
 pub fn focal_samples(o:&Observations,target_aspect:f64)->Vec<Option<FocalSample>>{
     if !target_aspect.is_finite()||target_aspect<=0.||o.frames.is_empty(){return vec![]}
     let source=o.aspect();let mut tracks:Vec<Track>=Vec::new();
-    let interval=if o.frames.len()>1{(o.frames.last().unwrap().time-o.frames[0].time)/(o.frames.len()-1)as f64}else{0.5};
-    let max_gap=(interval*1.55).clamp(0.15,3.0);
+    let interval=median_interval(o);
+    let max_gap=(interval*1.65).clamp(0.15,2.8);
     for f in &o.frames{
         let mut used=vec![false;tracks.len()];
         let mut candidates=f.boxes.iter().filter_map(|b|viable(b,source,target_aspect).map(|s|(b,s))).collect::<Vec<_>>();
@@ -67,7 +72,7 @@ pub fn focal_samples(o:&Observations,target_aspect:f64)->Vec<Option<FocalSample>
 /// positive evidence when the nearest actual detector sample had no box.
 pub fn support_grid(o:&Observations,target_aspect:f64,duration:f64,n:usize)->Vec<f64>{
     let s=focal_samples(o,target_aspect);if s.len()!=o.frames.len()||n==0{return vec![]}
-    let step=if o.frames.len()>1{(o.frames.last().unwrap().time-o.frames[0].time)/(o.frames.len()-1)as f64}else{0.5};
+    let step=median_interval(o);
     (0..n).map(|i|{
         let t=(i as f64+0.5)*duration/n as f64;
         let nearest=o.frames.iter().enumerate().min_by(|(_,a),(_,b)|(a.time-t).abs().total_cmp(&(b.time-t).abs()));
@@ -81,7 +86,11 @@ fn center_for_box(p:Box2,source:f64,target:f64,prior:(f64,f64))->Option<(f64,f64
     let axis=|l:f64,r:f64,size:f64,old:f64|->Option<f64>{
         let lo=(r+0.04*size-size*0.5).max(size*0.5);
         let hi=(l-0.04*size+size*0.5).min(1.-size*0.5);
-        if lo<=hi{Some(old.clamp(lo,hi))}else{
+        if lo<=hi{
+            let subject=(l+r)*0.5;
+            let desired=if (subject-old).abs()<size*0.10{old}else{0.82*subject+0.18*old};
+            Some(desired.clamp(lo,hi))
+        }else{
             let x=((l+r)*0.5).clamp(size*0.5,1.-size*0.5);
             let visible=(r.min(x+size*0.5)-l.max(x-size*0.5)).max(0.)/(r-l).max(1e-9);
             (visible>=0.90).then_some(x)
@@ -94,11 +103,17 @@ fn center_for_box(p:Box2,source:f64,target:f64,prior:(f64,f64))->Option<(f64,f64
 /// no chasing missing regions or ambiguous large jumps.
 pub fn crop_path(o:&Observations,target:f64,source_in:f64,duration:f64,fps:u32)->Option<Vec<(u32,f64,f64)>>{
     let source=o.aspect();if duration<=0.||fps==0||target<=0.{return None}
-    let all=focal_samples(o,target);let mut samples=all.into_iter().flatten().filter(|s|s.time>=source_in-1e-6&&s.time<source_in+duration).collect::<Vec<_>>();
+    // Associate within this shot only, never across selected source cuts.
+    let local_frames=o.frames.iter().filter(|f|f.time>=source_in-1e-6&&f.time<source_in+duration).cloned().collect::<Vec<_>>();
+    if local_frames.len()<2{return None}
+    let local=Observations{model:o.model.clone(),sample_count:local_frames.len()as u32,display_width:o.display_width,display_height:o.display_height,frames:local_frames};
+    let step=median_interval(&local);
+    let mut samples=focal_samples(&local,target).into_iter().flatten().collect::<Vec<_>>();
     samples.sort_by(|a,b|a.time.total_cmp(&b.time));
-    if samples.len()<2{return None}
-    let max_gap=if o.frames.len()>1{((o.frames.last()?.time-o.frames[0].time)/(o.frames.len()-1)as f64*1.6).min(2.8)}else{0.};
+    if samples.len()<2||samples.len()*5<local.frames.len()*3{return None}
+    let max_gap=(step*2.05).clamp(0.25,2.8);
     if samples.windows(2).any(|w|w[1].time-w[0].time>max_gap){return None}
+    if step<0.6&&(samples.first()?.time-source_in>0.45||source_in+duration-samples.last()?.time>0.55){return None}
     let last_frame=((duration*fps as f64).round()as u32).saturating_sub(1);
     let mut prior=(0.5,0.5);let mut points=Vec::new();
     for (i,s) in samples.iter().enumerate(){
@@ -118,16 +133,23 @@ pub fn crop_path(o:&Observations,target:f64,source_in:f64,duration:f64,fps:u32)-
     // A crop path needs measurable visibility gain over the static center.
     let (w,h)=((target/source).min(1.),(source/target).min(1.));
     let rect=|x:f64,y:f64|Box2{l:x-w/2.,t:y-h/2.,r:x+w/2.,b:y+h/2.};
-    let mut old=0.;let mut new=0.;let mut good=0usize;
+    let mut old=0.;let mut new=0.;let mut good=0usize;let mut old_center=0.;let mut new_center=0.;
     for s in &samples{
         let frame=((s.time-source_in).max(0.)*fps as f64).round()as u32;
         let a=points.iter().rev().find(|p|p.0<=frame).unwrap_or(&points[0]);
         let b=points.iter().find(|p|p.0>=frame).unwrap_or(points.last()?);
         let f=if b.0>a.0{(frame-a.0)as f64/(b.0-a.0)as f64}else{0.};
-        let v=s.rect.visible_in(rect(a.1+(b.1-a.1)*f,a.2+(b.2-a.2)*f));
+        let (x,y)=(a.1+(b.1-a.1)*f,a.2+(b.2-a.2)*f);
+        let v=s.rect.visible_in(rect(x,y));
+        let (sx,sy)=s.rect.center();
+        old_center+=((sx-0.5).abs()/w+(sy-0.5).abs()/h)*0.5;
+        new_center+=((sx-x).abs()/w+(sy-y).abs()/h)*0.5;
         old+=s.rect.visible_in(rect(0.5,0.5));new+=v;good+=usize::from(v>=0.90);
     }
-    if (new-old)/(samples.len()as f64)<0.10||good*5<samples.len()*4{return None}
+    let n=samples.len()as f64;
+    let gain=(new-old)/n;
+    let centered=(old_center-new_center)/n;
+    if (gain<0.10&&centered<0.12)||gain < -0.02||good*5<samples.len()*4{return None}
     Some(points)
 }
 #[cfg(test)]mod tests{

@@ -77,19 +77,27 @@ async fn cancelled(cancel:&AtomicBool){while !cancel.load(Ordering::Relaxed){sle
 /// No user text or keys delivered to the helper. Only explicit trusted
 /// configuration, the selected original source, and a fixed class label.
 pub async fn infer(path:&Path,duration:f64,class:SubjectClass,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
+    infer_impl(path,duration,class,None,cancel).await
+}
+pub async fn infer_ranges(path:&Path,duration:f64,class:SubjectClass,ranges:&[(f64,f64)],cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
+    if ranges.is_empty()||ranges.len()>24||ranges.iter().any(|&(a,b)|!a.is_finite()||!b.is_finite()||a<0.||b<=a||b>duration+1e-6)||ranges.windows(2).any(|p|p[0].1>p[1].0+1e-6)||ranges.iter().map(|p|p.1-p.0).sum::<f64>()>60.00001{return Ok(Err("invalid detector source intervals"))}
+    infer_impl(path,duration,class,Some(ranges),cancel).await
+}
+async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,ranges:Option<&[(f64,f64)]>,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
     if cancel.load(Ordering::Relaxed){return Err(CANCELLED.into())}
     let config=(std::env::var_os("EG_DETECTOR_PYTHON"),std::env::var_os("EG_DETECTOR_HELPER"),std::env::var_os("EG_DETECTOR_MODEL"));
     let (Some(py),Some(helper),Some(model))=config else{return Ok(Err("local detector not configured"))};
     let (py,helper,model)=(PathBuf::from(py),PathBuf::from(helper),PathBuf::from(model));
-    if regular(&py,128_000_000,None).is_err()||regular(&helper,1_000_000,Some("py")).is_err()||regular(&model,MODEL_BYTES,Some("onnx")).is_err(){return Ok(Err("invalid local detector configuration"))}
+    if py.canonicalize().ok().filter(|p|regular(p,128_000_000,None).is_ok()).is_none()||regular(&helper,1_000_000,Some("py")).is_err()||regular(&model,MODEL_BYTES,Some("onnx")).is_err(){return Ok(Err("invalid local detector configuration"))}
     let path=match regular(path,200*1024*1024,None){Ok(p)=>p,Err(_)=>return Ok(Err("invalid original source"))};
     // Bounded coarse source scan; exact actual source sample times go back
     // through JSON. More detailed shot-local tracking can refine separately.
-    let samples=((duration/1.4).ceil()as u32).clamp(8,48);
+    let samples=if ranges.is_some(){96}else{((duration/1.4).ceil()as u32).clamp(8,48)};
     let mut cmd=Command::new(py);
     cmd.args(["-I","-B"]).arg(helper).arg("--video").arg(path).arg("--model").arg(model)
         .arg("--duration").arg(format!("{duration:.6}")).arg("--max-samples").arg(samples.to_string())
         .arg("--classes").arg(class.label()).arg("--tiled");
+    if let Some(ranges)=ranges{cmd.arg("--ranges").arg(serde_json::to_string(ranges).map_err(|_|"Invalid detector ranges")?);}
     cmd.env_clear();
     for key in ["PATH","LD_LIBRARY_PATH","LANG","LC_ALL","SystemRoot"]{if let Some(x)=std::env::var_os(key){cmd.env(key,x);}}
     cmd.env("ORT_DISABLE_TELEMETRY","1").env("OMP_NUM_THREADS","2").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
@@ -99,7 +107,9 @@ pub async fn infer(path:&Path,duration:f64,class:SubjectClass,cancel:&AtomicBool
         let mut bytes=Vec::new();out.take((MAX_OUTPUT+1)as u64).read_to_end(&mut bytes).await.map_err(|_|"detector output unreadable")?;
         if bytes.len()>MAX_OUTPUT{return Err("detector output exceeded limit")}
         if !child.wait().await.map_err(|_|"detector process incomplete")?.success(){return Err("detector helper did not finish")}
-        Observations::decode(&bytes,duration,class).map_err(|_|"invalid detector observations")
+        let obs=Observations::decode(&bytes,duration,class).map_err(|_|"invalid detector observations")?;
+        if ranges.is_some_and(|ranges|obs.frames.iter().any(|f|!ranges.iter().any(|&(a,b)|f.time>=a-1e-6&&f.time<b+1e-6))){return Err("detected frame outside selected range")}
+        Ok(obs)
     };
     tokio::select!{biased;_=cancelled(cancel)=>Err(CANCELLED.into()),v=timeout(Duration::from_secs(112),task)=>Ok(v.unwrap_or(Err("local detector exceeded time limit")))}
 }

@@ -523,7 +523,7 @@ pub async fn analyze_with_style(root:&Path,asset:&Asset,fps:u32,requested_frames
 /// Counts compare against the unchanged native cadence result; these are
 /// measured proximity hints, not beat detection or a guarantee of musicality.
 #[derive(Clone,Debug,Default,PartialEq)]
-pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32,pub diversity_replaced:usize,pub subject_first_applied:bool,pub subject_before:f64,pub subject_after:f64,pub detector:Option<crate::detection::Observations>,pub detector_class:Option<crate::detection::SubjectClass>,pub detector_applied:bool,pub detector_before:f64,pub detector_after:f64}
+pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32,pub diversity_replaced:usize,pub subject_first_applied:bool,pub subject_before:f64,pub subject_after:f64,pub detector:Option<crate::detection::Observations>,pub detector_class:Option<crate::detection::SubjectClass>,pub detector_applied:bool,pub detector_before:f64,pub detector_after:f64,pub detector_dense:Option<crate::detection::Observations>}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct CadenceFidelityReport{
     pub preferred_shots:usize,pub canonical_shots:usize,pub selected_shots:usize,
@@ -700,7 +700,7 @@ fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
     };
     if baseline.len()<2{return (baseline,RhythmReport::default());}
     let before=rhythm_matches(&baseline,bonuses);
-    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0,diversity_replaced:0,subject_first_applied:false,subject_before:0.,subject_after:0.,detector:None,detector_class:None,detector_applied:false,detector_before:0.,detector_after:0.};
+    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0,diversity_replaced:0,subject_first_applied:false,subject_before:0.,subject_after:0.,detector:None,detector_class:None,detector_applied:false,detector_before:0.,detector_after:0.,detector_dense:None};
     // The canonical cadence may merge touching nominal windows. Searching
     // those nominal lengths could unmerge them, only to fail the real-shot
     // guard. Reoptimize the real canonical lengths, with no touching starts,
@@ -787,6 +787,20 @@ fn detector_candidate(raw:&[f64],ranked:&[f64],support:&[f64],quality:&[f64],mot
         // Preserve source frame and actual image quality guards instead.
         let mut s=select_supported_rhythm(&weight,source,target,fps,&[],quality,motion,cadence,&[],Some(&lengths),Some(support));
         if s.len()!=lengths.len()||s.iter().map(|v|v.frames).sum::<u32>()!=target||s.windows(2).any(|w|w[0].source_in_frames+w[0].frames+fps/2>w[1].source_in_frames){eprintln!("Crop-aware candidate {} has no supported exact path",n);continue}
+        // Prefer an earlier equally supported opening within a bounded
+        // three-second neighborhood. This retains natural action lead-in
+        // rather than beginning mid-motion merely for raw pixel salience.
+        let opener=s[0].clone();
+        let first_support=window_score(support,source,opener.source_in_frames,opener.frames);
+        let first_hook=hook_score(&opener);
+        let earliest=opener.source_in_frames.saturating_sub(fps*3);
+        for start in (earliest..opener.source_in_frames).step_by((fps/6).max(1)as usize){
+            let alt=Shot{source_in_frames:start,frames:opener.frames,score:window_score(raw,source,start,opener.frames)};
+            if alt.score>=0.22&&positive_fraction(support,source,start,opener.frames)>=0.85
+                &&window_score(support,source,start,opener.frames)+0.04>=first_support&&hook_score(&alt)+0.035>=first_hook{
+                s[0]=alt;break;
+            }
+        }
         for shot in &mut s{shot.score=window_score(raw,source,shot.source_in_frames,shot.frames);}
         let after=average_cue(&s,support,source,target);let hook=hook_score(&s[0]);
         // Raw luma/motion salience is a proxy, not subject visibility. A
@@ -974,6 +988,14 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
                         let support=crate::subject_track::support_grid(&obs,aspect,duration,values.len());
                         if let Some((candidate,before,after))=detector_candidate(&original_values,&values,&support,&quality,&motion,source_frames,target,fps,&shots,cadence){
                             shots=candidate;rhythm_report.detector_applied=true;rhythm_report.detector_before=before;rhythm_report.detector_after=after;
+                            let ranges=shots.iter().map(|s|(s.source_in_frames as f64/fps as f64,(s.source_in_frames+s.frames)as f64/fps as f64)).collect::<Vec<_>>();
+                            // Refine only chosen source cores using real additional
+                            // timestamps. Failure keeps the proven coarse plan.
+                            if let Ok(dense)=crate::detection::infer_ranges(&path.canonicalize().map_err(|_|"Original media unavailable")?,duration,class,&ranges,cancel).await?{
+                                if (dense.aspect()/display_aspect-1.).abs()<0.025{
+                                    rhythm_report.detector_dense=Some(dense);
+                                }
+                            }
                         }
                         rhythm_report.detector=Some(obs);rhythm_report.detector_class=Some(class);
                     }

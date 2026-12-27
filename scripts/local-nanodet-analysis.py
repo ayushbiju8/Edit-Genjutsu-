@@ -162,15 +162,45 @@ def read_frame(pipe,selector,n,deadline):
         out.extend(chunk)
     return out
 
-def decoded_frames(path,duration,cap,w,h,deadline,consume):
-    wanted=sample_count(duration,cap)
-    step=duration/wanted
-    filt=(f"setpts=PTS-STARTPTS,select='gte(t,selected_n*{step:.9f})',"
+def parse_ranges(raw,duration):
+    if raw is None:
+        return None
+    result=json.loads(raw)
+    if not isinstance(result,list) or not 1<=len(result)<=24:
+        raise ValueError("Invalid bounded detector ranges")
+    ranges=[];last=-1.;total=0.
+    for pair in result:
+        if not isinstance(pair,list) or len(pair)!=2 or any(isinstance(x,bool) or not isinstance(x,(int,float)) for x in pair):
+            raise ValueError("Invalid detector range")
+        a,b=map(float,pair)
+        if not math.isfinite(a) or not math.isfinite(b) or a<0 or a<last-1e-6 or b<=a or b>duration+1e-6:
+            raise ValueError("Invalid detector source interval")
+        ranges.append((a,b));last=b;total+=b-a
+    if total>60.00001:
+        raise ValueError("Detector interval budget exceeds 60 seconds")
+    return ranges
+
+def decoded_frames(path,duration,cap,w,h,deadline,consume,ranges=None):
+    if ranges:
+        total=sum(b-a for a,b in ranges)
+        wanted=min(cap,max(1,math.ceil(total*5.)))
+        step=max(0.18,total/wanted)
+        # Original timestamps, disjoint selected source intervals only.
+        # Do not use an fps filter, duplicate a frame, or reset time per shot.
+        inside="+".join(f"between(t,{a:.9f},{b-1e-7:.9f})" for a,b in ranges)
+        expr=f"({inside})*if(isnan(prev_selected_t),1,gte(t-prev_selected_t,{step:.9f}))"
+        output_cap=cap
+    else:
+        wanted=sample_count(duration,cap)
+        step=duration/wanted
+        expr=f"gte(t,selected_n*{step:.9f})"
+        output_cap=wanted
+    filt=(f"setpts=PTS-STARTPTS,select='{expr}',"
           f"showinfo,scale={w}:{h}:flags=area,setsar=1,format=rgb24")
     cmd=["ffmpeg","-hide_banner","-loglevel","info","-nostats","-nostdin","-threads","2",
          "-protocol_whitelist","file,pipe","-format_whitelist",FORMATS,"-t",f"{duration+.05:.6f}",
          "-i",str(path),"-map","0:V:0","-an","-sn","-dn","-filter_threads","1",
-         "-vf",filt,"-frames:v",str(wanted),"-fps_mode","passthrough",
+         "-vf",filt,"-frames:v",str(output_cap),"-fps_mode","passthrough",
          "-c:v","rawvideo","-threads:v","1","-f","rawvideo","pipe:1"]
     records=[]
     with tempfile.TemporaryFile() as err:
@@ -178,7 +208,7 @@ def decoded_frames(path,duration,cap,w,h,deadline,consume):
         try:
             with selectors.DefaultSelector() as sel:
                 sel.register(child.stdout,selectors.EVENT_READ)
-                while len(records)<wanted:
+                while len(records)<output_cap:
                     raw=read_frame(child.stdout,sel,w*h*3,deadline)
                     if raw is None:
                         break
@@ -187,13 +217,15 @@ def decoded_frames(path,duration,cap,w,h,deadline,consume):
                     raise ValueError("Unexpected extra raw video output")
             if child.wait(timeout=remaining(deadline)):
                 raise ValueError("Local video decoding failed")
-            if not records or len(records)<max(1,wanted-2):
+            if not records or len(records)<max(1,math.floor(wanted*.65) if ranges else wanted-2):
                 raise ValueError("Incomplete local source sample coverage")
             err.seek(0)
             log=err.read(512*1024+1)
             if len(log)>512*1024:
                 raise ValueError("Local timestamp log exceeded bound")
             times=parse_times(log,duration,len(records))
+            if ranges and any(not any(a-1e-6<=t<b+1e-6 for a,b in ranges) for t in times):
+                raise ValueError("Detector sample escaped requested source intervals")
         finally:
             if child.poll() is None:
                 child.kill()
@@ -331,7 +363,8 @@ def analyze(a):
     deadline=time.monotonic()+TOTAL_SECONDS
     dw,dh=probe(path,a.duration,deadline);w,h=sized(dw,dh,DECODE_SIDE if a.tiled else SIDE)
     model=Detector(verified,classes,a.tiled)
-    frames=decoded_frames(path,a.duration,a.max_samples,w,h,deadline,lambda raw:model.frame(raw,w,h,deadline))
+    ranges=parse_ranges(a.ranges,a.duration)
+    frames=decoded_frames(path,a.duration,a.max_samples,w,h,deadline,lambda raw:model.frame(raw,w,h,deadline),ranges)
     check_unchanged(path,before)
     return {"model":MODEL,"sample_count":len(frames),"display_width":dw,"display_height":dh,"frames":frames}
 
@@ -342,6 +375,7 @@ def main():
     p.add_argument("--max-samples",type=int,default=MAX_SAMPLES)
     p.add_argument("--classes",default="person,bicycle,car,motorcycle")
     p.add_argument("--tiled",action="store_true",help="Enable bounded conditional spatial tiling")
+    p.add_argument("--ranges",help="Bounded JSON list of selected disjoint source intervals (seconds)")
     try:
         result=analyze(p.parse_args())
     except ImportError:
