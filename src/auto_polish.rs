@@ -144,8 +144,8 @@ pub fn propose(p: &Project) -> Preview {
     if p.clips.len() > MAX_CLIPS || p.assets.len() > MAX_ASSETS || p.validate().is_err() {
         return unavailable("Project exceeds the bounded photo-polish limit or is invalid.");
     }
-    if p.sports_dataset.is_some() || p.fact_research.is_some() || p.reference_edit.is_some() {
-        return unavailable("Protect supplied sports/factual/reference source compositions; this repair is for ordinary cinema photo edits.");
+    if p.sports_dataset.is_some() || p.fact_research.is_some() || p.reference_edit.is_some() || p.data_story.is_some() {
+        return unavailable("Protect supplied sports/factual/comparison/reference source compositions; this repair is for ordinary cinema photo edits.");
     }
     let Some(before) = metrics(p) else {
         return unavailable("Scheduled motion measurements are unavailable.");

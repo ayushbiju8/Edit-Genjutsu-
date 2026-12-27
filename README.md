@@ -2,7 +2,7 @@
 
 A local-first, lightweight, agent-driven short-form video editor for Linux. Rust owns the project state, command validation, jobs, persistence and FFmpeg export; the UI is served to your existing browser and uses Canvas for the live composition. The violet workspace, editable timeline, vertical player and named AI cursors are original interface design. No Electron bundle, Python runtime, account or subscription is required for basic local editing.
 
-**Status: v0.23 engineering preview.** Not a complete CapCut/After Effects replacement. The local rule planner creates editable scenes, graphics and captions without an AI key. The optional model planner can choose pacing, layout, theme, palette, an imported visual alias or original shape, motion and sticker text. The nine workers turn those decisions into real editable commands. FreeLLMAPI and Antigravity CLI adapters are optional; actual account quotas and model behaviour must be tested by you. Without Whisper, captions are planned text, not speech-aligned. Optional local whisper.cpp produces frame-aligned speech segments; genuine CPU inference and word-timed token grouping were verified on one original English speech fixture (not broad accuracy). The motion inspector includes real frame-relative keyframes for X/Y position, scale, rotation and opacity with editable outgoing Bézier easing. Multi-layer compositing, clip-local colour filters and fade keyframes are available, with durable multi-project undo/redo and a portable Linux archive. Existing timelines can be refined by a bounded local or configured model planner without resetting the edit. Optional local preview proxies, desktop timeline zoom and magnetic frame snapping, word-timing mode and real audio fades are included. Scene-boundary dips, bounded local visual inspection and automatic source fit, optional installed-browser headless rendering, and opt-in topic-driven reusable web visual sourcing with credits are included. It does not yet provide arbitrary effects, semantic vision-model understanding of source footage, a native GPU renderer, general-purpose agent skill execution or a complete professional feature set.
+**Status: v0.24 engineering preview.** Not a complete CapCut/After Effects replacement. The local rule planner creates editable scenes, graphics and captions without an AI key. The optional model planner can choose pacing, layout, theme, palette, an imported visual alias or original shape, motion and sticker text. The nine workers turn those decisions into real editable commands. FreeLLMAPI and Antigravity CLI adapters are optional; actual account quotas and model behaviour must be tested by you. Without Whisper, captions are planned text, not speech-aligned. Optional local whisper.cpp produces frame-aligned speech segments; genuine CPU inference and word-timed token grouping were verified on one original English speech fixture (not broad accuracy). The motion inspector includes real frame-relative keyframes for X/Y position, scale, rotation and opacity with editable outgoing Bézier easing. Multi-layer compositing, clip-local colour filters and fade keyframes are available, with durable multi-project undo/redo and a portable Linux archive. Existing timelines can be refined by a bounded local or configured model planner without resetting the edit. Optional local preview proxies, desktop timeline zoom and magnetic frame snapping, word-timing mode and real audio fades are included. Scene-boundary dips, bounded local visual inspection and automatic source fit, optional installed-browser headless rendering, and opt-in topic-driven reusable web visual sourcing with credits are included. It does not yet provide arbitrary effects, semantic vision-model understanding of source footage, a native GPU renderer, general-purpose agent skill execution or a complete professional feature set.
 
 ## Run on Linux
 
@@ -76,6 +76,28 @@ Sources: [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi), [Antigravity
 ## Review and improve an edit
 
 Use **Improve edit** to review conservative source/repetition or static-photo-motion proposals before applying an undoable change. Motion polish is limited to qualifying cover-fit still images and requires explicit approval of a modest extra crop. Final export's Creative review shows measured visual and audio advisories; these are diagnostic signals, not an aesthetic score. See [Photo-motion polish](docs/AUTO_POLISH.md) and [Creative review](docs/CREATIVE_REVIEW.md).
+
+## Make a Data Story from reviewed comparable values
+
+Choose the local **Data Story** theme for two to four comparable numeric
+rows using one metric and common unit. Enter the values in the review
+form or import a small local JSON file, supply a source title for each
+row, and explicitly review the exact data. The native planner makes
+editable value cards, original motion and a zero-based comparison
+chart with exact supplied numbers. An optional local Piper voice can
+narrate the authored scene scripts before automatic export.
+
+This workflow uses **user-supplied, not independently verified** data;
+the app does not fetch the supplied source URLs or claim that the
+values are current, independently researched, or comparable without
+your review. Source titles and optional public HTTPS URLs are recorded
+in the project and the export credits. The sidecar warns if the original
+chart or row cards no longer match the reviewed input. It does not verify
+other edits or source truth. Never paste private/authenticated
+URLs or credentials. Data Story uses vertical 9:16 format; it requires
+enough duration for all rows and may cap surplus time rather than add
+unsupported filler. For public topic research, use Fact Explainer; if name search is unavailable,
+explicitly enter a known exact Wikidata QID as a separately approved lookup.
 
 ## Edit your footage using a reference
 

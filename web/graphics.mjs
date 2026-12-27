@@ -221,10 +221,50 @@ export function portraitLayout(ctx,c,g){
  const subBottom=sub?subtitleY+subtitle.size*1.15*subtitle.lines.length:subtitleY;
  const plotTop=Math.max(365,subBottom+Math.max(...values.map(v=>v.size))*1.15+24);
  const valid=plotTop<780&&title.legible&&subtitle.legible&&source.legible&&values.every(x=>x.legible)&&categories.every(x=>x.legible)&&axis.every(x=>x.fit.legible);
- return {title,subtitle,source,values,categories,axis,subtitleY,plotTop,legible:valid};
+ const columns={mode:'columns',title,subtitle,source,values,categories,axis,subtitleY,plotTop,legible:valid};
+ if(valid)return columns;
+ // Keep the same editable portrait card and common zero-based numeric scale.
+ // Narrow column slots can make exact long numbers, labels or fractional tick
+ // labels unreadable. Switch to full-width rows only if every original string
+ // fits at the same minimum logical size, without abbreviation or omission.
+ const rowValues=g.items.map(x=>portraitFit(ctx,numberLabel(x.value),326,46,min,1,800));
+ const rowCategories=g.items.map(x=>portraitFit(ctx,x.label,350,39,min,2,700));
+ const rowAxis=[{value:0,fit:portraitFit(ctx,'0',330,29,min,1,500)},
+   {value:geom.max,fit:portraitFit(ctx,numberLabel(geom.max),330,29,min,1,500)}];
+ const rowsTop=Math.max(270,subBottom+30),axisY=1009,rowHeight=(axisY-20-rowsTop)/g.items.length;
+ const textH=f=>f.lines.length*f.size*1.15;
+ const rowsLegible=title.legible&&subtitle.legible&&source.legible&&
+   rowValues.every(x=>x.legible)&&rowCategories.every(x=>x.legible)&&rowAxis.every(x=>x.fit.legible)&&
+   rowCategories.every((x,i)=>Math.max(textH(x),textH(rowValues[i]))+12+22+15<=rowHeight)&&
+   axisY+Math.max(...rowAxis.map(x=>textH(x.fit)))<=1048;
+ if(rowsLegible)return {mode:'rows',title,subtitle,source,values:rowValues,categories:rowCategories,
+    axis:rowAxis,subtitleY,rowsTop,rowHeight,axisY,legible:true};
+ return columns;
+}
+export function portraitRowGeometry(g,l,progress=1){
+ const max=portraitScaleMaximum(g),left=-348,right=348,top=-590;
+ return {max,left,right,bars:g.items.map((item,i)=>{
+   const y=top+l.rowsTop+i*l.rowHeight;
+   const head=Math.max(l.categories[i].lines.length*l.categories[i].size*1.15,
+     l.values[i].lines.length*l.values[i].size*1.15);
+   return {x:left,y:y+head+12,width:(right-left)*clamp(item.value/max*progress,0,1),
+     height:22,labelY:y,value:item.value,label:item.label};
+ })};
+}
+function drawPortraitRows(ctx,g,p,l,accent,progress){
+ const geom=portraitRowGeometry(g,l,progress),full=geom.right-geom.left,top=-590;
+ for(const [i,b] of geom.bars.entries()){
+   const color=b.value===Math.max(...g.items.map(q=>q.value))?accent:p.secondary;
+   portraitText(ctx,l.categories[i],geom.left,b.labelY,p.ink,'left',700);
+   portraitText(ctx,l.values[i],geom.right,b.labelY,p.ink,'right',800);
+   fillRound(ctx,geom.left,b.y,full,b.height,4,p.rail);
+   if(b.width>0){ctx.fillStyle=color;ctx.fillRect(b.x,b.y,b.width,b.height)}
+ }
+ portraitText(ctx,l.axis[0].fit,geom.left,top+l.axisY,p.muted,'left',500);
+ portraitText(ctx,l.axis[1].fit,geom.right,top+l.axisY,p.muted,'right',500);
 }
 function drawPortrait(ctx,c,g,accent,progress,strict){
- const p=PORTRAIT_COLORS[g.theme]||PORTRAIT_COLORS.ink,l=portraitLayout(ctx,c,g),geom=portraitGeometry(g,progress,Math.min(780,l.plotTop)),top=-590;
+ const p=PORTRAIT_COLORS[g.theme]||PORTRAIT_COLORS.ink,l=portraitLayout(ctx,c,g),top=-590;
  if(strict&&!l.legible)throw Error('Portrait comparison text below 28 logical px: shorten labels/source, use fewer columns or increase width.');
  // Generous portrait panel, stable grid and direct labels.
  fillRound(ctx,-380,top,760,1180,30,p.bg);
@@ -232,6 +272,9 @@ function drawPortrait(ctx,c,g,accent,progress,strict){
  fillRound(ctx,-348,top+28,64,6,3,accent);
  portraitText(ctx,l.title,-348,top+56,p.ink,'left',800);
  if(g.subtitle||g.unit)portraitText(ctx,l.subtitle,-348,top+l.subtitleY,p.muted,'left',500);
+ if(l.mode==='rows')drawPortraitRows(ctx,g,p,l,accent,progress);
+ else {
+ const geom=portraitGeometry(g,progress,Math.min(780,l.plotTop));
  ctx.lineCap='butt';
  for(const tick of l.axis){
   const y=geom.baseline-geom.plotHeight*tick.value/geom.max;
@@ -244,6 +287,7 @@ function drawPortrait(ctx,c,g,accent,progress,strict){
   if(b.height>0){ctx.fillStyle=color;ctx.fillRect(b.x-b.width/2,b.y,b.width,b.height);}
   portraitText(ctx,l.values[i],b.x,b.y-l.values[i].size*1.15-12,p.ink,'center',800);
   portraitText(ctx,l.categories[i],b.x,geom.baseline+24,p.ink,'center',700);
+ }
  }
  fillRound(ctx,-348,top+1048,696,2,1,p.rail);
  portraitText(ctx,l.source,-348,top+1071,p.muted,'left',500);
@@ -338,7 +382,7 @@ export function syncGraphicInspector(c,locked,project){
  }
  visibleRows();
  const hint=$('graphicPortraitHint');hint.hidden=g.layout!=='portrait_columns';
- if(!hint.hidden){const ctx=document.createElement('canvas').getContext('2d'),l=portraitLayout(ctx,c,g);hint.textContent=l.legible?'Portrait column labels fit at 28 logical px or larger. Base position and source text remain editable.':'Portrait text below 28 logical px. Shorten labels/source, increase base width, or reduce number of columns before export.'}
+ if(!hint.hidden){const ctx=document.createElement('canvas').getContext('2d'),l=portraitLayout(ctx,c,g);hint.textContent=l.legible?(l.mode==='rows'?'Portrait rows keep exact values readable at 28 logical px or larger. Same shared zero-based scale; base position and source text remain editable.':'Portrait column labels fit at 28 logical px or larger. Base position and source text remain editable.'):'Portrait text below 28 logical px. Shorten labels/source, increase base width, or reduce number of columns before export.'}
 }
 export function readGraphic(title){
  const kind=$('graphicKind').value,count=kind==='metric'?1:Number($('graphicCount').value),items=[],layout=kind==='comparison'?$('graphicLayout').value:'horizontal';

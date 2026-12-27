@@ -173,3 +173,48 @@ It keeps the original foreground visible, does not seek again or use a
 reference frame, and remains an ordinary editable Media effect. The support
 works with original and preview proxy video while strict export always uses
 the original.
+
+
+## v0.24 — reviewed Data Story and reference detail
+
+The local Data Story planner accepts a bounded, explicitly reviewed
+comparison of two to four user-supplied values for a common metric/unit.
+The review request is bound to the current project and exact revision;
+unknown fields, invalid values/labels, ambiguous context, and external
+model or unrelated media scopes fail without changing the project.
+Optional source URLs are recorded as user-provided citations and are
+never fetched by this workflow. All row values and source titles remain
+in a persisted snapshot and sidecar credits, which flag missing/changed
+original chart or row cards without claiming verification of later edits, with explicit
+not-independently-verified disclosure. The planner authors an eligible
+portrait sequence of exact value cards, original motion and a native
+zero-based comparison graphic. It budgets readable duration for all
+rows, does not invent a winner, and rejects insufficient duration.
+One atomic project save and one Undo preserve the existing workflow.
+Generic AI Refine is not offered for this reviewed source snapshot; manual
+clip editing, review/regeneration and Undo remain available. Ordinary
+generation clears the data snapshot; the same local authored
+scene script batch narration and strict export checks apply.
+
+The separate reference analyzer consolidates ambiguous gradual-boundary
+duplicate firings only when independently fitted overlapping blend
+windows corroborate the hypothesis. This corrects a known original
+four-shot fixture without lowering the global thresholds or removing
+independently supported hard cuts. Weak/ambiguous cases can still
+abstain or be inaccurate; it remains aggregate visual evidence rather
+than an exact trend classifier.
+
+Dense portrait charts now choose an original adaptive horizontal-row layout
+when exact columns cannot fit the minimum legible text geometry. Both
+layouts use the same editable source values, unit, original order and
+zero-based comparison baseline. Existing legible columns stay unchanged.
+The fallback neither truncates numbers nor pads values; actual Canvas
+legibility and bar geometry are tested for ordinary decimals, zero rows,
+percentages and long labels/large values.
+
+Public Fact Explainer has an explicit exact-QID identity lookup alongside
+the existing name search. It uses the fixed official Wikidata API with
+separate user authorization, verifies returned identity and label, and
+still requires explicit candidate selection and reviewed revision-bound
+source facts. It is not an automatic retry, an alternate provider, or a
+source truth guarantee.

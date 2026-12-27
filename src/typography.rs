@@ -76,6 +76,7 @@ pub enum LocalDesign {
     Sports,
     Highlights,
     FactExplainer,
+    DataStory,
     ReferenceEdit,
 }
 impl LocalDesign {
@@ -83,7 +84,7 @@ impl LocalDesign {
     /// speech offsets or external model decisions from a user's text.
     pub fn apply(self, creative: &mut crate::model::Creative) {
         let (typography, theme, accent) = match self {
-            Self::Classic | Self::Sports | Self::Highlights | Self::FactExplainer | Self::ReferenceEdit => return,
+            Self::Classic | Self::Sports | Self::Highlights | Self::FactExplainer | Self::DataStory | Self::ReferenceEdit => return,
             Self::Editorial => (
                 Typography {
                     size: 110,

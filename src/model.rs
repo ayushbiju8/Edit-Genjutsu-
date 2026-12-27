@@ -172,6 +172,8 @@ pub struct Project {
     #[serde(default,skip_serializing_if = "Option::is_none")]
     pub fact_research: Option<crate::topic_research::FactPack>,
     #[serde(default,skip_serializing_if="Option::is_none")]
+    pub data_story: Option<crate::data_story::DataStory>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
     pub reference_edit: Option<crate::reference_edit::ReferenceEditSnapshot>,
     #[serde(default,skip_serializing_if="crate::sports_build::BuildMode::is_base")]
     pub sports_build_mode:crate::sports_build::BuildMode,
@@ -192,6 +194,7 @@ impl Default for Project {
             brief: "".into(),
             sports_dataset: None,
             fact_research: None,
+            data_story: None,
             reference_edit: None,
             sports_build_mode:Default::default(),
             sports_media: Default::default(),
@@ -264,6 +267,12 @@ impl Project {
             || c.diagram.is_some() || c.graphic.is_some()
         )) {
             return Err("Landscape supports Clean/Cinema footage and text, not legacy layouts or sports graphics".into());
+        }
+        if let Some(story)=&self.data_story {
+            if self.is_landscape() || self.fact_research.is_some() || self.reference_edit.is_some() || self.sports_dataset.is_some(){
+                return Err("Data Story is a separate portrait workflow".into());
+            }
+            crate::data_story::validate(story)?;
         }
         if let Some(style)=&self.reference_edit {
             crate::reference_edit::validate_snapshot(style)?;
@@ -506,6 +515,7 @@ impl Project {
                 (p.width,p.height) = (1080,1920);
                 p.sports_dataset = None;
                 p.fact_research = None;
+                p.data_story = None;
                 p.reference_edit = None;
                 p.sports_build_mode=Default::default();
                 p.sports_media.clear();
@@ -525,6 +535,7 @@ impl Project {
                 (p.width,p.height) = (1080,1920);
                 p.sports_dataset = Some(dataset);
                 p.fact_research = None;
+                p.data_story = None;
                 p.reference_edit = None;
                 p.sports_build_mode=mode;
                 p.sports_media = media;

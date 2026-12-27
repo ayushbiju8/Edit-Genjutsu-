@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {canonicalWikidataLink,chooseExactCandidate,sameReviewedFactPack,recommendedPhotoIds} from '../web/topic-research.mjs';
+import {canonicalWikidataLink,chooseExactCandidate,sameReviewedFactPack,recommendedPhotoIds,validExactQid} from '../web/topic-research.mjs';
 test('only canonical Wikidata entity and property URLs become links',()=>{
  assert.equal(canonicalWikidataLink('https://www.wikidata.org/wiki/Q123'),'https://www.wikidata.org/wiki/Q123');
  assert.equal(canonicalWikidataLink('https://www.wikidata.org/wiki/Q123#P571'),'https://www.wikidata.org/wiki/Q123#P571');
@@ -26,4 +26,9 @@ test('rebind only if all factual/provenance data identical, ignoring transient f
 test('photo recommendations must be existing unique opaque candidate IDs',()=>{
  assert.deepEqual(recommendedPhotoIds({candidates:[{id:'a'},{id:'b'},{id:'c'},{id:'d'}],recommended_ids:['c','x','c','b','d','a']}),['c','b','d']);
  assert.deepEqual(recommendedPhotoIds({candidates:[{id:'a'}]}),[]);
+});
+
+test('exact QID mode accepts one canonical public item identifier only',()=>{
+ for(const q of ['Q1','Q243','Q123456789012',' Q243 '])assert.ok(validExactQid(q));
+ for(const q of ['Q','Q0','Q0243','q243','P243','Q1234567890123','Q243|Q42','Q243 foo','Q243\nQ42','https://www.wikidata.org/wiki/Q243',null])assert.equal(validExactQid(q),false);
 });

@@ -280,3 +280,47 @@ global exposure gradient still had weak abrupt evidence and no pacing
 target; adjacent genuine blend and hard cut remained distinct. This is
 bounded synthetic regression evidence, not real-world accuracy. Full
 integrated native/package QA is required before release.
+
+### Reviewed Data Story and source lookup
+
+The local Data Story workflow was independently exercised with original
+synthetic measurements, not invented or externally verified real-world
+claims. Native malformed-input, wrong mode, unconfirmed, stale
+project/revision, remote scope and unsupported landscape requests were
+rejected without mutation. An actual three-row silent native generation
+produced all 1,155 decoded frames (38.5 seconds in that initial
+candidate), exact supplied numeric cards and a common-zero-axis chart;
+preview/export image mean absolute error was 1.33–2.03/255. A separate
+actual four-row native export used 45 seconds and 1,350 decoded frames;
+the adaptive chart preserved long labels and full large decimal numbers,
+with actual settled horizontal bar lengths 565, 424, 283 and 140 pixels
+against the proportional zero-axis predictions 567.06, 425.29, 283.53 and
+141.76. No unrelated image or external request entered either output.
+
+Actual local Piper exposed an opening-script duration mismatch in the
+first Data Story candidate (9.37 seconds of speech versus 8.50 seconds
+available). The existing atomic batch correctly refused the entire
+narration and did not start automatic export. The revised planner keeps
+the exact supplied date visible in the card and credits without spelling
+arbitrary date strings aloud, reserves numeric speech time, and uses
+available time for the opener and row scripts rather than an overly
+short cap. A subsequent actual native local batch produced all five
+scene voices contained in their exact scenes and exported 1,350 frames
+and 45 seconds of audio without full-scale decoded samples. Independent
+sample-accurate waveform checks found all five matching source cues
+within 5 samples at 16 kHz (0.313 ms), minimum correlation .95587
+after AAC encoding. This is an authored data-card workflow, not
+a claim of cinematic or human-narration quality.
+
+The portrait chart renderer was also checked in eight actual Chrome
+Canvas fixtures including two to four rows, ordinary/sub-unit decimals,
+all zeros, percentage units, long labels and values near one billion.
+Legible original column charts are unchanged; other cases use the
+editable zero-based adaptive row layout. Exact values were not elided.
+
+Explicit Wikidata QID identity lookup passed six native topic tests,
+five browser/Node workflows, and one actual public Q243 identity lookup
+returning Eiffel Tower (one official request, no retry). The user still
+must select and review the real entity and facts. This does not establish
+a successful live facts/photos/narration chain. Initial text search
+failure in a separate live test remained a safe, visible upstream error.

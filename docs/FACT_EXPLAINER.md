@@ -9,6 +9,17 @@ descriptions are for disambiguation only. A unique exact label may resolve
 automatically when the bounded result is unambiguous; otherwise explicitly
 choose the intended item.
 
+If name search is unavailable or ambiguous and you already know the exact
+public Wikidata item ID, change **Lookup method** to **Exact Wikidata QID**
+and enter a single canonical ID (for example, `Q243`). Approve that separate
+lookup. Genjutsu requests only the item's current identity from Wikidata;
+review the returned English label, description and ID, then explicitly
+select it and click **Use selected entity** before reviewing any facts.
+Unknown, malformed, redirected or different IDs and unsupported labels
+fail closed. This is an explicit alternate request, not an automatic
+retry, a source-service bypass, or a guarantee that Wikidata is available.
+It uses the same official endpoint as the standard name-search workflow.
+
 The review shows selected supported statements, their source properties
 and available reference metadata. The parser excludes deprecated,
 conflicting, qualified, unsupported, or imprecise values rather than
@@ -23,7 +34,7 @@ Optional licensed photos: explicitly check the photo sourcing option in
 the modal to search the selected public entity label on Commons. Existing
 license/byte/hash checks and recommended IDs apply. At most three verified
 images are imported. Because the import changes the project revision,
-Genjutsu re-resolves the same exact entity and compares the full reviewed
+Genjutsu re-resolves the same exact entity using the chosen lookup method and compares the full reviewed
 source snapshot before generating. If source data changes or lookup fails,
 it requires renewed review, not a silent substitution. No new eligible
 photos means a truthful fallback to existing locally matching photos or

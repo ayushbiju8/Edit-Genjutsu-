@@ -9,6 +9,7 @@ mod efhub_capture;
 mod graphics;
 mod footage;
 mod fact_explainer;
+mod data_story;
 mod topic_research;
 mod reference_style;
 mod reference_edit;
@@ -291,6 +292,9 @@ async fn reference_preview(State(a):State<App>,headers:HeaderMap,Json(r):Json<Re
 }
 async fn fact_card_js_module() -> impl IntoResponse {
     ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/fact-card.mjs"))
+}
+async fn data_story_js_module() -> impl IntoResponse {
+    ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/data-story.mjs"))
 }
 async fn topic_research_js_module() -> impl IntoResponse {
     ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/topic-research.mjs"))
@@ -680,6 +684,14 @@ struct Generate {
     #[serde(default)]
     topic_fact_pack_id: Option<String>,
     #[serde(default)]
+    data_story: Option<data_story::DataStory>,
+    #[serde(default)]
+    data_story_confirmed: bool,
+    #[serde(default)]
+    data_story_project_id: Option<String>,
+    #[serde(default)]
+    data_story_revision: Option<u64>,
+    #[serde(default)]
     reference_asset_id: Option<String>,
     #[serde(default)]
     reference_authorized: bool,
@@ -702,7 +714,7 @@ fn job_skills(root: &FsPath, provider: &str, selections: &[skill_library::SkillR
     skill_library::selected_context(root, selections)
 }
 async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Generate>) -> Api<Value> {
-    if (g.brief.trim().is_empty() && !matches!(g.local_design, typography::LocalDesign::Sports | typography::LocalDesign::Highlights | typography::LocalDesign::FactExplainer) && g.footage_asset_id.is_none())
+    if (g.brief.trim().is_empty() && !matches!(g.local_design, typography::LocalDesign::Sports | typography::LocalDesign::Highlights | typography::LocalDesign::FactExplainer | typography::LocalDesign::DataStory) && g.footage_asset_id.is_none())
         || g.brief.len() > 8000
         || !g.duration.is_finite()
         || g.duration < 5.
@@ -725,6 +737,25 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
         return Err(err("Local design preset requires the local planner"));
     }
     let skills = job_skills(&a.root, &g.provider, &g.skill_selections, g.share_skills).map_err(err)?;
+    let data_plan = if g.local_design == typography::LocalDesign::DataStory {
+        if g.provider != "local" || !g.data_story_confirmed || !skills.is_empty() || g.share_skills
+            || g.share_asset_labels || g.audio_roles.is_some() || g.visual_asset_ids.is_some()
+            || g.footage_asset_id.is_some() || g.caption_mode != transcribe::CaptionMode::Segment {
+            return Err(err("Data Story is local-only. Review the comparable values and sources; do not use external skills or other media scopes."));
+        }
+        if headers.get("x-eg-project").is_none()
+            || g.data_story_project_id.as_deref() != Some(i.active_id.as_str())
+            || g.data_story_revision != Some(i.p.revision) {
+            return Err(conflict("Project or revision changed; review your data again"));
+        }
+        let story=g.data_story.as_ref().ok_or_else(||err("Import or enter a reviewed Data Story first"))?;
+        Some(data_story::compose(&i.p,story,g.duration).map_err(err)?)
+    } else {
+        if g.data_story.is_some() || g.data_story_confirmed || g.data_story_project_id.is_some() || g.data_story_revision.is_some() {
+            return Err(err("Reviewed data belongs to the Data Story local theme"));
+        }
+        None
+    };
     let fact_plan = if g.local_design == typography::LocalDesign::FactExplainer {
         if g.provider!="local" || !skills.is_empty() || g.footage_asset_id.is_some(){
             return Err(err("Fact Explainer uses the local source-grounded planner with no external skills or footage-scope override"));
@@ -751,7 +782,7 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
         if g.reference_asset_id.is_some()||g.reference_authorized||g.reference_soft_backdrop{return Err(err("Reference options require Reference Edit theme"));}
         None
     };
-    let footage = if reference_pair.is_some(){None}else{highlight_source(&i.p.assets, &g).map_err(err)?};
+    let footage = if reference_pair.is_some()||data_plan.is_some(){None}else{highlight_source(&i.p.assets, &g).map_err(err)?};
     if g.local_design == typography::LocalDesign::Sports {
         if g.visual_asset_ids.is_some() {
             return Err(err(
@@ -799,7 +830,7 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
         &mut i,
         "Director",
         "planning",
-        if reference_pair.is_some() { "Preparing reference-style edit from separate raw footage" } else if fact_plan.is_some() { "Preparing native video from the reviewed public fact pack" } else if footage.is_some() { "Preparing a local edit of the imported footage" } else { "Reading brief and requesting creative plan" },
+        if reference_pair.is_some() { "Preparing reference-style edit from separate raw footage" } else if fact_plan.is_some() { "Preparing native video from the reviewed public fact pack" } else if data_plan.is_some() { "Preparing a native comparison from reviewed user-supplied values" } else if footage.is_some() { "Preparing a local edit of the imported footage" } else { "Reading brief and requesting creative plan" },
         None,
     );
     if !skills.is_empty() { event(&mut i, "Director", "planning", &format!("Loaded {} explicitly approved skill guide(s) for the structured planner", skills.len()), None); }
@@ -809,6 +840,8 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
             run_reference_workers(&a,g,reference,raw).await
         } else if let Some(plan)=fact_plan {
             run_fact_workers(&a,plan).await
+        } else if let Some(plan)=data_plan {
+            run_data_workers(&a,plan).await
         } else {
             match footage {
                 Some(asset) => run_highlight_workers(&a, g, asset).await,
@@ -857,6 +890,9 @@ async fn revise(State(a): State<App>, headers: HeaderMap, Json(r): Json<Revise>)
         || a.visual_inspector.is_busy()
     {
         return Err(conflict("Finish the active job or media import first"));
+    }
+    if i.p.data_story.is_some() {
+        return Err(err("Reviewed Data Story uses local manual clip edits. Review updated source data and generate again instead of automatically rewriting its factual comparison."));
     }
     let skills = job_skills(&a.root, &r.provider, &r.skill_selections, r.share_skills).map_err(err)?;
     let scope = revision::Scope::new(&i.p, r.clip_id.as_deref()).map_err(err)?;
@@ -968,6 +1004,46 @@ async fn job_commit(a: &App, w: &str, cmd: Command, msg: &str) -> Result<(), Str
     sleep(Duration::from_millis(100)).await;
     Ok(())
 }
+async fn run_data_workers(a:&App,plan:data_story::DataTimeline)->Result<(),String>{
+    job_event(a,"Assets","editing",&format!("Reviewed user-supplied comparison: {} rows. No sources fetched or independently verified.",plan.rows)).await;
+    job_event(a,"Script","editing","Building exact supplied value scenes and a common-unit comparison; no inferred claims").await;
+    job_event(a,"Motion","editing","Preparing editable original comparison graphics").await;
+    let mut i=a.inner.lock().await;
+    if a.cancel.load(Ordering::SeqCst)||plan.project.revision!=i.p.revision.checked_add(1).ok_or("Revision overflow")? {
+        return Err("Timeline changed or editing was cancelled; previous project preserved".into());
+    }
+    plan.project.validate()?;
+    let mut history=i.history.clone();history.push(i.p.clone());projects::bound(&mut history);
+    save_current(&a.root,&i,&plan.project,&history,&[])?;
+    i.history=history;i.redo.clear();i.p=plan.project;
+    let clips=i.p.clips.clone();
+    for c in &clips{
+        let (worker,message)=match c.track.as_str(){
+            "Scenes"=>("Script","Placed editable scene and supplied-data narration script"),
+            "Media"=>("Assets","Placed original native abstract composition"),
+            "Graphics" if c.graphic.is_some()=>("Motion","Placed exact editable common-unit comparison chart"),
+            "Graphics"=>("Motion","Placed supplied metric and source disclosure"),
+            _=>("Motion","Placed native Data Story layer"),
+        };
+        event(&mut i,worker,"committed",message,Some(c));
+    }
+    event(&mut i,"Script","done","Supplied values and scene scripts saved; sources not independently verified",None);
+    event(&mut i,"Assets","done","Original local abstract motion only; no remote media requested",None);
+    event(&mut i,"Motion","done","Comparison chart and supplied-data cards committed",None);
+    event(&mut i,"Captions","done","Exact supplied values are visible; no inferred speech captions",None);
+    event(&mut i,"Colour","done","Native comparison palette applied",None);
+    event(&mut i,"Sound","done","No audio invented; optional local authored-script narration can follow",None);
+    if i.p.duration+0.001<plan.requested {
+        let d=i.p.duration;
+        event(&mut i,"Cut","done",&format!("Limited the edit to {d:.1}s of supplied data instead of padding"),None);
+    }else{
+        event(&mut i,"Cut","done","Data Story covers the reviewed frame duration",None);
+    }
+    event(&mut i,"QA","done","Validated exact editable data and source snapshot; export checks follow encoding",None);
+    event(&mut i,"Director","done","Reviewed Data Story ready",None);
+    Ok(())
+}
+
 async fn run_fact_workers(a:&App,plan:fact_explainer::FactTimeline)->Result<(),String>{
     job_event(a,"Assets","editing",&format!("Review-bound structured facts: {} rows; {} existing relevant image(s), no synthetic footage claim",plan.selected_facts,plan.visual_count)).await;
     job_event(a,"Script","editing","Placing exact source values and source-attributed plain narration scripts; no invented factual claims").await;
@@ -3442,6 +3518,7 @@ async fn main() {
         .route("/api/reference/analyze",post(reference_preview).layer(DefaultBodyLimit::max(4096)))
         .route("/fact-card.mjs", get(fact_card_js_module))
         .route("/topic-research.mjs", get(topic_research_js_module))
+        .route("/data-story.mjs", get(data_story_js_module))
         .route("/api/topic-research/search", post(topic_research::search).layer(DefaultBodyLimit::max(4096)))
         .route("/api/topic-research/resolve", post(topic_research::resolve).layer(DefaultBodyLimit::max(4096)))
         .route("/skills.mjs", get(skill_js_module))

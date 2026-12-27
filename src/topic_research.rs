@@ -53,6 +53,7 @@ struct BoundPack{project_id:String,revision:u64,created:Instant,pack:FactPack}
 pub struct Manager{
     permit:Semaphore,search:Mutex<Option<Search>>,pack:Mutex<Option<BoundPack>>,
     #[cfg(test)]pub(crate) fixture:Mutex<Option<ResearchFixture>>,
+    #[cfg(test)]requests:Mutex<Vec<(RequestKind,Vec<(String,String)>)>>,
 }
 #[cfg(test)]
 #[derive(Clone)]
@@ -60,7 +61,7 @@ pub(crate) struct ResearchFixture{pub search:Value,pub entity:Value,pub labels:V
 impl Manager{
     pub fn new()->Self{
         Self{permit:Semaphore::new(1),search:Mutex::new(None),pack:Mutex::new(None),
-            #[cfg(test)]fixture:Mutex::new(None)}
+            #[cfg(test)]fixture:Mutex::new(None),#[cfg(test)]requests:Mutex::new(Vec::new())}
     }
     /// Only the server-created, unexpired pack for this exact project revision
     /// may be used for native Explainer generation.
@@ -74,7 +75,7 @@ impl Manager{
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SearchRequest{topic:String,authorized:bool,project_id:String,revision:u64}
+pub struct SearchRequest{topic:String,authorized:bool,project_id:String,revision:u64,#[serde(default)]exact_qid:bool}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResolveRequest{search_id:String,candidate_id:Option<String>,project_id:String,revision:u64}
@@ -106,11 +107,12 @@ fn context(a:&App,i:&crate::Inner,h:&HeaderMap,project_id:&str,revision:u64)->Re
     if i.active_id!=project_id||i.p.revision!=revision{return Err(conflict("Project changed; research again"));}
     crate::sources::web_idle(a,i)
 }
-#[derive(Clone,Copy)]
-enum RequestKind{Search,Entity,Labels}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RequestKind{Search,Identity,Entity,Labels}
 async fn request_json(manager:&Manager,kind:RequestKind,params:&[(&str,&str)],limit:usize)->Result<Value,String>{
     #[cfg(test)]if let Some(f)=manager.fixture.lock().await.as_ref(){
-        return Ok(match kind{RequestKind::Search=>f.search.clone(),RequestKind::Entity=>f.entity.clone(),RequestKind::Labels=>f.labels.clone()});
+        manager.requests.lock().await.push((kind,params.iter().map(|(k,v)|(k.to_string(),v.to_string())).collect()));
+        return Ok(match kind{RequestKind::Search=>f.search.clone(),RequestKind::Identity|RequestKind::Entity=>f.entity.clone(),RequestKind::Labels=>f.labels.clone()});
     }
     #[cfg(not(test))]let _=(manager,kind);
     // Official endpoint only. Existing client enforces HTTPS, trusted CA,
@@ -152,6 +154,34 @@ fn parse_search(data:&Value,topic:&str)->Result<(Vec<Candidate>,Option<String>),
     if candidates.is_empty(){return Err("No supported Wikidata item matches this public topic".into());}
     Ok((candidates,exact))
 }
+/// Direct lookup is an explicit alternative to name search, never an automatic
+/// fallback. The response must identify the requested existing item exactly.
+fn parse_identity(data:&Value,q:&str)->Result<Candidate,String>{
+    if !valid_qid(q){return Err("Invalid exact Wikidata QID".into());}
+    if data.get("error").is_some(){return Err("Wikidata reported an API error; no automatic retry".into());}
+    if data.get("redirects").is_some(){return Err("Wikidata item was redirected; review its exact public QID separately".into());}
+    let entities=data.get("entities").and_then(Value::as_object).ok_or("Wikidata item identity missing")?;
+    if entities.len()!=1{return Err("Wikidata returned an unexpected item identity".into());}
+    let entity=entities.get(q).ok_or("Wikidata returned a different item; verify the QID")?;
+    if entity.get("missing").is_some()||entity["id"].as_str()!=Some(q)||entity["type"].as_str()!=Some("item"){
+        return Err("Wikidata item missing or different; verify the exact QID".into());
+    }
+    let label=entity["labels"]["en"]["value"].as_str().and_then(|v|plain(v,120)).ok_or("Wikidata item has no supported English label")?;
+    let description=entity["descriptions"]["en"]["value"].as_str().and_then(|v|plain(v,200)).unwrap_or_default();
+    Ok(Candidate{id:opaque(),entity_id:q.into(),label,description,source_url:source_url(q)})
+}
+async fn lookup_candidates(manager:&Manager,topic:&str,exact_qid:bool)->Result<(Vec<Candidate>,Option<String>),String>{
+    if exact_qid{
+        if !valid_qid(topic){return Err("Enter one exact public Wikidata QID, for example Q243 (uppercase Q followed by 1–12 digits, no leading zero)".into());}
+        let data=request_json(manager,RequestKind::Identity,&[("action","wbgetentities"),("ids",topic),
+            ("props","info|labels|descriptions"),("languages","en"),("maxlag","5"),("format","json")],MAX_SEARCH_BYTES).await?;
+        // Even a singleton direct lookup requires explicit candidate review.
+        return Ok((vec![parse_identity(&data,topic)?],None));
+    }
+    let data=request_json(manager,RequestKind::Search,&[("action","wbsearchentities"),("search",topic),("language","en"),
+        ("uselang","en"),("type","item"),("limit","10"),("maxlag","5"),("format","json")],MAX_SEARCH_BYTES).await?;
+    parse_search(&data,topic)
+}
 fn choose_candidate<'a>(s:&'a Search,id:Option<&str>)->Result<&'a Candidate,String>{
     let id=id.or(s.exact_match_id.as_deref()).ok_or("Several or inexact matches; explicitly select a Wikidata item")?;
     if !valid_opaque(id){return Err("Invalid research candidate ID".into());}
@@ -164,9 +194,7 @@ pub async fn search(State(a):State<App>,headers:HeaderMap,Json(req):Json<SearchR
     let _permit=manager.permit.try_acquire().map_err(|_|conflict("Another topic research request is running"))?;
     {let i=a.inner.lock().await;context(&a,&i,&headers,&req.project_id,req.revision)?;}
     *manager.search.lock().await=None;*manager.pack.lock().await=None;
-    let data=request_json(manager,RequestKind::Search,&[("action","wbsearchentities"),("search",&topic),("language","en"),
-        ("uselang","en"),("type","item"),("limit","10"),("maxlag","5"),("format","json")],MAX_SEARCH_BYTES).await.map_err(err)?;
-    let (candidates,exact_match_id)=parse_search(&data,&topic).map_err(err)?;
+    let (candidates,exact_match_id)=lookup_candidates(manager,&topic,req.exact_qid).await.map_err(err)?;
     let i=a.inner.lock().await;context(&a,&i,&headers,&req.project_id,req.revision)?;
     let s=Search{id:opaque(),topic,project_id:req.project_id,revision:req.revision,created:Instant::now(),candidates,exact_match_id};
     let response=json!({"search_id":s.id,"project_id":s.project_id,"revision":s.revision,"candidates":s.candidates,"exact_match_id":s.exact_match_id});
@@ -481,6 +509,105 @@ mod tests{
         assert!(parse_search(&search_fixture(vec![candidate("https://bad","bad")]),"bad").is_err());
     }
     #[test]
+    fn direct_identity_validation_is_strict(){
+        let mut data=entity_fixture();
+        data["entities"]["Q243"]["descriptions"]=json!({"en":{"value":"Public landmark"}});
+        let c=parse_identity(&data,"Q243").unwrap();
+        assert_eq!((c.entity_id.as_str(),c.label.as_str(),c.description.as_str()),("Q243","Eiffel Tower","Public landmark"));
+        assert_eq!(c.source_url,"https://www.wikidata.org/wiki/Q243");
+        for malformed in ["","Q","q243","Q0","Q0243","Q1234567890123","Q243|Q42","Q243\nQ42","https://www.wikidata.org/wiki/Q243"] {
+            assert!(parse_identity(&data,malformed).is_err(),"{malformed}");
+        }
+        assert!(parse_identity(&data,"Q42").is_err());
+        for replacement in [json!({"id":"Q42","type":"item","labels":{"en":{"value":"Wrong"}}}),
+            json!({"id":"Q243","type":"property","labels":{"en":{"value":"Wrong"}}}),
+            json!({"id":"Q243","type":"item","missing":"","labels":{"en":{"value":"Wrong"}}}),
+            json!({"id":"Q243","type":"item","labels":{"fr":{"value":"Wrong"}}}),
+            json!({"id":"Q243","type":"item","labels":{"en":{"value":"\n"}}})] {
+            let mut wrong=data.clone();wrong["entities"]["Q243"]=replacement;
+            assert!(parse_identity(&wrong,"Q243").is_err());
+        }
+        let mut unexpected=data.clone();unexpected["entities"]["Q42"]=entity_fixture()["entities"]["Q243"].clone();
+        assert!(parse_identity(&unexpected,"Q243").is_err());
+        let mut redirected=data;redirected["redirects"]=json!([{"from":"Q243","to":"Q42"}]);
+        assert!(parse_identity(&redirected,"Q243").is_err());
+    }
+    #[tokio::test]
+    async fn native_exact_qid_route_requires_authed_explicit_review_and_no_fallback(){
+        use std::{sync::{Arc,atomic::{AtomicBool,AtomicUsize}},collections::HashMap};
+        let root=std::env::temp_dir().join(format!("genjutsu-topic-{}",opaque()));
+        let mut p=crate::model::Project::default();p.revision=3;
+        let a=App{
+            inner:Arc::new(Mutex::new(crate::Inner{p,active_id:"fixture-project".into(),label:"Fixture".into(),
+                events:vec![],seq:0,history:vec![],redo:vec![],running:false,exports:HashMap::new()})),
+            root:Arc::new(root.clone()),token:Arc::new("test-only".into()),cancel:Arc::new(AtomicBool::new(false)),
+            uploads:Arc::new(AtomicUsize::new(0)),proxies:Arc::new(crate::proxy::Manager::new(&root)),
+            visual_inspector:Arc::new(crate::visual::Inspector::new()),sources:Arc::new(crate::sources::Manager::new()),
+            stock_video:Arc::new(crate::stock_video::Manager::new()),voiceover:Arc::new(crate::voiceover::Manager::new()),
+            topic_research:Arc::new(Manager::new()),
+        };
+        let manager=&a.topic_research;
+        let mut entity=entity_fixture();entity["entities"]["Q243"]["descriptions"]=json!({"en":{"value":"Public landmark, fixture only"}});
+        let fixture=ResearchFixture{search:search_fixture(vec![candidate("Q243","Eiffel Tower")]),entity,labels:labels_fixture()};
+        *manager.fixture.lock().await=Some(fixture.clone());
+        let mut headers=HeaderMap::new();headers.insert("x-eg-project","fixture-project".parse().unwrap());
+        let req=|topic:&str,authorized:bool,revision:u64|SearchRequest{topic:topic.into(),authorized,project_id:"fixture-project".into(),revision,exact_qid:true};
+        assert!(search(State(a.clone()),headers.clone(),Json(req("Q243",false,3))).await.is_err());
+        assert!(search(State(a.clone()),HeaderMap::new(),Json(req("Q243",true,3))).await.is_err());
+        assert!(search(State(a.clone()),headers.clone(),Json(req("Q243",true,2))).await.is_err());
+        for malformed in ["Q0","Q0243","Q243|Q42","Q243 a","q243","Q1234567890123"]{
+            assert!(search(State(a.clone()),headers.clone(),Json(req(malformed,true,3))).await.is_err());
+        }
+        assert!(manager.requests.lock().await.is_empty());
+        // Explicit text lookup remains the original name-search path (even if
+        // the topic resembles a QID); direct mode is never an implicit fallback.
+        let name:SearchRequest=serde_json::from_value(json!({"topic":"Eiffel Tower","authorized":true,"project_id":"fixture-project","revision":3})).unwrap();
+        assert!(!name.exact_qid);
+        let name_result=search(State(a.clone()),headers.clone(),Json(name)).await.unwrap().0;
+        assert!(name_result["exact_match_id"].is_string());
+        let result=search(State(a.clone()),headers.clone(),Json(req("Q243",true,3))).await.unwrap().0;
+        assert!(result["exact_match_id"].is_null());
+        assert_eq!(result["candidates"][0]["label"],"Eiffel Tower");
+        assert_eq!(result["candidates"][0]["description"],"Public landmark, fixture only");
+        assert_eq!(result["candidates"].as_array().unwrap().len(),1);
+        let sid=result["search_id"].as_str().unwrap().to_owned();
+        let cid=result["candidates"][0]["id"].as_str().unwrap().to_owned();
+        let resolve_req=|candidate_id:Option<String>,revision:u64|ResolveRequest{search_id:sid.clone(),candidate_id,project_id:"fixture-project".into(),revision};
+        assert!(resolve(State(a.clone()),headers.clone(),Json(resolve_req(None,3))).await.is_err());
+        assert!(resolve(State(a.clone()),headers.clone(),Json(resolve_req(Some(opaque()),3))).await.is_err());
+        assert!(resolve(State(a.clone()),headers.clone(),Json(resolve_req(Some(cid.clone()),2))).await.is_err());
+        {
+            let requests=manager.requests.lock().await;
+            assert_eq!(requests.iter().map(|x|x.0).collect::<Vec<_>>(),vec![RequestKind::Search,RequestKind::Identity]);
+            assert!(requests[1].1.iter().any(|x|x==&("action".into(),"wbgetentities".into())));
+            assert!(requests[1].1.iter().any(|x|x==&("ids".into(),"Q243".into())));
+            assert!(!requests[1].1.iter().any(|x|x.0=="search"));
+        }
+        let pack=resolve(State(a.clone()),headers.clone(),Json(resolve_req(Some(cid.clone()),3))).await.unwrap().0;
+        let id=pack["fact_pack"]["id"].as_str().unwrap();
+        assert_eq!(pack["fact_pack"]["entity_id"],"Q243");
+        assert_eq!(pack["fact_pack"]["label"],"Eiffel Tower");
+        assert_eq!(manager.selected_pack("fixture-project",3,id).await.unwrap().facts.len(),4);
+        assert!(manager.selected_pack("fixture-project",4,id).await.is_err());
+        manager.pack.lock().await.as_mut().unwrap().created=Instant::now()-PACK_TTL;
+        assert!(manager.selected_pack("fixture-project",3,id).await.is_err());
+        manager.search.lock().await.as_mut().unwrap().created=Instant::now()-SEARCH_TTL;
+        assert!(resolve(State(a.clone()),headers.clone(),Json(resolve_req(Some(cid),3))).await.is_err());
+        assert_eq!(manager.requests.lock().await.iter().map(|x|x.0).collect::<Vec<_>>(),
+            vec![RequestKind::Search,RequestKind::Identity,RequestKind::Entity,RequestKind::Labels]);
+        // Explicit unknown or failed lookup invalidates the previous candidate
+        // and does not call name search or resolve facts.
+        assert!(search(State(a.clone()),headers.clone(),Json(req("Q42",true,3))).await.is_err());
+        assert!(manager.search.lock().await.is_none());assert!(manager.pack.lock().await.is_none());
+        let mut failure=fixture;failure.entity=json!({"error":{"code":"maxlag","info":"Fixture upstream busy"}});
+        *manager.fixture.lock().await=Some(failure.clone());
+        assert!(search(State(a.clone()),headers.clone(),Json(req("Q243",true,3))).await.is_err());
+        let requests=manager.requests.lock().await;
+        assert_eq!(requests.iter().map(|x|x.0).collect::<Vec<_>>(),
+            vec![RequestKind::Search,RequestKind::Identity,RequestKind::Entity,RequestKind::Labels,RequestKind::Identity,RequestKind::Identity]);
+        drop(requests);drop(a);std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn precise_dates_and_units_not_guesswork(){
         assert_eq!(date_value(&time(9,"+1889-00-00T00:00:00Z")).as_deref(),Some("1889"));
         assert_eq!(date_value(&time(10,"+1889-03-00T00:00:00Z")).as_deref(),Some("1889-03"));
@@ -529,6 +656,16 @@ mod tests{
         assert!(manager.selected_pack(&s.project_id,s.revision+1,&pack.id).await.is_err());
         assert!(manager.selected_pack("other",s.revision,&pack.id).await.is_err());
         assert!(manager.selected_pack(&s.project_id,s.revision,&opaque()).await.is_err());
+    }
+    #[tokio::test]
+    #[ignore="explicit live identity-only Wikidata API check; one request, no retry"]
+    async fn live_public_identity_eiffel_tower(){
+        let manager=Manager::new();
+        let (candidates,exact)=lookup_candidates(&manager,"Q243",true).await.unwrap();
+        assert_eq!(candidates.len(),1);assert!(exact.is_none());
+        assert_eq!(candidates[0].entity_id,"Q243");
+        assert_eq!(candidates[0].label,"Eiffel Tower");
+        println!("Live Wikidata identity (no facts inferred): {} · {}",candidates[0].label,candidates[0].entity_id);
     }
     #[tokio::test]
     #[ignore="explicit live public-topic Wikidata API check; not part of offline regression suite"]

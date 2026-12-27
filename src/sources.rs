@@ -1363,6 +1363,10 @@ pub fn credits(project: &Project) -> Option<String> {
         count+=1;
         out.push_str(&crate::fact_explainer::credits(pack));
     }
+    if let Some(story)=&project.data_story {
+        count+=1;
+        out.push_str(&crate::data_story::credits_for_project(story,project));
+    }
     (count > 0).then_some(out)
 }
 pub async fn module() -> impl IntoResponse {

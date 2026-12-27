@@ -143,24 +143,28 @@ export function setAutoNarrationAvailable(value){
  localAutoAvailable=value===true;syncAutoNarrationControl(false);
 }
 export function syncAutoNarrationControl(blocked){
- const box=$('factAutoNarrate');
- if(!box)return;
- box.disabled=!!blocked||!localAutoAvailable;
- box.title=localAutoAvailable?'After the reviewed edit, synthesize exact scene scripts with offline Piper. If narration fails, automatic export stops.':'Configure local Piper first (EG_PIPER_BIN and EG_PIPER_MODEL). No cloud fallback.';
- if(!localAutoAvailable)box.checked=false;
+ for(const id of ['factAutoNarrate','dataAutoNarrate']){
+  const box=$(id);
+  if(!box)continue;
+  const reviewReady=id!=='dataAutoNarrate'||($('dataStoryReview')?.checked===true&&!$('dataStoryReview')?.disabled);
+  box.disabled=!!blocked||!localAutoAvailable||!reviewReady;
+  box.title=localAutoAvailable?'After the reviewed edit, synthesize exact scene scripts with offline Piper. If narration fails, automatic export stops.':'Configure local Piper first (EG_PIPER_BIN and EG_PIPER_MODEL). No cloud fallback.';
+  if(!localAutoAvailable||!reviewReady)box.checked=false;
+ }
 }
-export function takeAutoNarrationIntent(isFact){
- const box=$('factAutoNarrate');
- if(!box?.checked)return false;
- if(!isFact){box.checked=false;return false;}
- box.checked=false; // authorization is for this generation only
+export function takeAutoNarrationIntent(isFact,isData=false){
+ const factBox=$('factAutoNarrate'),dataBox=$('dataAutoNarrate');
+ const wanted=(isFact&&factBox?.checked===true)||(isData&&dataBox?.checked===true);
+ // Authorization is for this generation only, and never crosses themes.
+ if(factBox)factBox.checked=false;if(dataBox)dataBox.checked=false;
+ if(!wanted)return false;
  if(!localAutoAvailable)throw Error('Local Piper is not configured; automatic narration was not started.');
  return true;
 }
 export function exactSceneScripts(p){
  const scenes=(p?.clips||[]).filter(c=>c.track==='Scenes').sort((a,b)=>a.start-b.start);
  if(!scenes.length||scenes.some(c=>typeof c.narration!=='string'||!c.narration.trim()))
-  throw Error('Every Fact Explainer scene needs an authored narration script. Review the edit or export manually.');
+  throw Error('Every reviewed story scene needs an authored narration script. Review the edit or export manually.');
  for(const c of scenes){
   if(!Number.isFinite(c.start)||!Number.isFinite(c.duration)||c.duration<=0)throw Error('Invalid authored scene timing.');
   if((p.clips||[]).some(v=>v.track==='Voice'&&v.start<c.start+c.duration-1e-6&&v.start+v.duration>c.start+1e-6))

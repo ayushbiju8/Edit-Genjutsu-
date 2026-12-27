@@ -6,6 +6,18 @@ export const FACT_DESIGN='fact_explainer';
 let ctx,ui,busy=false,key='',searchResult=null,pack=null,reviewed=false,photoState='idle',visualIds=null,modalSubmitting=false;
 function currentKey(){const c=ctx.getContext();return c.project&&c.projectId?c.projectId+':'+c.project.revision:''}
 function active(){return $('provider').value==='local'&&$('localDesign').value===FACT_DESIGN}
+export function validExactQid(value){return typeof value==='string'&&/^Q[1-9]\d{0,11}$/.test(value.trim())}
+function exactQidMode(){return ui.mode.value==='qid'}
+function applyLookupMode(){
+ const qid=exactQidMode();
+ ui.topic.placeholder=qid?'e.g. Q243':'e.g. Saturn, Eiffel Tower, Kerala';
+ ui.search.textContent=qid?'Look up exact Wikidata item':'Search public facts';
+}
+function validTopic(){const t=ui.topic.value.trim();return !!t&&(exactQidMode()?validExactQid(t):t.length<=160)}
+function inputStatus(){
+ if(exactQidMode()&&ui.topic.value.trim()&&!validTopic())return 'Enter one exact public QID, such as Q243 (uppercase Q followed by 1–12 digits, no leading zero).';
+ return exactQidMode()?'Approve this exact public QID before looking it up.':'Approve this public topic before searching.';
+}
 function status(text,error=false){ui.status.textContent=text;ui.status.classList.toggle('topic-error',error)}
 export function canonicalWikidataLink(url){
  try{
@@ -28,17 +40,17 @@ function renderButtons(){
  if(!ui)return;
  const valid=!!currentKey()&&key===currentKey(),blocked=ctx.getContext().blocked;
  ui.open.disabled=!currentKey()||busy||blocked;
- ui.search.disabled=busy||blocked||!ui.auth.checked||!ui.topic.value.trim();
- ui.topic.disabled=ui.auth.disabled=busy;ui.close.disabled=busy;
+ ui.search.disabled=busy||blocked||!ui.auth.checked||!validTopic();
+ ui.topic.disabled=ui.mode.disabled=ui.auth.disabled=busy;ui.close.disabled=busy;
  ui.resolve.disabled=busy||blocked||!valid||!searchResult||!ui.candidates.querySelector('input:checked');
  ui.review.disabled=busy||blocked||!valid||!pack;
  ui.photos.disabled=busy||blocked||!valid||!pack;
  ui.generate.disabled=busy||blocked||!valid||!pack||!reviewed;
  ui.open.textContent=pack&&valid?'✓ Review '+pack.label:'◎ Research public topic';
 }
-function renderCandidates(result){
+function renderCandidates(result,requireSelection=false){
  ui.candidates.replaceChildren();
- const exact=chooseExactCandidate(result);
+ const exact=requireSelection?null:chooseExactCandidate(result);
  for(const c of result.candidates||[]){
   const row=node('label','','topic-candidate'),radio=node('input');radio.type='radio';radio.name='topic-candidate';radio.value=c.id;radio.checked=c.id===exact;
   radio.onchange=()=>{pack=null;reviewed=false;photoState='idle';visualIds=null;ui.photos.checked=false;ui.photosRow.hidden=true;ui.review.checked=false;ui.reviewRow.hidden=true;ui.facts.replaceChildren();renderButtons()};
@@ -78,17 +90,17 @@ async function resolve(candidateId=null){
  finally{setBusy(false)}
 }
 async function lookup(){
- const topic=ui.topic.value.trim(),project=ctx.getContext();
- if(busy||project.blocked||!project.project||!ui.auth.checked||!topic||topic.length>160)return;
- resetResults();key=currentKey();const requestKey=key;setBusy(true);status('Searching public Wikidata entity names…');
+ const topic=ui.topic.value.trim(),project=ctx.getContext(),qid=exactQidMode();
+ if(busy||project.blocked||!project.project||!ui.auth.checked||!validTopic())return;
+ resetResults();key=currentKey();const requestKey=key;setBusy(true);status(qid?'Looking up the exact public Wikidata item…':'Searching public Wikidata entity names…');
  let exact=null;
  try{
-  const result=await ctx.api('/api/topic-research/search',{topic,authorized:true,project_id:project.projectId,revision:project.project.revision});
+  const result=await ctx.api('/api/topic-research/search',{topic,...(qid?{exact_qid:true}:{}),authorized:true,project_id:project.projectId,revision:project.project.revision});
   if(currentKey()!==requestKey||key!==requestKey||result.project_id!==project.projectId||result.revision!==project.project.revision)throw Error('Project changed. Enter the topic again.');
-  searchResult=result;renderCandidates(result);
-  exact=chooseExactCandidate(result);
-  status(result.candidates?.length?(exact?'Unique exact name matched. Checking its facts…':'Choose the intended entity; no facts are inferred from a similar name.'):'No matching public entity found. Try another exact name.');
- }catch(e){status(e.message,true)}
+  searchResult=result;renderCandidates(result,qid);
+  exact=qid?null:chooseExactCandidate(result);
+  status(result.candidates?.length?(qid?'Review the returned item name, description and QID, then explicitly select it before reading facts.':exact?'Unique exact name matched. Checking its facts…':'Choose the intended entity; no facts are inferred from a similar name.'):'No matching public entity found. Try another exact name or an explicit QID.');
+ }catch(e){const message=String(e.message||e);status(!qid&&message.includes('Wikidata')?message+' If you know the exact public Wikidata QID, choose Exact Wikidata QID and approve a separate lookup. No automatic fallback.':message,true)}
  finally{setBusy(false)}
  // Only an unambiguous exact server match permits automatic resolution.
  if(exact&&currentKey()===requestKey)await resolve(exact);
@@ -114,7 +126,7 @@ async function lookup(){
  async function acquirePhotos(){
   if(!pack||!reviewed||key!==currentKey()||!ui.photos.checked||photoState==='ready'||busy)return false;
   const old=structuredClone(pack),opened=ctx.getContext(),projectId=opened.projectId,rev=opened.project.revision;
-  const narrate=$('factAutoNarrate').checked;
+  const narrate=$('factAutoNarrate').checked,lookupMode=ui.mode.value;
   setBusy(true);status('Searching licensed photos of the reviewed entity…');
   try{
    const results=await ctx.api('/api/sources/search',{query:old.label,project_id:projectId,revision:rev});
@@ -135,15 +147,16 @@ async function lookup(){
    // Import legitimately invalidates the previous fact pack. Re-resolve only
    // the already-reviewed exact entity; never trust a new fuzzy match.
    key=currentKey();status('Photos imported. Rechecking the same exact entity at the new project revision…');
-   const freshSearch=await ctx.api('/api/topic-research/search',{topic:old.label,authorized:true,project_id:projectId,revision:newRev});
+   // Preserve the explicitly chosen lookup method during the authorized exact-entity recheck.
+   const freshSearch=await ctx.api('/api/topic-research/search',{topic:lookupMode==='qid'?old.entity_id:old.label,...(lookupMode==='qid'?{exact_qid:true}:{}),authorized:true,project_id:projectId,revision:newRev});
    if(!contextIs(projectId,newRev)||freshSearch.project_id!==projectId||freshSearch.revision!==newRev)throw Error('Project changed during refreshed fact lookup.');
    const matches=(freshSearch.candidates||[]).filter(c=>c.entity_id===old.entity_id);
    if(matches.length!==1)throw Error('Previously reviewed entity not found uniquely after import. Research and review again.');
    const fresh=await ctx.api('/api/topic-research/resolve',{search_id:freshSearch.search_id,candidate_id:matches[0].id,project_id:projectId,revision:newRev});
    if(!contextIs(projectId,newRev)||fresh.project_id!==projectId||fresh.revision!==newRev||fresh.fact_pack?.entity_id!==old.entity_id)throw Error('Refreshed fact pack does not match the intended entity.');
    searchResult=freshSearch;pack=fresh.fact_pack;visualIds=newIds;photoState='ready';
-   ui.topic.value=old.label;ui.auth.checked=true;
-   renderCandidates(freshSearch);
+   ui.mode.value=lookupMode;applyLookupMode();ui.topic.value=lookupMode==='qid'?old.entity_id:old.label;ui.auth.checked=true;
+   renderCandidates(freshSearch,lookupMode==='qid');
    for(const radio of ui.candidates.querySelectorAll('input'))radio.checked=radio.value===matches[0].id;
    renderFacts(pack);ui.photos.checked=true;
    ui.photosLabel.textContent='Use '+newIds.length+' imported licensed photo(s) with the reviewed fact pack.';
@@ -189,7 +202,7 @@ export function topicResearchBusy(){return busy}
 export function syncTopicResearch(){
  if(!ui)return;
  const next=currentKey();
- if(next!==key){key=next;resetResults();ui.auth.checked=false;ui.topic.value='';ui.photosLabel.textContent='Find licensed Wikimedia Commons photos of this selected public entity before generating. The label is sent to public image search; after import, the same entity is rechecked.';$('factAutoNarrate').checked=false;status('Enter a public topic and approve the lookup.');}
+ if(next!==key){key=next;resetResults();ui.auth.checked=false;ui.mode.value='name';applyLookupMode();ui.topic.value='';ui.photosLabel.textContent='Find licensed Wikimedia Commons photos of this selected public entity before generating. The label is sent to public image search; after import, the same entity is rechecked.';$('factAutoNarrate').checked=false;status('Enter a public topic and approve the lookup.');}
  ui.open.hidden=!active();renderButtons();
 }
 export function initTopicResearch(options){
@@ -198,11 +211,12 @@ export function initTopicResearch(options){
  const button=node('button','◎ Research public topic','small-btn');button.id='topicResearchButton';button.type='button';design.parentElement.after(button);
  const dialog=node('dialog');dialog.id='topicResearchDialog';
  // Static markup only. No remote scripts, images, links or arbitrary URLs.
- dialog.innerHTML='<h2>Research · Fact Explainer</h2><p class="muted">Turn an exact public entity into a factual explainer using bounded Wikidata structured statements. No project files, filenames, private text, or media are uploaded. Only the public topic is sent; no external AI is needed.</p><label for="topicResearchQuery">Public entity or subject</label><input id="topicResearchQuery" maxlength="160" placeholder="e.g. Saturn, Eiffel Tower, Kerala"><label class="topic-check"><input id="topicResearchAuthorize" type="checkbox"> I authorize searching this public topic on Wikidata. Do not enter private information.</label><button type="button" id="topicResearchSearch" class="primary">Search public facts</button><div id="topicResearchStatus" role="status"></div><div id="topicResearchCandidates"></div><button type="button" id="topicResearchResolve" disabled>Use selected entity</button><section id="topicResearchFacts" aria-label="Source facts"></section><label id="topicResearchReviewRow" class="topic-check" hidden><input id="topicResearchReview" type="checkbox"> I reviewed this exact entity and source values. Use this fact pack to generate the edit (replaces current timeline; Undo available).</label><label id="topicResearchPhotosRow" class="topic-check" hidden><input id="topicResearchPhotos" type="checkbox"><span id="topicResearchPhotosLabel">Find licensed Wikimedia Commons photos of this selected public entity before generating. The label is sent to public image search; after import, the same entity is rechecked.</span></label><label class="topic-check"><input id="factAutoNarrate" type="checkbox" disabled> Automatically narrate the generated scenes with configured local Piper (optional).</label><div class="dialog-actions"><button type="button" id="topicResearchClose">Close</button><button type="button" id="topicResearchGenerate" class="primary" disabled>Generate explainer</button></div>';
+ dialog.innerHTML='<h2>Research · Fact Explainer</h2><p class="muted">Turn an exact public entity into a factual explainer using bounded Wikidata structured statements. No project files, filenames, private text, or media are uploaded. Only the public topic is sent; no external AI is needed.</p><label for="topicResearchMode">Lookup method</label><select id="topicResearchMode"><option value="name">Public entity name</option><option value="qid">Exact Wikidata QID</option></select><label for="topicResearchQuery">Public entity, subject or exact QID</label><input id="topicResearchQuery" maxlength="160" placeholder="e.g. Saturn, Eiffel Tower, Kerala"><label class="topic-check"><input id="topicResearchAuthorize" type="checkbox"> I authorize looking up this public topic or exact QID on Wikidata. Do not enter private information.</label><button type="button" id="topicResearchSearch" class="primary">Search public facts</button><div id="topicResearchStatus" role="status"></div><div id="topicResearchCandidates"></div><button type="button" id="topicResearchResolve" disabled>Use selected entity</button><section id="topicResearchFacts" aria-label="Source facts"></section><label id="topicResearchReviewRow" class="topic-check" hidden><input id="topicResearchReview" type="checkbox"> I reviewed this exact entity and source values. Use this fact pack to generate the edit (replaces current timeline; Undo available).</label><label id="topicResearchPhotosRow" class="topic-check" hidden><input id="topicResearchPhotos" type="checkbox"><span id="topicResearchPhotosLabel">Find licensed Wikimedia Commons photos of this selected public entity before generating. The label is sent to public image search; after import, the same entity is rechecked.</span></label><label class="topic-check"><input id="factAutoNarrate" type="checkbox" disabled> Automatically narrate the generated scenes with configured local Piper (optional).</label><div class="dialog-actions"><button type="button" id="topicResearchClose">Close</button><button type="button" id="topicResearchGenerate" class="primary" disabled>Generate explainer</button></div>';
  document.body.append(dialog);
- ui={open:button,dialog,topic:$('topicResearchQuery'),auth:$('topicResearchAuthorize'),search:$('topicResearchSearch'),status:$('topicResearchStatus'),candidates:$('topicResearchCandidates'),resolve:$('topicResearchResolve'),facts:$('topicResearchFacts'),review:$('topicResearchReview'),reviewRow:$('topicResearchReviewRow'),photos:$('topicResearchPhotos'),photosRow:$('topicResearchPhotosRow'),photosLabel:$('topicResearchPhotosLabel'),close:$('topicResearchClose'),generate:$('topicResearchGenerate')};
+ ui={open:button,dialog,topic:$('topicResearchQuery'),mode:$('topicResearchMode'),auth:$('topicResearchAuthorize'),search:$('topicResearchSearch'),status:$('topicResearchStatus'),candidates:$('topicResearchCandidates'),resolve:$('topicResearchResolve'),facts:$('topicResearchFacts'),review:$('topicResearchReview'),reviewRow:$('topicResearchReviewRow'),photos:$('topicResearchPhotos'),photosRow:$('topicResearchPhotosRow'),photosLabel:$('topicResearchPhotosLabel'),close:$('topicResearchClose'),generate:$('topicResearchGenerate')};
  ui.open.onclick=open;ui.close.onclick=()=>dialog.close();dialog.addEventListener('cancel',e=>{if(busy)e.preventDefault()});
- ui.topic.oninput=()=>{resetResults();ui.auth.checked=false;status('Approve this public topic before searching.');renderButtons()};
+ ui.topic.oninput=()=>{resetResults();ui.auth.checked=false;status(inputStatus());renderButtons()};
+ ui.mode.onchange=()=>{resetResults();ui.auth.checked=false;ui.topic.value='';applyLookupMode();status(inputStatus());renderButtons()};
  ui.auth.onchange=renderButtons;ui.search.onclick=()=>void lookup();ui.resolve.onclick=()=>void resolve();
  ui.topic.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();void lookup()}};
  ui.review.onchange=()=>{reviewed=ui.review.checked;renderButtons()};
