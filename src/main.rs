@@ -1639,14 +1639,26 @@ fn birthday_title(start:u32,frames:u32,text:&str,fps:u32,closing:bool,landscape:
 /// The overlap is outside the selected core intervals and never increases
 /// output duration. The two native video layers play distinct moving source
 /// times, so no held still frame or substitute footage is required.
+fn hard_cut_requested(brief:&str)->bool {
+    let words=brief.split(|c:char|!c.is_alphanumeric()).filter(|w|!w.is_empty())
+        .map(str::to_lowercase).collect::<Vec<_>>();
+    let joined=format!(" {} ",words.join(" "));
+    ["uncut","no cuts","full length","entire video","hard cut","hard cuts","straight cut","straight cuts",
+        "no transition","no transitions","without transitions","no dissolve","no dissolves","no crossfade","no crossfades",
+        "without crossfade","no cross fade","no cross fades"].iter().any(|p|joined.contains(&format!(" {p} ")))
+}
+// Retain the previous Reference Edit substring opt-out (e.g. "hard
+// cutting") in addition to Highlights' exact explicit phrases.
+fn reference_hard_cut_requested(brief:&str)->bool{
+    let lower=brief.to_lowercase();
+    hard_cut_requested(brief)||lower.contains("hard cut")||lower.contains("no transition")||lower.contains("no dissolve")
+}
 fn highlight_dissolve_handles(plan: &footage::FootagePlan, brief: &str, fps:u32) -> Vec<u32> {
     let words=brief.split(|c:char|!c.is_alphanumeric()).filter(|w|!w.is_empty())
         .map(str::to_lowercase).collect::<Vec<_>>();
     let joined=format!(" {} ",words.join(" "));
     let phrase=|p:&str|joined.contains(&format!(" {p} "));
-    let disabled=["uncut","no cuts","full length","entire video","hard cut","hard cuts","straight cut","straight cuts",
-        "no transition","no transitions","without transitions","no dissolve","no dissolves","no crossfade","no crossfades",
-        "without crossfade","no cross fade","no cross fades"].iter().any(|p|phrase(p));
+    let disabled=hard_cut_requested(brief);
     let slow=["birthday","memory","memories","smooth","smoother","soft","gentle","nostalgic","wedding"].iter().any(|p|phrase(p));
     let fast=["fast","dynamic","sport","sports","high energy","energetic","action"].iter().any(|p|phrase(p));
     let target=if disabled{0}else{((if slow{0.42}else if fast{0.24}else{0.32})*fps as f64).round()as u32};
@@ -1667,6 +1679,12 @@ fn compose_highlight(
     plan: &footage::FootagePlan,
     source_audio: Option<&Asset>,
 ) -> Result<Project, String> {
+    compose_highlight_with_handles(snapshot,g,asset,plan,source_audio,None)
+}
+fn compose_highlight_with_handles(
+    snapshot:&Project,g:&Generate,asset:&Asset,plan:&footage::FootagePlan,
+    source_audio:Option<&Asset>,selected_handles:Option<&[u32]>
+)->Result<Project,String>{
     let fps = snapshot.fps as f64;
     let duration = plan.duration_frames as f64 / fps;
     let requested_frames = (g.duration * fps).round() as u32;
@@ -1687,7 +1705,15 @@ fn compose_highlight(
     let mut start_frames: u32 = 0;
     let mut previous_source_end: u32 = 0;
     let mut starts = Vec::with_capacity(plan.shots.len());
-    let handles=highlight_dissolve_handles(plan,&g.brief,snapshot.fps);
+    let eligible=highlight_dissolve_handles(plan,&g.brief,snapshot.fps);
+    // A reviewed mixture may only *remove* otherwise valid native handle
+    // overlaps, never extend beyond the same source/shot safety bounds.
+    let handles=if let Some(selected)=selected_handles{
+        if selected.len()!=eligible.len()||selected.iter().zip(&eligible).any(|(h,cap)|*h!=0&&h!=cap){
+            return Err("Invalid selected native dissolve handles".into());
+        }
+        selected.to_vec()
+    }else{eligible};
     for (index,shot) in plan.shots.iter().enumerate() {
         if shot.frames == 0 || !shot.score.is_finite() || shot.source_in_frames < previous_source_end {
             return Err("Footage analysis returned empty or out-of-order source cuts".into());
@@ -1800,12 +1826,17 @@ fn compose_reference(
     let mut timing_request:Generate=serde_json::from_value(json!({
         "brief":transition_brief(profile),"duration":g.duration,"provider":"local"
     })).map_err(|_|"Reference timing request invalid")?;
-    // An explicit user hard-cut preference takes precedence.
-    let user=g.brief.to_lowercase();
-    if user.contains("hard cut")||user.contains("no transition")||user.contains("no dissolve"){
-        timing_request.brief="hard cuts".into();
-    }
-    let mut next=compose_highlight(snapshot,&timing_request,raw,&source_plan,source_audio)?;
+    // An explicit user hard-cut preference always takes precedence. A
+    // strong mixed aggregate selects a native handle quota, not a copy of
+    // the reference's sequence. Existing single-family/fallbacks remain.
+    let selected=if reference_hard_cut_requested(&g.brief){
+        timing_request.brief="hard cuts".into();None
+    }else if let Some(fraction)=reference_edit::mixed_gradual_fraction(profile){
+        timing_request.brief=if profile.cadence.median_shot_seconds<1.7{"dynamic"}else{"smooth transitions"}.into();
+        let eligible=highlight_dissolve_handles(&source_plan,&timing_request.brief,snapshot.fps);
+        Some(reference_edit::mixed_handles(&eligible,fraction))
+    }else{None};
+    let mut next=compose_highlight_with_handles(snapshot,&timing_request,raw,&source_plan,source_audio,selected.as_deref())?;
     // The Highlights helper authors neutral title overlays; reference mode
     // must not copy a caption or add baseline template text. Keep raw only.
     next.clips.retain(|c|c.track!="Graphics");
@@ -1841,6 +1872,14 @@ fn compose_reference(
     next.validate()?;
     Ok(next)
 }
+fn reference_rhythm_strength(profile:&reference_style::ReferenceStyle,brief:&str,preserve:bool)->f64{
+    let hard=reference_hard_cut_requested(brief)||reference_edit::transition_brief(profile)=="hard cuts";
+    // Mixed evidence never enters the hard-only rhythm branch, even if
+    // cadence fallback looks fast or the user overrides transitions.
+    if preserve&&hard&&reference_edit::mixed_gradual_fraction(profile).is_none(){
+        profile.rhythm_strength().unwrap_or(0.)
+    }else{0.}
+}
 async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Result<(),String>{
     let snapshot=a.inner.lock().await.p.clone();let fps=snapshot.fps;
     job_event(a,"Assets","editing","Measuring local reference cadence, color, motion and broad audio-energy rhythm; no reference media copied").await;
@@ -1858,10 +1897,7 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     let want=if source_frames>=fps*7{maximum.min(source_frames.saturating_mul(3).saturating_div(4).max(fps*5))}else{maximum};
     // A reference-associated energy rhythm is actionable only on actual
     // retained raw audio at native hard cuts, never reference media.
-    let user=g.brief.to_lowercase();
-    let explicitly_hard=user.contains("hard cut")||user.contains("no transition")||user.contains("no dissolve");
-    let hard=explicitly_hard||reference_edit::transition_brief(&profile)=="hard cuts";
-    let rhythm_strength=if g.preserve_original_audio&&hard{profile.rhythm_strength().unwrap_or(0.)}else{0.};
+    let rhythm_strength=reference_rhythm_strength(&profile,&g.brief,g.preserve_original_audio);
     let (plan,report,rhythm)=footage::analyze_with_style_and_rhythm(&a.root,&raw,fps,want,&g.brief,&a.cancel,
         target,profile.cadence.confidence,profile.cadence.duration_fractions,rhythm_strength).await?;
     if rhythm.considered {job_event(a,"Sound","planning",&format!("Raw audio onset proximity: {} to {} of {} incoming cuts; {}. No reference sound copied.",rhythm.baseline_matches,rhythm.selected_matches,rhythm.cuts,if rhythm.applied{"bounded adjustment adopted"}else{"canonical cadence retained"})).await;}
@@ -1901,6 +1937,14 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
         event(&mut i,"Captions","done","No invented or copied speech captions",None);
         let adj=reference_edit::grade(&profile);
         event(&mut i,"Colour","done",&format!("Bounded relative look: brightness {:.2}, contrast {:.2}, saturation {:.2}; contained full raw frame",adj.brightness,adj.contrast,adj.saturation),None);
+        if let Some(fraction)=reference_edit::mixed_gradual_fraction(&profile){
+            if !reference_hard_cut_requested(&g.brief){
+                let boundaries=plan.shots.len().saturating_sub(1);
+                let target=(fraction*boundaries as f64).round()as usize;
+                let actual=i.p.clips.iter().filter(|c|c.track=="Media"&&c.keyframes.iter().any(|k|k.property==keyframes::Property::Opacity)).count();
+                event(&mut i,"Motion","done",&format!("Mixed reference evidence: native moving dissolves {actual}/{boundaries} (target {target}; limited by safe raw handles). Other boundaries stay hard cuts."),None);
+            }
+        }
         event(&mut i,"Motion","done","Native direct cuts, moving-frame handles and bounded motion adaptation follow broad style, not reference cut sequence",None);
         if g.reference_soft_backdrop {event(&mut i,"Colour","done","User-enabled soft raw-frame backdrop fills aspect-ratio bars where present; full foreground stays contained",None);}
         event(&mut i,"Sound","done",if original.is_some(){"Raw original audio follows selected source intervals"}else{"No reference sound or music copied; output silent"},None);
@@ -2082,6 +2126,102 @@ mod footage_workflow_tests {
         cuts.sort_by(|a,b|a.start.total_cmp(&b.start));
         assert!((cuts[1].start-cuts[0].start-cuts[0].duration).abs()<1e-6);
 
+    }
+    fn mixed_profile()->reference_style::ReferenceStyle{
+        use reference_style::{ReferenceStyle,Cadence,Look,TransitionCharacter};
+        ReferenceStyle{duration_seconds:5.,display_aspect:16./9.,landscape:true,sampling_fps:8.,sample_count:40,
+            cadence:Cadence{cut_candidates:4,median_shot_seconds:1.,p25_shot_seconds:1.,p75_shot_seconds:1.,
+                shots_per_minute:60.,duration_fractions:[0.,1.,0.,0.],confidence:0.75},
+            transitions:Some(TransitionCharacter{abrupt_candidates:2,fade_dip_candidates:0,dissolve_candidates:2,
+                fractions:[0.5,0.,0.5],confidence:0.75}),
+            look:Look{brightness:0.4,contrast:0.2,saturation:0.3,global_motion:0.,motion_samples:9},
+            raw_look:Some(Look{brightness:0.4,contrast:0.2,saturation:0.3,global_motion:0.,motion_samples:9}),
+            raw_look_sample_count:12,raw_look_sampled_seconds:Some(12.),audio:None,rhythm:None}
+    }
+    #[test]
+    fn mixed_transition_evidence_quota_and_rhythm_gate(){
+        use reference_edit::{mixed_gradual_fraction,mixed_handles};
+        let profile=mixed_profile();profile.validate_profile().unwrap();
+        assert_eq!(mixed_gradual_fraction(&profile),Some(0.5));
+        assert_eq!(reference_edit::transition_brief(&profile),"hard cuts","fast cadence normally hard when no mix");
+        assert_eq!(reference_rhythm_strength(&profile,"hard cuts",true),0.);
+        let mut low=profile.clone();low.transitions.as_mut().unwrap().confidence=0.59;assert_eq!(mixed_gradual_fraction(&low),None);
+        let mut missing=profile.clone();missing.transitions=None;assert_eq!(mixed_gradual_fraction(&missing),None);
+        let mut edges=profile.clone();edges.transitions.as_mut().unwrap().fade_dip_candidates=2;edges.transitions.as_mut().unwrap().dissolve_candidates=0;
+        edges.transitions.as_mut().unwrap().fractions=[0.5,0.5,0.];edges.cadence.cut_candidates=2;
+        assert_eq!(mixed_gradual_fraction(&edges),None,"two edge fades aren't interior cadence evidence");
+        let mut minority=profile.clone();let t=minority.transitions.as_mut().unwrap();
+        t.abrupt_candidates=3;t.dissolve_candidates=1;t.fractions=[0.75,0.,0.25];
+        assert_eq!(mixed_gradual_fraction(&minority),None,"a single uncertain gradual candidate is insufficient");
+        let mut abrupt=profile.clone();let t=abrupt.transitions.as_mut().unwrap();
+        t.abrupt_candidates=4;t.dissolve_candidates=0;t.fractions=[1.,0.,0.];
+        abrupt.audio=Some(reference_style::AudioStyle{onset_events:6,onsets_per_second:1.2,median_interval_seconds:Some(0.8),regularity:0.8});
+        abrupt.rhythm=Some(reference_style::RhythmCoupling{cut_count:4,matched_cuts:4,chance_fraction:0.2,confidence:0.8});
+        abrupt.validate_profile().unwrap();assert_eq!(reference_rhythm_strength(&abrupt,"reference style",true),0.8);
+        assert_eq!(reference_rhythm_strength(&abrupt,"reference style",false),0.);
+        assert_eq!(mixed_gradual_fraction(&abrupt),None);
+        let eligible=[0,7,7,7,7,7];
+        let expected=mixed_handles(&eligible,0.5);
+        assert_eq!(expected,vec![0,7,0,7,0,7]);assert_eq!(mixed_handles(&eligible,0.5),expected);
+        assert_eq!(mixed_handles(&[0,0,4,0,0,0],0.5),vec![0,0,4,0,0,0]);
+        assert_eq!(mixed_handles(&[0,7,7],0.),vec![0,0,0]);assert_eq!(mixed_handles(&[0,7,7],1.),vec![0,7,7]);
+        assert_eq!(mixed_handles(&[0,7,7],f64::NAN),vec![0,0,0]);
+    }
+    #[test]
+    fn mixed_transition_native_handles_preserve_all_raw_cores_and_audio(){
+        use footage::{FootagePlan,Shot};use keyframes::Property;
+        let reference=asset(&"a".repeat(32),"video");let raw=asset(&"b".repeat(32),"video");let original=asset(&"c".repeat(32),"audio");
+        let mut snapshot=Project::default();snapshot.assets.extend([reference.clone(),raw.clone()]);
+        let profile=mixed_profile();let mut g=request("Original reference style");g.duration=9.;
+        g.local_design=typography::LocalDesign::ReferenceEdit;
+        let mut plan=FootagePlan{shots:(0..6).map(|i|Shot{source_in_frames:i*60,frames:45,score:0.8}).collect(),
+            source_frames:360,sample_count:30,has_audio:true,duration_frames:270,landscape:true,display_aspect:16./9.};
+        let check=|p:&Project,plan:&FootagePlan,handles:&[u32],audio:bool|{
+            assert_eq!(p.duration,plan.duration_frames as f64/30.);
+            assert_eq!((p.width,p.height),(1920,1080));
+            assert!(p.clips.iter().all(|c|c.asset_id!=reference.id&&c.track!="Graphics"&&c.track!="Captions"));
+            assert_eq!(p.reference_edit.as_ref().unwrap().profile,profile);
+            let scenes=p.clips.iter().filter(|c|c.track=="Scenes").collect::<Vec<_>>();
+            let media=p.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
+            let voices=p.clips.iter().filter(|c|c.track=="Voice").collect::<Vec<_>>();
+            assert_eq!(scenes.len(),plan.shots.len());assert_eq!(media.len(),scenes.len());
+            assert_eq!(voices.len(),if audio{scenes.len()}else{0});
+            let frame=|t:f64|(t*30.).round()as u32;let mut total=0;
+            for (i,shot) in plan.shots.iter().enumerate(){
+                let c=media[i];let scene=scenes[i];let h=handles[i];let out=handles.get(i+1).copied().unwrap_or(0);
+                assert_eq!(frame(scene.start),total);assert_eq!(frame(scene.duration),shot.frames);total+=shot.frames;
+                assert_eq!(frame(c.start)+h,frame(scene.start));assert_eq!(frame(c.duration),shot.frames+h);
+                assert_eq!(frame(c.source_in)+h,shot.source_in_frames);assert_eq!(frame(c.start+c.duration),total);
+                assert_eq!(c.asset_id,raw.id);assert_eq!(c.effects.fit,"contain");assert_eq!(c.motion,"none");
+                if i>0{assert!(frame(media[i-1].source_in+media[i-1].duration)<=frame(c.source_in));}
+                let opacity=|f|keyframes::sample(&c.keyframes,Property::Opacity,1.,f);
+                if h>0{
+                    assert_eq!(opacity(0.),0.);assert!((opacity(h as f64/2.)-0.5).abs()<1e-6);assert_eq!(opacity(h as f64),1.);
+                    assert_eq!(c.keyframes.iter().filter(|k|k.property==Property::Opacity).count(),2);
+                }else{assert!(c.keyframes.iter().all(|k|k.property!=Property::Opacity));}
+                if audio{
+                    let v=voices[i];assert_eq!((v.start,v.duration,v.source_in),(c.start,c.duration,c.source_in));assert_eq!(v.asset_id,original.id);
+                    if h>0{assert_eq!(frame(v.fade_in),h);}else{assert!(v.fade_in<1./30.);}
+                    if out>0{assert_eq!(frame(v.fade_out),out);}else{assert!(v.fade_out<1./30.);}
+                }
+            }
+            assert_eq!(total,plan.duration_frames);p.validate().unwrap();
+        };
+        let mix=compose_reference(&snapshot,&g,&raw,&reference,&plan,&profile,Some(&original)).unwrap();
+        check(&mix,&plan,&[0,7,0,7,0,7],true);
+        let saved:Project=serde_json::from_str(&serde_json::to_string(&mix).unwrap()).unwrap();assert_eq!(saved,mix);
+        let mut hard=request("Original reference style");hard.duration=9.;hard.local_design=typography::LocalDesign::ReferenceEdit;
+        for brief in ["hard cuts","hard cutting","without transitions","no crossfade","straight cuts"]{
+            hard.brief=brief.into();let no=compose_reference(&snapshot,&hard,&raw,&reference,&plan,&profile,Some(&original)).unwrap();
+            check(&no,&plan,&[0;6],true);
+        }
+        // Exactly one genuine raw handle despite target three; don't invent footage.
+        for (shot,start) in plan.shots.iter_mut().zip([0,45,105,150,195,240]){shot.source_in_frames=start;}
+        let limited=compose_reference(&snapshot,&g,&raw,&reference,&plan,&profile,Some(&original)).unwrap();
+        check(&limited,&plan,&[0,0,7,0,0,0],true);
+        let mute=compose_reference(&snapshot,&g,&raw,&reference,&plan,&profile,None).unwrap();check(&mute,&plan,&[0,0,7,0,0,0],false);
+        let timing=request("dynamic");
+        assert!(compose_highlight_with_handles(&snapshot,&timing,&raw,&plan,None,Some(&[0,7,7,0,0,0])).is_err());
     }
     #[test]
     fn existing_video_is_selected_only_when_intent_or_scope_is_explicit() {
