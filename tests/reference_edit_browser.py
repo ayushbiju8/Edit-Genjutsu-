@@ -91,7 +91,10 @@ def wait_job(page,before):
     return s["project"],events
 def verify_profile(profile,fast):
     required={"duration_seconds","display_aspect","landscape","sampling_fps","sample_count","cadence","look","raw_look","raw_look_sample_count","raw_look_sampled_seconds","audio"}
-    assert set(profile) in (required,required|{"transitions"}),profile
+    assert required<=set(profile)<=required|{"transitions","rhythm"},profile
+    if "rhythm" in profile:
+        rhythm=profile["rhythm"];assert set(rhythm)=={"cut_count","matched_cuts","chance_fraction","confidence"}
+        assert rhythm["cut_count"]>=4 and rhythm["matched_cuts"]<=rhythm["cut_count"] and rhythm["confidence"]>=.35
     if (t:=profile.get("transitions")) is not None:
         assert set(t)=={"abrupt_candidates","fade_dip_candidates","dissolve_candidates","fractions","confidence"},t
         counts=[t[k] for k in ("abrupt_candidates","fade_dip_candidates","dissolve_candidates")]
