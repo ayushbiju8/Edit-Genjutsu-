@@ -346,6 +346,63 @@ pub fn verify_shot(o:&Observations,target:f64,source_in:f64,duration:f64,fps:u32
     }
     best
 }
+/// A bounded intermediate foreground plate selected only from a complete
+/// sampled Person trajectory and positive observed equipment geometry.
+/// No assertion is made about an unseen companion or between-frame motion.
+#[derive(Clone,Debug,PartialEq)]
+pub struct IntermediateCrop{pub aspect:f64,pub source_aspect:f64,pub source_in_frames:u32,pub frames:u32,pub fps:u32,pub verified:VerifiedShot,pub on_screen_height:f64,pub contain_height:f64,pub observed_pairs:usize}
+pub fn verify_intermediate(o:&Observations,source_in:f64,duration:f64,fps:u32)->Option<IntermediateCrop>{
+    let source=o.aspect();let target=9./16.;
+    if o.primary!=Some(crate::detection::SubjectClass::Person)||!source.is_finite()||source<1.05||!source_in.is_finite()||source_in<0.||!duration.is_finite()||duration<0.5||!matches!(fps,24|25|30|60){return None}
+    let start=(source_in*fps as f64).round();let len=(duration*fps as f64).round();
+    if ((source_in*fps as f64)-start).abs()>1e-6||((duration*fps as f64)-len).abs()>1e-6||start>u32::MAX as f64||len>u32::MAX as f64{return None}
+    let last=(len as u32).checked_sub(1)?;
+    if verify_shot(o,target,source_in,duration,fps,true).is_some_and(|v|v.total>=4&&v.tracked==v.total&&v.visible==v.total&&v.minimum>=0.90&&v.companion_visible==v.total&&v.samples.len()==v.total){return None}
+    let frames=o.frames.iter().filter(|f|f.time>=source_in-1e-6&&f.time<source_in+duration).cloned().collect::<Vec<_>>();let total=frames.len();
+    if !(4..=128).contains(&total)||frames[0].time-source_in>0.35||source_in+duration-frames[total-1].time>0.40||frames.windows(2).any(|w|w[1].time<=w[0].time||w[1].time-w[0].time>0.50){return None}
+    let local=Observations{model:o.model.clone(),sample_count:total as u32,display_width:o.display_width,display_height:o.display_height,frames,primary:o.primary};
+    if median_interval(&local)>0.50{return None}
+    let frame_at=|t:f64|(((t-source_in).max(0.)*fps as f64).round()as u32).min(last);
+    let med=|mut a:Vec<f64>|{a.sort_by(f64::total_cmp);a[a.len()/2]};
+    let mut eligible=Vec::new();
+    for track in associate_tracks(&local,1.,true){
+        let s=&track.samples;if s.len()!=total||s.iter().zip(&local.frames).any(|(v,f)|(v.time-f.time).abs()>1e-6){continue}
+        let pairs=s.iter().filter(|v|v.companion.is_some()).count();if pairs<3{continue}
+        let mut run=0usize;let mut longest=0usize;let mut prev:Option<(f64,Box2)>=None;
+        for v in s{if let Some((b,confidence))=v.companion{
+            if !confidence.is_finite()||confidence<=0.{run=0;prev=None;continue}
+            let coherent=prev.is_some_and(|(t,p)|{let dt=v.time-t;let(dx,dy)=(b.center().0-p.center().0,b.center().1-p.center().1);dt>0.&&dt<=0.50&&dx.hypot(dy)<=0.10+0.35*dt&&(0.25..=4.).contains(&(b.h()/p.h().max(1e-9)))&&(0.25..=4.).contains(&(b.w()/p.w().max(1e-9)))});
+            run=if coherent{run+1}else{1};longest=longest.max(run);prev=Some((v.time,b));
+        }else{run=0;prev=None;}}
+        if longest<3{continue}
+        let score=s.iter().map(|v|v.score).sum::<f64>()/total as f64;
+        eligible.push((track,pairs,score));
+    }
+    eligible.sort_by(|a,b|b.1.cmp(&a.1).then_with(||b.2.total_cmp(&a.2)));
+    if eligible.len()>1&&eligible[0].1<eligible[1].1+2&&eligible[0].2<eligible[1].2+0.12{return None}
+    let (track,pairs,score)=eligible.into_iter().next()?;let s=&track.samples;
+    let contain_height=med(s.iter().map(|v|v.rect.h()*(target/source).min(1.)).collect());
+    let aim=s.iter().map(|v|if let Some((b,_))=v.companion{Box2{l:v.rect.l.min(b.l),t:v.rect.t.min(b.t),r:v.rect.r.max(b.r),b:v.rect.b.max(b.b)}}else{v.rect}).collect::<Vec<_>>();
+    for aspect in [0.8,1.0]{
+        let assess=|crop:VerifiedCrop|->Option<IntermediateCrop>{
+            let mut heights=Vec::with_capacity(total);let mut minimum=1_f64;
+            for v in s{let(x,y)=match &crop{VerifiedCrop::Static{x,y}=>(*x,*y),VerifiedCrop::Dynamic{points}=>at_frame(points,frame_at(v.time))?};let r=aperture(source,aspect,x,y);
+                let coverage=v.rect.visible_in(r);if coverage+1e-9<0.95||v.companion.is_some_and(|(b,_)|b.visible_in(r)+1e-9<0.90){return None}
+                minimum=minimum.min(coverage).min(1.);heights.push(((v.rect.b.min(r.b)-v.rect.t.max(r.t)).max(0.)/r.h().max(1e-9)).clamp(0.,1.));
+            }
+            let height=med(heights.clone());let screen=height*(target/aspect).min(1.);
+            if screen<contain_height*1.25||screen-contain_height<0.025||screen<0.08{return None}
+            let third=(total/3).max(1);let probe_times=[0.15,0.50,0.85].map(|q|s[((total-1)as f64*q).round()as usize].time);
+            let verified=VerifiedShot{crop,total,tracked:total,visible:total,minimum,mean_score:score,companion_visible:pairs,median_height:height,opening_height:med(heights[..third].to_vec()),closing_height:med(heights[total-third..].to_vec()),probe_times,samples:s.to_vec(),active_picture:None};
+            Some(IntermediateCrop{aspect,source_aspect:source,source_in_frames:start as u32,frames:len as u32,fps,verified,on_screen_height:screen,contain_height,observed_pairs:pairs})
+        };
+        for (x,y) in [(0.5,0.5),(med(aim.iter().map(|r|r.center().0).collect()),med(aim.iter().map(|r|r.center().1).collect()))]{if let Some(v)=assess(VerifiedCrop::Static{x,y}){return Some(v)}}
+        let mut points=Vec::<(u32,f64,f64)>::new();let mut prior=aim[0].center();let mut valid=true;
+        for(i,(v,b))in s.iter().zip(&aim).enumerate(){let Some(c)=center_for_box(*b,source,aspect,prior)else{valid=false;break;};if i>0&&(c.0-prior.0).hypot(c.1-prior.1)>0.42*(v.time-s[i-1].time)+0.025{valid=false;break;}let f=frame_at(v.time);if points.last().is_none_or(|p|p.0!=f){points.push((f,c.0,c.1));}prior=c;}
+        if valid&&(2..=38).contains(&points.len()){let first=points[0];let tail=*points.last()?;if first.0>0{points.insert(0,(0,first.1,first.2));}if tail.0<last{points.push((last,tail.1,tail.2));}if let Some(v)=assess(VerifiedCrop::Dynamic{points}){return Some(v)}}
+    }
+    None
+}
 /// Real source-relative positions for an individual chosen original clip.
 /// Tracks must have at least two confident observations inside the clip;
 /// no chasing missing regions or ambiguous large jumps.
@@ -407,6 +464,29 @@ pub fn crop_path(o:&Observations,target:f64,source_in:f64,duration:f64,fps:u32)-
  }
  fn dense_fixture(xs:&[Option<f64>])->Observations{
    Observations{model:"test".into(),sample_count:xs.len()as u32,display_width:1920,display_height:1080,primary:Some(crate::detection::SubjectClass::Person),frames:xs.iter().enumerate().map(|(i,x)|FrameObservation{time:i as f64*0.2,boxes:x.map_or_else(Vec::new,|x|vec![ObservationBox{class_id:0,label:"person".into(),score:0.8,x1:x-0.04,y1:0.30,x2:x+0.04,y2:0.55}])}).collect()}
+ }
+ fn panel_bike(width:f64,paired:&[usize])->Observations{
+    let mut o=dense_fixture(&[Some(0.5);10]);
+    for(i,f)in o.frames.iter_mut().enumerate(){f.boxes[0].x1=0.43;f.boxes[0].x2=0.57;f.boxes[0].y1=0.20;f.boxes[0].y2=0.55;
+        if paired.contains(&i){f.boxes.push(ObservationBox{class_id:1,label:"bicycle".into(),score:0.78,x1:0.5-width/2.,x2:0.5+width/2.,y1:0.43,y2:0.68});}
+    }o
+ }
+ #[test]fn verified_intermediate_prefers_four_five_then_square(){
+    let all=(0..10).collect::<Vec<_>>();let o=panel_bike(0.49,&all);
+    let v=verify_intermediate(&o,0.,2.,30).unwrap();assert_eq!(v.aspect,0.8);assert_eq!((v.source_in_frames,v.frames,v.fps),(0,60,30));assert_eq!((v.verified.tracked,v.verified.visible,v.observed_pairs),(10,10,10));assert!(v.verified.minimum>=0.95&&v.on_screen_height>=v.contain_height*1.25);
+    let q=verify_intermediate(&panel_bike(0.56,&all),0.,2.,30).unwrap();assert_eq!(q.aspect,1.);
+    assert!(verify_intermediate(&panel_bike(0.25,&all),0.,2.,30).is_none());
+ }
+ #[test]fn intermediate_requires_complete_person_and_coherent_observed_pairs(){
+    let o=panel_bike(0.49,&[2,3,4]);let v=verify_intermediate(&o,0.,2.,30).unwrap();assert_eq!(v.observed_pairs,3);assert_eq!(v.verified.samples.iter().filter(|s|s.companion.is_some()).count(),3);assert_eq!(v.verified.companion_visible,3);assert_eq!(v.verified.visible,10);
+    assert!(verify_intermediate(&panel_bike(0.49,&[2,4]),0.,2.,30).is_none());assert!(verify_intermediate(&panel_bike(0.49,&[1,4,7]),0.,2.,30).is_none());
+    let mut missing=panel_bike(0.49,&(0..10).collect::<Vec<_>>());missing.frames[4].boxes.retain(|b|b.class_id!=0);assert!(verify_intermediate(&missing,0.,2.,30).is_none());
+    assert!(verify_intermediate(&o,0.01,2.,30).is_none());
+    let mut c=crate::model::Clip::new("Media",0.,2.,"");c.asset_id="a".into();c.motion="none".into();c.effects.fit="contain".into();c.effects.ambient=true;c.effects.brightness=0.95;
+    let before=c.clone();assert!(!crate::scoped_fit::apply_intermediate_panel(&mut c,"b",0,60,30,&v));assert_eq!(c,before);
+    assert!(!crate::scoped_fit::apply_intermediate_panel(&mut c,"a",1,60,30,&v));assert_eq!(c,before);
+    assert!(crate::scoped_fit::apply_intermediate_panel(&mut c,"a",0,60,30,&v));
+    assert_eq!(c.effects.foreground_panel,Some(crate::effects::ForegroundPanel::FourFive));assert_eq!(c.effects.brightness,0.95);assert!(!c.effects.ambient);assert_eq!((c.source_in,c.duration),(0.,2.));
  }
  #[test]fn active_picture_reframes_same_track_and_actual_probe_geometry(){
     let mut o=dense_fixture(&[Some(0.5);10]);o.display_width=960;o.display_height=720;

@@ -110,3 +110,31 @@ test('measured matte uses full-source animated focus and nine-argument source dr
  assert.deepEqual(reconcileCropKeyframes(withZoom,withZoom,asset).map(k=>k.property),['crop_focus_x','crop_focus_y','x']);
  assert.deepEqual(reconcileCropKeyframes(c,{...c,effects:{...c.effects,crop_focus_x:.5}},asset).map(k=>k.property),['crop_focus_y','x']);
 });
+
+test('panel crops use exact portrait aperture and disjoint same-frame matte',async()=>{
+ const {foregroundAperture,cropRectAtTime,drawSource,reconcileCropKeyframes}=await import('../web/effects.mjs');
+ const e={fit:'cover',ambient:false,frame:false,foreground_panel:'four_five',active_picture:{top:.125,bottom:.875},crop_focus_x:.2,crop_focus_y:.3125};
+ const c={track:'Media',asset_id:'a',source_in:0,start:0,duration:1,motion:'none',effects:e,keyframes:[{property:'crop_focus_x',frame:0,value:.2,curve:[0,0,1,1]},{property:'opacity',frame:0,value:1,curve:[0,0,1,1]}]};
+ const d=cropRectAtTime(1920,1080,c,0,30,1080,1920);
+ assert.deepEqual(foregroundAperture(e,720,1280),[720,900]);
+ assert.deepEqual(foregroundAperture({...e,foreground_panel:'square'},720,1280),[720,720]);
+ assert.deepEqual(d,focusedFitRect(1920,810,'cover',1080,1350,.2,.25,1));
+ assert.deepEqual(cropRectAtTime(1920,1080,{...c,effects:{...e,foreground_panel:'square'}},0,30,1080,1920),focusedFitRect(1920,810,'cover',1080,1080,.2,.25,1));
+ assert.throws(()=>cropRectAtTime(1920,1080,c,0,30,1920,1080));
+ assert.throws(()=>foregroundAperture({...e,ambient:true},720,1280));
+ const doc=globalThis.document,scratch=[],draws=[],rects=[],clips=[];
+ const stub={save(){},restore(){},translate(){},scale(){},rotate(){},fillRect(){},drawImage(...a){scratch.push(a)}};
+ globalThis.document={createElement:()=>({getContext:()=>({...stub})})};
+ try{
+  const ctx={...stub,beginPath(){},rect(...a){rects.push(a)},clip(rule){clips.push(rule)},drawImage(...a){draws.push(a)}};
+  const loaded={videoWidth:1920,videoHeight:1080,readyState:2};
+  drawSource(ctx,loaded,c,0,30,{fullBleed:true,canvasW:1080,canvasH:1920},'#fff',1080);
+  assert.deepEqual(rects,[[-540,-960,1080,1920],[-540,-960,1080,1920],[-540,-675,1080,1350],[-540,-675,1080,1350]]);
+  assert.deepEqual(clips,[undefined,'evenodd',undefined]);
+  assert.equal(draws.length,2);assert.deepEqual(draws[0].slice(1),[-540,-960,1080,1920]);
+  assert.deepEqual(draws[1],[loaded,0,135,1920,810,...d]);assert.deepEqual(scratch[0].slice(0,5),[loaded,0,135,1920,810]);
+  assert.throws(()=>drawSource(ctx,loaded,c,0,30,{fullBleed:false,mediaY:960,mediaScale:1},'#fff',1080));
+ } finally{globalThis.document=doc}
+ const next={...c,effects:{fit:'cover',crop_focus_x:.2}};
+ assert.deepEqual(reconcileCropKeyframes(c,next,{id:'a',kind:'video'}).map(k=>k.property),['opacity']);
+});

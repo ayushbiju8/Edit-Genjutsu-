@@ -2851,6 +2851,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
     let mut spans=exact_video_spans.unwrap_or_else(||scene_spans(&plan,total_frames));
     let mut video_source_in=vec![0u32;visuals.len()];
     let mut video_verified_fit=vec![None;visuals.len()];
+    let mut video_intermediate=vec![None;visuals.len()];
     let mut video_closing_pair=vec![None;visuals.len()];
     if video_montage{
         for (k,asset) in visuals.iter().enumerate(){
@@ -2899,7 +2900,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                 footage::ScopedWindow::Original=>{},
                 footage::ScopedWindow::AnalysisUnavailable=>job_event(a,"QA","planning","Optional source window analysis unavailable; retained the validated original start").await,
             }}
-            video_verified_fit[k]=analysed.framing;
+            video_verified_fit[k]=analysed.framing;video_intermediate[k]=analysed.intermediate;
         }
     }
     job_commit(
@@ -3040,6 +3041,9 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
             if applied{
                 let v=&video_verified_fit[k].as_ref().unwrap().0;
                 fit_note=format!("; editable subject-safe portrait crop, {}/{} sampled focal boxes, no anatomy/action claim",v.visible,v.total);
+            }else if video_intermediate[k].as_ref().is_some_and(|p|scoped_fit::apply_intermediate_panel(&mut c,&asset.id,video_source_in[k],spans[k].1,snapshot.fps,p)){
+                let p=video_intermediate[k].as_ref().unwrap();
+                fit_note=format!("; verified intermediate {:?} foreground, observed subject {:.2}x larger than contain, {} actual paired samples",c.effects.foreground_panel,p.on_screen_height/p.contain_height.max(1e-6),p.observed_pairs);
             }else{
                 fit_note.push_str("; smart framing kept the full foreground because a complete sampled crop was not verified");
             }

@@ -430,6 +430,16 @@ impl Project {
                 return Err("Keyframes require a visual clip".into());
             }
             let crop_keys=c.keyframes.iter().any(|k|k.property.is_crop());
+            if let Some(panel)=c.effects.foreground_panel{
+                let ratio=self.width as f64/self.height as f64;
+                let panel_end=c.start+c.duration;
+                let source_scene=self.clips.iter().find(|s|s.track=="Scenes"&&s.start<=c.start+1e-6&&s.start+s.duration>=panel_end-1e-6&&!s.presentation.is_legacy());
+                if c.track!="Media"||c.asset_id.is_empty()||!ratio.is_finite()||(ratio-9./16.).abs()>1e-6||ratio>=panel.aspect()||source_scene.is_none()
+                    ||c.x!=0.||c.y!=0.||c.scale!=1.||c.rotation!=0.||c.motion!="none"
+                    ||c.keyframes.iter().any(|k|matches!(k.property,Property::CropZoom|Property::X|Property::Y|Property::Scale|Property::Rotation)){
+                    return Err("Foreground panel requires portrait full-bleed original Media within one Scene and neutral layer geometry".into())
+                }
+            }
             if c.effects.active_picture.is_some()&&(c.track!="Media"||c.asset_id.is_empty()||c.keyframes.iter().any(|k|k.property==Property::CropZoom)){
                 return Err("Sampled active picture requires actual Media without crop magnification keyframes".into())
             }
@@ -446,7 +456,7 @@ impl Project {
                     .iter()
                     .find(|a| a.id == c.asset_id)
                     .ok_or("Unknown asset")?;
-                if c.effects.active_picture.is_some()&&(a.kind!="video"||a.efhub_capture.is_some()){
+                if (c.effects.active_picture.is_some()||c.effects.foreground_panel.is_some())&&(a.kind!="video"||a.efhub_capture.is_some()){
                     return Err("Sampled active picture requires original video Media".into())
                 }
                 if crop_keys && (!matches!(a.kind.as_str(),"image"|"video")||a.efhub_capture.is_some()) {
@@ -488,6 +498,14 @@ impl Project {
                     .iter_mut()
                     .find(|x| x.id == clip.id)
                     .ok_or("Clip missing")?;
+                if old.effects.foreground_panel.is_some(){
+                    let stale=old.asset_id!=clip.asset_id||old.effects.active_picture!=clip.effects.active_picture||clip.source_in<old.source_in-1e-6||clip.source_in+clip.duration>old.source_in+old.duration+1e-6;
+                    if stale||clip.effects.foreground_panel!=old.effects.foreground_panel{
+                        clip.effects.foreground_panel=None;clip.effects.crop_focus_x=None;clip.effects.crop_focus_y=None;clip.effects.crop_zoom=None;
+                        clip.keyframes.retain(|k|!k.property.is_crop());
+                        if stale{clip.effects.fit="contain".into();clip.effects.ambient=true;clip.effects.frame=false;clip.effects.active_picture=None;}
+                    }
+                }
                 if clip.effects.active_picture.is_some(){
                     if old.effects.active_picture!=clip.effects.active_picture{
                         return Err("Sampled matte evidence cannot be manually invented".into());
@@ -1123,6 +1141,21 @@ mod tests {
         assert_eq!(p.scenes[0].detail, "Fixture A is 35.5%");
         assert_eq!(p.scenes[1].detail, "Fixture B is 75%");
         assert!(p.scenes[0].headline.contains("35.5%"));
+    }
+    #[test]
+    fn panel_geometry_requires_full_bleed_scene_and_stays_within_original_interval(){
+        let id="a".repeat(32);let asset=Asset{id:id.clone(),name:"original.webm".into(),kind:"video".into(),url:format!("/media/{id}.webm"),duration:10.,source:None,voiceover:None,efhub_capture:None};
+        let mut scene=Clip::new("Scenes",0.,3.,"Subject");scene.presentation=ScenePresentation::Clean;
+        let mut clip=Clip::new("Media",0.,2.,"");clip.asset_id=id;clip.source_in=1.;clip.motion="none".into();clip.effects.frame=false;
+        clip.effects.foreground_panel=Some(crate::effects::ForegroundPanel::FourFive);
+        clip.effects.crop_focus_x=Some(0.4);clip.keyframes.push(Keyframe::new(Property::CropFocusX,0,0.4,keyframes::LINEAR));
+        let mut p=Project::default();p.assets.push(asset);p.clips.push(scene.clone());p.clips.push(clip.clone());
+        assert!(p.validate().is_ok());let mut legacy=p.clone();legacy.clips[0].presentation=ScenePresentation::Legacy;assert!(legacy.validate().is_err());
+        let mut wide=p.clone();wide.width=1920;wide.height=1080;assert!(wide.validate().is_err());
+        let mut zoom=p.clone();zoom.clips[1].keyframes.push(Keyframe::new(Property::CropZoom,0,1.,keyframes::LINEAR));assert!(zoom.validate().is_err());
+        let mut extended=clip.clone();extended.duration=2.5;
+        let result=p.apply(Command::Update{clip:extended}).unwrap();let changed=&result.clips[1];assert!(changed.effects.foreground_panel.is_none()&&changed.effects.crop_focus_x.is_none()&&changed.keyframes.is_empty()&&changed.effects.fit=="contain");
+        let trimmed=p.apply(Command::Trim{id:clip.id.clone(),start:0.,end:1.}).unwrap();assert!(trimmed.clips[1].effects.foreground_panel.is_some());
     }
     #[test]
     fn measured_matte_is_inherited_only_within_original_source_interval(){

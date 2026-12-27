@@ -37,6 +37,17 @@ pub fn apply_verified_crop(c:&mut Clip,asset_id:&str,source_in_frames:u32,len:u3
     *c=next;true
 }
 
+pub fn apply_intermediate_panel(c:&mut Clip,asset_id:&str,source_in_frames:u32,len:u32,fps:u32,p:&crate::subject_track::IntermediateCrop)->bool{
+    if p.source_in_frames!=source_in_frames||p.frames!=len||p.fps!=fps||p.source_aspect<1.05||!p.source_aspect.is_finite()
+        ||p.observed_pairs<3||p.observed_pairs!=p.verified.companion_visible||p.verified.samples.iter().filter(|s|s.companion.is_some()).count()!=p.observed_pairs||p.verified.minimum+1e-9<0.95
+        ||!p.on_screen_height.is_finite()||!p.contain_height.is_finite()||p.on_screen_height<p.contain_height*1.25||p.on_screen_height-p.contain_height<0.025||p.on_screen_height<0.08{return false}
+    let panel=match p.aspect{0.8=>crate::effects::ForegroundPanel::FourFive,1.0=>crate::effects::ForegroundPanel::Square,_=>return false};
+    let mut next=c.clone();
+    if !apply_verified_crop(&mut next,asset_id,source_in_frames,len,fps,false,false,Some(&p.verified)){return false}
+    next.effects.foreground_panel=Some(panel);next.effects.frame=false;
+    if next.effects.validate().is_err(){return false}
+    *c=next;true
+}
 #[cfg(test)]mod tests{
  use super::*;
  use crate::{detection::Box2,subject_track::FocalSample};

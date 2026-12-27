@@ -42,6 +42,12 @@ impl ActivePicture{
         Ok(())
     }
 }
+/// Bounded portrait composition geometry. A sharper center foreground
+/// covers only this fixed plate, with soft same-source background outside.
+#[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(rename_all="snake_case")]
+pub enum ForegroundPanel{FourFive,Square}
+impl ForegroundPanel{pub fn aspect(self)->f64{match self{Self::FourFive=>0.8,Self::Square=>1.0}}}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct MediaEffects {
@@ -73,6 +79,8 @@ pub struct MediaEffects {
     pub crop_zoom: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_picture:Option<ActivePicture>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub foreground_panel:Option<ForegroundPanel>,
 }
 fn is_false(v: &bool) -> bool { !*v }
 impl Default for MediaEffects {
@@ -91,6 +99,7 @@ impl Default for MediaEffects {
             crop_focus_y: None,
             crop_zoom: None,
             active_picture:None,
+            foreground_panel:None,
         }
     }
 }
@@ -118,6 +127,9 @@ impl MediaEffects {
             if self.fit != "cover" || !v.is_finite() || !(1.0..=1.18).contains(&v) {
                 return Err("Crop zoom must be within 1.0–1.18 and cover fit".into());
             }
+        }
+        if self.foreground_panel.is_some()&&(self.fit!="cover"||self.frame||self.ambient||self.inset.is_some()||self.crop_zoom.is_some_and(|z|z!=1.)){
+            return Err("Foreground panel requires unframed cover without inset or additional crop magnification".into());
         }
         if let Some(active)=&self.active_picture{
             active.validate()?;

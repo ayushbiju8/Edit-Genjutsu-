@@ -434,6 +434,7 @@ pub struct ScopedAnalysis{
     pub selected_frames:u32,
     pub subject_selection_note:bool,
     pub closing_pair:Option<[ScopedSegment;2]>,
+    pub intermediate:Option<crate::subject_track::IntermediateCrop>,
     pub selection_diagnostics:Vec<String>,
 }
 pub async fn scoped_video_window(root:&Path,asset:&Asset,len:u32,fps:u32,brief:&str,cancel:&AtomicBool)->Result<ScopedWindow,String>{
@@ -460,7 +461,7 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
         let crop_requested=smart_fit&&crate::visual::permits_automatic_fit(brief)
             &&(aspect/(9./16.)).min((9./16.)/aspect)<0.8&&len>=fps/2&&len<=fps*7;
         let choose=!keep_reference_opening(brief)&&source-len>=fps/4;
-        if !choose&&!crop_requested{return Ok(ScopedAnalysis{window:ScopedWindow::Original,framing:None,short_hook:false,framing_note:"not requested",selected_frames:len,subject_selection_note:false,closing_pair:None,selection_diagnostics:vec![]})}
+        if !choose&&!crop_requested{return Ok(ScopedAnalysis{window:ScopedWindow::Original,framing:None,short_hook:false,framing_note:"not requested",selected_frames:len,subject_selection_note:false,closing_pair:None,intermediate:None,selection_diagnostics:vec![]})}
         let pixels=video_samples(&path,duration,cancel).await?;
         let (raw,quality,_)=signal_analysis(&pixels,&[],duration);
         let canonical=path.canonicalize().map_err(|_|"Original sourced footage unavailable")?;
@@ -606,7 +607,7 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
                 }
             }
         }
-        let mut framing=None;let mut short_hook=false;let mut framing_note=if closing_pair.is_some(){"two independent closing intervals selected; each keeps full context unless separately crop-verified"}else if crop_requested{"detected cut intersects selected interval"}else{"outside bounded smart framing eligibility"};
+        let mut framing=None;let mut intermediate=None;let mut short_hook=false;let mut framing_note=if closing_pair.is_some(){"two independent closing intervals selected; each keeps full context unless separately crop-verified"}else if crop_requested{"detected cut intersects selected interval"}else{"outside bounded smart framing eligibility"};
         let hint=|lo,hi|ranked.as_ref().map_or_else(||crate::semantic::scoped_crop_hint(brief,None,lo,hi),|r|r.scoped_hint(brief,lo,hi));
         if closing_pair.is_none()&&crop_requested&&source_window_clear(&cuts,start,selected_frames){
             let lo=start as f64/fps as f64;let hi=(start+selected_frames)as f64/fps as f64;
@@ -622,6 +623,10 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
                                 framing=Some((v,companion.is_some()));framing_note="complete sampled crop verified";
                             }
                         }
+                        if framing.is_none()&&companion.is_some(){
+                            intermediate=crate::subject_track::verify_intermediate(&o,lo,selected_frames as f64/fps as f64,fps);
+                            if intermediate.is_some(){framing_note="verified intermediate foreground plate enlarges the observed subject and preserves observed equipment";}
+                        }
                     }
                 }
             }
@@ -631,7 +636,7 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
         // assets. No content-dependent hard-coded source time: compare the
         // original opener, not a hand-selected edit. Keep the original
         // selected window if that opener cannot be strictly verified.
-        if crop_requested&&choose&&framing.is_none()&&skip==0{
+        if crop_requested&&choose&&framing.is_none()&&intermediate.is_none()&&skip==0{
             if let Some(n)=hook_frames.filter(|n|*n==fps*5/2&&*n+fps<=len&&source_window_clear(&cuts,0,*n)){
                 let end=n as f64/fps as f64;
                 if window_score(&quality,source,0,n)>=0.40{
@@ -649,7 +654,7 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
                 }
             }
         }
-        Ok::<_,String>(ScopedAnalysis{window,framing,short_hook,framing_note,selected_frames,subject_selection_note,closing_pair,selection_diagnostics})
+        Ok::<_,String>(ScopedAnalysis{window,framing,short_hook,framing_note,selected_frames,subject_selection_note,closing_pair,intermediate,selection_diagnostics})
     }.await;
     stopped(cancel)?;
     let checked=source_path_for_mode(root,asset,true)?;
@@ -657,7 +662,7 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
     if checked!=path||!crate::native_original::same_identity(&initial,&final_meta){
         return Err("Original sourced footage changed during analysis; reimport it".into());
     }
-    Ok(choice.unwrap_or(ScopedAnalysis{window:ScopedWindow::AnalysisUnavailable,framing:None,short_hook:false,framing_note:"optional source analysis unavailable",selected_frames:len,subject_selection_note:false,closing_pair:None,selection_diagnostics:vec![]}))
+    Ok(choice.unwrap_or(ScopedAnalysis{window:ScopedWindow::AnalysisUnavailable,framing:None,short_hook:false,framing_note:"optional source analysis unavailable",selected_frames:len,subject_selection_note:false,closing_pair:None,intermediate:None,selection_diagnostics:vec![]}))
 }
 fn select_windows(values:&[f64],source:u32,target:u32,fps:u32)->Vec<Shot>{
     select_protected_windows(values,source,target,fps,&[],&[],&[])
