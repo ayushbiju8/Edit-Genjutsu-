@@ -5,14 +5,14 @@ from playwright.sync_api import sync_playwright
 web=Path(__file__).resolve().parents[1]/'web'
 html=web.joinpath('index.html').read_text()
 panel=re.search(r'<section id="referenceEditPanel".*?</section>',html).group()
-fixture='<select id="provider"><option value="local">Local</option><option value="external">External</option></select><select id="localDesign"><option value="classic">Classic</option><option value="reference_edit">Reference Edit</option></select><input id="import" type="file"><button id="run">Generate</button>'+panel
+fixture='<meta charset="utf-8"><select id="provider"><option value="local">Local</option><option value="external">External</option></select><select id="localDesign"><option value="classic">Classic</option><option value="reference_edit">Reference Edit</option></select><input id="import" type="file"><button id="run">Generate</button>'+panel
 with sync_playwright() as pw:
     opts={'args':['--no-sandbox','--disable-dev-shm-usage']}
     if os.environ.get('EG_CHROMIUM'):opts['executable_path']=os.environ['EG_CHROMIUM']
     browser=pw.chromium.launch(**opts);page=browser.new_page()
     page.route('http://reference-edit.test/**',lambda r:r.fulfill(path=str(web/'reference-edit.mjs'),content_type='text/javascript') if r.request.url.endswith('.mjs') else r.fulfill(body=fixture,content_type='text/html'))
     page.goto('http://reference-edit.test/')
-    page.evaluate("""async()=>{window.R=await import('./reference-edit.mjs');window.projectKey='p';window.project={revision:2,assets:[{id:'a',kind:'video',name:'Ref'},{id:'b',kind:'video',name:'Raw'},{id:'c',kind:'video',source:{name:'remote'},name:'Remote'}]};window.calls=[];window.sync=()=>{document.getElementById('run').disabled=false;R.syncReferenceEdit()};R.initReferenceEdit({getContext:()=>({project,projectId:projectKey,blocked:false}),changed:sync,notice:()=>{},api:async(url,body)=>{calls.push({url,body});return {profile:{display_aspect:'9:16',duration_seconds:12,cadence:{median_shot_seconds:3,shots_per_minute:20,cut_candidates:4},transitions:{abrupt_candidates:2,fade_dip_candidates:1,dissolve_candidates:1,confidence:.6},look:{global_motion:.1},rhythm:{cut_count:5,matched_cuts:4,chance_fraction:.3,confidence:.5}}}}});sync()}""")
+    page.evaluate("""async()=>{window.R=await import('./reference-edit.mjs');window.projectKey='p';window.project={revision:2,assets:[{id:'a',kind:'video',name:'Ref'},{id:'b',kind:'video',name:'Raw'},{id:'c',kind:'video',source:{name:'remote'},name:'Remote'}]};window.calls=[];window.sync=()=>{document.getElementById('run').disabled=false;R.syncReferenceEdit()};R.initReferenceEdit({getContext:()=>({project,projectId:projectKey,blocked:false}),changed:sync,notice:()=>{},api:async(url,body)=>{calls.push({url,body});return {profile:{display_aspect:'9:16',duration_seconds:12,cadence:{median_shot_seconds:3,shots_per_minute:20,cut_candidates:4},transitions:{abrupt_candidates:2,fade_dip_candidates:1,dissolve_candidates:1,confidence:.6},look:{global_motion:.1},sampling_fps:8,sample_count:96,motion:{median:.18,p75:.25,usable_pairs:12,total_pairs:16},rhythm:{cut_count:5,matched_cuts:4,chance_fraction:.3,confidence:.5}}}}});sync()}""")
     assert page.locator('#referenceEditPanel').is_hidden()
     page.select_option('#localDesign','reference_edit');page.evaluate('sync()')
     assert page.locator('#referenceEditPanel').is_visible()
@@ -30,6 +30,11 @@ with sync_playwright() as pw:
     assert '9:16' in page.locator('#referenceProfile').inner_text()
     assert '4/5 estimated cuts near audio onsets' in page.locator('#referenceProfile').inner_text()
     assert 'chance coverage 30%' in page.locator('#referenceProfile').inner_text()
+    assert 'Measured 12/16 reliable pairs at 8 fps' in page.locator('#referenceProfile').inner_text()
+    assert 'mobile reference evidence; raw-shot check during Generate' in page.locator('#referenceProfile').inner_text()
+    assert 'Legacy global-motion proxy' in page.locator('#referenceProfile').inner_text()
+    assert 'No crop, speed, source or audio change.' in page.locator('#referenceEditPanel').inner_text()
+    assert 'Request “no motion” or “no zoom”' in page.locator('#referenceEditPanel').inner_text()
     assert '2 abrupt · 1 fade/dip · 1 dissolve · evidence 0.60' in page.locator('#referenceProfile').inner_text()
     assert '2/4 gradual (~50%) · 2 abrupt; potential native dissolve target, subject to safe raw handles' in page.locator('#referenceProfile').inner_text()
     assert 'Request hard cuts to override.' in page.locator('#referenceEditPanel').inner_text()

@@ -50,6 +50,19 @@ export function referenceTransitionMixSummary(profile={}){
  if(!Number.isSafeInteger(total)||total<4||abrupt<2||gradual<2||total!==profile.cadence?.cut_candidates)return fallback;
  return gradual+'/'+total+' gradual (~'+Math.round(100*gradual/total)+'%) · '+abrupt+' abrupt; potential native dissolve target, subject to safe raw handles';
 }
+// Same-lag support is an optional reference aggregate, not a raw-shot
+// assessment or a physical camera speed. Match the native evidence bounds.
+export function referenceMotionSummary(profile={}){
+ const m=profile.motion,limit=profile.sample_count,rate=profile.sampling_fps;
+ const fallback='No reliable same-lag motion evidence';
+ if(!m||!Number.isSafeInteger(limit)||limit<8||limit>720||!Number.isFinite(rate)||Math.abs(rate-8)>1e-6||
+    !Number.isSafeInteger(m.total_pairs)||!Number.isSafeInteger(m.usable_pairs)||m.total_pairs<4||m.total_pairs>limit||
+    m.usable_pairs<4||m.usable_pairs>m.total_pairs||m.usable_pairs/m.total_pairs<0.60||
+    !Number.isFinite(m.median)||!Number.isFinite(m.p75)||m.median<0||m.median>1||m.p75<m.median||m.p75>1)return fallback;
+ const mobile=m.median>=0.14&&m.p75>=0.22;
+ return 'Measured '+m.usable_pairs+'/'+m.total_pairs+' reliable pairs at 8 fps · proxy median '+m.median.toFixed(2)+', p75 '+m.p75.toFixed(2)+
+   (mobile?' · mobile reference evidence; raw-shot check during Generate':' · no qualifying mobile evidence');
+}
 export function styleProfileRows(profile={}){
  const pace=profile.cadence||{},look=profile.look||{},transitions=profile.transitions;
  return [
@@ -61,7 +74,8 @@ export function styleProfileRows(profile={}){
   ['Transition mix',referenceTransitionMixSummary(profile)],
   ['Cut/onset coupling',referenceRhythmSummary(profile.rhythm)],
   ['Color','Brightness '+number(look.brightness)+' · Contrast '+number(look.contrast)+' · Saturation '+number(look.saturation)],
-  ['Motion','Global motion '+number(look.global_motion)+' · '+number(look.motion_samples,0)+' samples'],
+  ['Motion','Legacy global-motion proxy '+number(look.global_motion)+' · '+number(look.motion_samples,0)+' samples (descriptive only)'],
+  ['Same-lag motion',referenceMotionSummary(profile)],
   ['Sampling',number(profile.sampling_fps,1,' fps')+' · '+number(profile.sample_count,0)+' frames']
  ];
 }

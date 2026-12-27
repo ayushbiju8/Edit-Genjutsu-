@@ -257,8 +257,22 @@ def export_and_check(page,p,metrics,label):
     page.screenshot(path=str(ROOT/(label+"-editor.png")))
     previous=page.locator("#resultLink").get_attribute("href") or ""
     page.locator("#exportQuality").select_option("720p");page.locator("#export").click()
-    page.wait_for_function("(old)=>!document.querySelector('#resultLink').hidden&&document.querySelector('#resultLink').getAttribute('href')!==old",arg=previous,timeout=600000)
-    movie=DATA/page.locator("#resultLink").get_attribute("href").lstrip("/")
+    # Strict export explicitly surfaces a terminal failure in exportProgress
+    # and disables Cancel. Do not wait the whole success-only timeout when
+    # no output was published; preserve the real failure reason and screen.
+    terminal=page.wait_for_function("""(old)=>{
+      const result=document.querySelector('#resultLink'),box=document.querySelector('#exportBox'),
+        cancel=document.querySelector('#cancelExport'),progress=document.querySelector('#exportProgress');
+      const href=result.getAttribute('href');
+      if(!result.hidden&&href&&href!==old)return {ok:true,href};
+      if(!box.hidden&&result.hidden&&cancel.disabled&&progress.textContent.trim())
+        return {ok:false,message:progress.textContent};
+      return false;
+    }""",arg=previous,timeout=600000).json_value()
+    if not terminal["ok"]:
+        page.screenshot(path=str(ROOT/(label+"-export-error.png")))
+        raise AssertionError(("Strict native export stopped before publishing",label,terminal["message"]))
+    movie=DATA/terminal["href"].lstrip("/")
     # Full decode and exact native output dimensions/duration.
     ff("-i",movie,"-f","null","-")
     info=json.loads(subprocess.check_output(["ffprobe","-v","error","-show_entries","stream=codec_type,width,height,nb_frames","-of","json",str(movie)]))["streams"]

@@ -59,9 +59,33 @@ chopped just to match a cut count. The output uses the reference's broad
 portrait or landscape orientation and contains the raw image rather than
 cropping away people or objects. The optional soft backdrop uses only the
 same raw frame in the unused side/top bars, leaving foreground containment
-and source timing unchanged. Native effects are editable. Modest
-push/pull keys may be added when raw motion is low relative to the
-reference, without enlarging past the full-frame aperture.
+and source timing unchanged. Native effects are editable.
+
+### Optional same-lag contained motion
+
+The legacy global-motion proxy is descriptive only: the reference and
+opening raw look can use different sampling rates, so their old scores are
+not compared. The optional same-lag aggregate instead measures coherent
+whole-image displacement at 8 fps on 48×48 samples. It excludes known
+cuts and gradual transitions and needs at least four usable pairs and
+60% reliable within-shot opportunities. Median and p75 are dimensionless
+proxy values, not physical camera speed or a trajectory. A reliable mobile
+reference requires median ≥0.14 and p75 ≥0.22. Analyze shows only this
+reference support; it does not establish a raw shot's deficit or promise
+animation.
+
+During Generate, independently decode bounded centered one-second
+windows of already-selected raw shot cores at the same lag/resolution.
+At most 24 shots and 192 RGB frames are sampled, with a 30-second optional
+analysis budget. Only an eligible, reliably stable raw shot with a measured
+deficit may receive a gentle monotonic eased scale from 0.94–1.0 to 1.0
+(maximum six percentage points; ramp duration can further reduce that).
+Incoming and outgoing dissolve overlaps hold scale constant. No crop,
+source interval change, speed change, extra frame, synthesized content,
+reference motion path, or audio change. Short, already-mobile, weak,
+unmeasured or unsupported shots remain unanimated. Explicit “no motion”,
+“no zoom” or “static framing” also disables this adaptation. See the
+[same-lag pilot details](REFERENCE_SAME_LAG_MOTION.md).
 
 ### Optional rhythm matching
 

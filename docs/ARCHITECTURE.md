@@ -274,3 +274,26 @@ override. Analyze only shows aggregate eligibility and a potential target;
 the worker log states actual applied versus requested counts after planning.
 This is bounded style adaptation, not copying transition timing or fidelity
 to an arbitrary trend.
+
+## v0.28 — shot-local same-lag contained-motion pilot
+
+Legacy global-motion scores from unequal sample lags remain descriptive.
+The optional reference motion aggregate retains only normalized median/p75
+and usable/total pair support from adjacent 48×48 frames at 8 fps,
+excluding recognized transition envelopes. At least four usable pairs and
+60% opportunity support are required; reliable mobile reference evidence
+needs median ≥0.14 and p75 ≥0.22. It is a coherent whole-image displacement
+proxy, not camera velocity, direction, or trajectory. No reference sample,
+motion path, or per-pair timestamp persists.
+
+Only after canonical raw shot windows have been selected can the optional
+same-lag sampler measure centered raw cores (at most 24 shots, 192 RGB
+frames and 30 seconds optional analysis time). Stable, reliable shots
+with a measured deficit can receive monotonic eased contained scale
+within 0.94–1.0, bounded by ramp duration and holding incoming/outgoing
+dissolve overlaps constant. No source selection, source-time or audio
+mutation, crop, speed change, or synthesized frames. Short, already mobile,
+legacy, ambiguous, unreliable and unmeasured shots, or explicit
+no-motion/no-zoom instructions, receive no adaptation. Analyze reports
+reference evidence only; generation decides per raw core. See
+[REFERENCE_SAME_LAG_MOTION.md](REFERENCE_SAME_LAG_MOTION.md).

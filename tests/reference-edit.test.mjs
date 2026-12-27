@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {referenceSelection,referenceCandidates,styleProfileRows,referenceRhythmSummary,referenceTransitionMixSummary} from '../web/reference-edit.mjs';
+import {referenceSelection,referenceCandidates,styleProfileRows,referenceRhythmSummary,referenceTransitionMixSummary,referenceMotionSummary} from '../web/reference-edit.mjs';
 const p={assets:[{id:'a',kind:'video'},{id:'b',kind:'video'},{id:'x',kind:'video',source:{kind:'remote'}},{id:'y',kind:'video',efhub_capture:{}},{id:'z',kind:'audio'}]};
 test('distinct imported local video IDs, explicit authorization and audio defaults',()=>{
  assert.deepEqual(referenceCandidates(p).map(a=>a.id),['a','b']);
@@ -44,4 +44,15 @@ test('mixed transition hint requires repeated evidence in both families and all 
  const fallback='No qualifying mix · normal transition policy';
  for(const invalid of [{}, {...profile,cadence:{cut_candidates:3}}, {...profile,transitions:{...profile.transitions,confidence:.59}}, {...profile,transitions:{...profile.transitions,confidence:NaN}}, {...profile,transitions:{...profile.transitions,abrupt_candidates:1,dissolve_candidates:2}}, {...profile,transitions:{...profile.transitions,abrupt_candidates:3,dissolve_candidates:0}}, {...profile,transitions:{...profile.transitions,abrupt_candidates:1.5,dissolve_candidates:1.5}}])assert.equal(referenceTransitionMixSummary(invalid),fallback);
  assert.doesNotMatch(summary,/already|applied|exact order|copied/i);
+});
+
+test('same-lag motion reports supported reference evidence only; legacy and deficient measures abstain',()=>{
+ const profile={sample_count:40,sampling_fps:8,motion:{median:.18,p75:.25,usable_pairs:12,total_pairs:16},look:{global_motion:.2,motion_samples:20},raw_look:{global_motion:.001,motion_samples:8}};
+ const rows=Object.fromEntries(styleProfileRows(profile));
+ assert.equal(rows['Same-lag motion'],'Measured 12/16 reliable pairs at 8 fps · proxy median 0.18, p75 0.25 · mobile reference evidence; raw-shot check during Generate');
+ assert.equal(rows.Motion,'Legacy global-motion proxy 0.20 · 20 samples (descriptive only)');
+ assert.doesNotMatch(rows['Same-lag motion'],/speed|already applied|copied|raw deficit/i);
+ assert.match(referenceMotionSummary({...profile,motion:{...profile.motion,median:0,p75:0}}),/no qualifying mobile evidence/);
+ assert.match(referenceMotionSummary({...profile,motion:{...profile.motion,median:.14,p75:.22,usable_pairs:6,total_pairs:10}}),/mobile reference evidence/);
+ for(const invalid of [{}, {...profile,motion:null}, {...profile,sampling_fps:1}, {...profile,sample_count:7}, {...profile,motion:{...profile.motion,usable_pairs:3}}, {...profile,motion:{...profile.motion,usable_pairs:8}}, {...profile,motion:{...profile.motion,total_pairs:41}}, {...profile,motion:{...profile.motion,p75:.1}}, {...profile,motion:{...profile.motion,median:NaN}}, {...profile,motion:{...profile.motion,p75:1.1}}])assert.equal(referenceMotionSummary(invalid),'No reliable same-lag motion evidence');
 });
