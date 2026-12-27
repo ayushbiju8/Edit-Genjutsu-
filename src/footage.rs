@@ -416,7 +416,12 @@ pub async fn analyze_with_style(root:&Path,asset:&Asset,fps:u32,requested_frames
 /// Counts compare against the unchanged native cadence result; these are
 /// measured proximity hints, not beat detection or a guarantee of musicality.
 #[derive(Clone,Debug,Default,PartialEq,Eq)]
-pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize}
+pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct CadenceFidelityReport{
+    pub preferred_shots:usize,pub canonical_shots:usize,pub selected_shots:usize,
+    pub applied:bool,pub reason:&'static str,
+}
 fn raw_rhythm(audio:&[u8],duration:f64,source:u32,fps:u32,strength:f64)->Option<Vec<f64>>{
     if !strength.is_finite()||!(0.35..=0.85).contains(&strength)||!crate::reference_style::full_audio_span(audio,duration){return None;}
     let (style,onsets)=crate::reference_style::energy_transients(audio,duration)?;
@@ -444,12 +449,86 @@ fn rhythm_matches(shots:&[Shot],bonuses:&[f64])->usize{
 fn average_quality(shots:&[Shot],target:u32)->f64{
     shots.iter().map(|s|s.score*s.frames as f64).sum::<f64>()/target.max(1)as f64
 }
+// A high-confidence cadence may lose genuine beats when the canonical
+// optimizer merges touching source windows. Consider a strictly separated
+// alternate only if sampled source quality and protected semantics remain
+// comparable. Reference times, frames and shot order never enter this gate.
+fn low_quality_fraction(shots:&[Shot],quality:&[f64],source:u32,target:u32)->f64{
+    let n=quality.len()as f64;
+    let mut poor=0.;
+    for s in shots{
+        let lo=s.source_in_frames as f64*n/source as f64;
+        let hi=(s.source_in_frames+s.frames)as f64*n/source as f64;
+        for i in lo.floor()as usize..(hi.ceil()as usize).min(quality.len()){
+            if quality[i]<0.35{poor+=(hi.min(i as f64+1.)-lo.max(i as f64)).max(0.);}
+        }
+    }
+    (poor/(target as f64*n/source as f64).max(f64::EPSILON)).clamp(0.,1.)
+}
+fn protected_coverage(shots:&[Shot],lo:u32,hi:u32)->u32{
+    shots.iter().map(|s|(s.source_in_frames+s.frames).min(hi).saturating_sub(s.source_in_frames.max(lo))).sum()
+}
+fn boundary_stats(shots:&[Shot],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],source:u32)->(f64,f64){
+    let mut sum=0.;let mut count=0;let mut maximum=0_f64;
+    for s in shots{
+        let edges=u32::from(s.source_in_frames>0)+u32::from(s.source_in_frames+s.frames<source);
+        if edges>0{
+            let cost=crate::shot_quality::boundary_penalty(quality,motion,source,s.source_in_frames,s.frames);
+            maximum=maximum.max(cost/edges as f64);sum+=cost;count+=edges;
+        }
+    }
+    (sum/count.max(1)as f64,maximum)
+}
+fn cadence_quality_rejection(baseline:&[Shot],candidate:&[Shot],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],protected:&[(u32,u32,f64)],source:u32,target:u32)->Option<&'static str>{
+    if average_quality(candidate,target)+0.02<average_quality(baseline,target){return Some("alternate salience loss");}
+    if candidate.iter().any(|s|s.score<0.22){return Some("alternate contains a low-salience shot");}
+    if low_quality_fraction(candidate,quality,source,target)>low_quality_fraction(baseline,quality,source,target)+0.03{return Some("alternate contains more low-quality source samples");}
+    let edges=|s:&Shot|[s.source_in_frames,s.source_in_frames+s.frames];
+    let old_edges=baseline.iter().flat_map(edges).collect::<Vec<_>>();
+    for &(lo,hi,confidence) in protected {
+        if confidence<0.60||hi<=lo||hi>source{continue;}
+        if candidate.iter().flat_map(edges).any(|e|lo<e&&e<hi&&!old_edges.contains(&e)){return Some("alternate cuts a protected source moment");}
+        let tolerance=((hi-lo)as f64*0.03).ceil()as u32;
+        if protected_coverage(candidate,lo,hi).saturating_add(tolerance)<protected_coverage(baseline,lo,hi){return Some("alternate reduces protected source coverage");}
+    }
+    let (old_mean,old_max)=boundary_stats(baseline,quality,motion,source);
+    let (new_mean,new_max)=boundary_stats(candidate,quality,motion,source);
+    if new_mean>old_mean+0.025||new_max>old_max+0.04{return Some("alternate introduces weaker sampled boundaries");}
+    None
+}
+fn choose_cadence_fidelity(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cadence:Option<ReferenceCadence>,baseline:Vec<Shot>)->(Vec<Shot>,Option<CadenceFidelityReport>){
+    let Some(c)=cadence.filter(|c|c.confidence>=0.75)else{return(baseline,None)};
+    let Some((lengths,min_gap))=reference_lengths(target,source-target,fps,c)else{return(baseline,None)};
+    if lengths.len()<=baseline.len()||lengths.len()<2{return(baseline,None);}
+    let mut report=CadenceFidelityReport{preferred_shots:lengths.len(),canonical_shots:baseline.len(),selected_shots:baseline.len(),applied:false,reason:"canonical retained"};
+    if quality.is_empty()||motion.len()+1!=quality.len()||quality.iter().any(|x|!x.is_finite()||!(0.0..=1.0).contains(x)){
+        report.reason="insufficient reliable raw quality samples";return(baseline,Some(report));
+    }
+    if source-target<min_gap.saturating_mul((lengths.len()-1)as u32){report.reason="insufficient genuine source gaps";return(baseline,Some(report));}
+    let candidate=select_with_rhythm(values,source,target,fps,protected,quality,motion,Some(c),&[],Some(&lengths));
+    if candidate.len()!=lengths.len()||!candidate.iter().map(|s|s.frames).eq(lengths.iter().copied())
+        ||candidate.iter().map(|s|s.frames).sum::<u32>()!=target
+        ||candidate.iter().any(|s|s.frames==0||s.source_in_frames.saturating_add(s.frames)>source)
+        ||!candidate.windows(2).all(|w|w[0].source_in_frames+w[0].frames+min_gap<=w[1].source_in_frames){
+        report.reason="no valid strictly separated source plan";return(baseline,Some(report));
+    }
+    if let Some(reason)=cadence_quality_rejection(&baseline,&candidate,quality,motion,protected,source,target){
+        report.reason=reason;return(baseline,Some(report));
+    }
+    report.applied=true;report.selected_shots=candidate.len();report.reason="quality-gated genuine source cuts";(candidate,Some(report))
+}
 fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u32,u32,f64)],quality:&[f64],motion:&[crate::shot_quality::MotionMetrics],cadence:Option<ReferenceCadence>,bonuses:Option<&[f64]>)->(Vec<Shot>,RhythmReport){
     let baseline=select_with_cadence(values,source,target,fps,protected,quality,motion,cadence);
-    let Some(bonuses)=bonuses else{return (baseline,RhythmReport::default())};
+    // Keep the already validated raw-audio rhythm optimizer's canonical
+    // shot-count contract unchanged; alternate cadence fidelity is a
+    // conservative non-rhythm path (including silent/mixed references).
+    let Some(bonuses)=bonuses else{
+        let (plan,cadence_fidelity)=choose_cadence_fidelity(values,source,target,fps,protected,quality,motion,cadence,baseline);
+        return (plan,RhythmReport{cadence_fidelity,..Default::default()});
+    };
     if baseline.len()<2{return (baseline,RhythmReport::default());}
     let before=rhythm_matches(&baseline,bonuses);
-    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before};
+    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None};
     // The canonical cadence may merge touching nominal windows. Searching
     // those nominal lengths could unmerge them, only to fail the real-shot
     // guard. Reoptimize the real canonical lengths, with no touching starts,
@@ -584,6 +663,51 @@ mod tests {
         // while equal short/long weights never impose the reference order.
         let (lengths,_)=reference_lengths(360,540,30,pace(1.6,0.85,[0.25,0.25,0.25,0.25])).unwrap();
         assert!(lengths.windows(2).any(|p|p[0]!=p[1]));
+    }
+
+    #[test]
+    fn cadence_fidelity_accepts_bounded_genuine_separated_alternate(){
+        let (source,target,fps)=(900,450,30);let values=vec![0.8;90];let quality=vec![0.9;90];
+        let motion=vec![crate::shot_quality::MotionMetrics::default();89];
+        let c=Some(pace(2.875,0.80,[0.,0.,1.,0.]));
+        let baseline=vec![Shot{source_in_frames:0,frames:180,score:0.8},Shot{source_in_frames:310,frames:90,score:0.8},Shot{source_in_frames:600,frames:180,score:0.8}];
+        let (candidate,r)=choose_cadence_fidelity(&values,source,target,fps,&[],&quality,&motion,c,baseline.clone());
+        let r=r.unwrap();assert!(r.applied,"{r:?}");assert_eq!(r.preferred_shots,5);assert_eq!(candidate.len(),5);valid_plan(&candidate,source,target,15);
+        assert_eq!(candidate.iter().map(|x|x.frames).collect::<Vec<_>>(),reference_lengths(target,source-target,fps,c.unwrap()).unwrap().0);
+        let (unchanged,r)=choose_cadence_fidelity(&values,source,target,fps,&[],&quality,&motion,Some(pace(2.875,0.60,[0.,0.,1.,0.])),baseline.clone());
+        assert_eq!(unchanged,baseline);assert!(r.is_none());
+        let (unchanged,r)=choose_cadence_fidelity(&values,source,target,fps,&[],&[],&[],c,baseline.clone());
+        assert_eq!(unchanged,baseline);assert!(!r.unwrap().applied);
+    }
+    #[test]
+    fn cadence_fidelity_rejects_quality_and_protected_moment_loss(){
+        let source=900;let target=450;let fps=30;
+        let baseline=vec![Shot{source_in_frames:0,frames:180,score:0.9},Shot{source_in_frames:310,frames:90,score:0.9},Shot{source_in_frames:600,frames:180,score:0.9}];
+        let values=(0..90).map(|i|if i<18||(31..40).contains(&i)||(60..78).contains(&i){0.9}else{0.05}).collect::<Vec<_>>();
+        let quality=values.clone();let motion=vec![crate::shot_quality::MotionMetrics::default();89];
+        let c=Some(pace(2.875,0.80,[0.,0.,1.,0.]));
+        let (chosen,r)=choose_cadence_fidelity(&values,source,target,fps,&[(0,180,0.9),(310,400,0.9),(600,780,0.9)],&quality,&motion,c,baseline.clone());
+        assert_eq!(chosen,baseline);assert!(!r.unwrap().applied);
+        let bad=vec![Shot{source_in_frames:30,frames:180,score:0.9},Shot{source_in_frames:310,frames:90,score:0.9},Shot{source_in_frames:600,frames:180,score:0.9}];
+        assert!(cadence_quality_rejection(&baseline,&bad,&[0.9;90],&motion,&[(0,180,0.9)],source,target).is_some());
+    }
+    /// Actual CC0 fixture provided externally only to this test; never
+    /// production source injection or any new media download.
+    #[tokio::test]
+    #[ignore="requires EG_REAL_CADENCE_QA_RAW verified original CC0 aerial source"]
+    async fn actual_real_reference_cadence_fidelity(){
+        let path=PathBuf::from(std::env::var("EG_REAL_CADENCE_QA_RAW").expect("verified original raw clip"));
+        let cancel=AtomicBool::new(false);let info=metadata(&path,&cancel).await.unwrap();let duration=crate::proxy::video_duration(&info).unwrap();
+        let pixels=video_samples(&path,duration,&cancel).await.unwrap();
+        let (values,quality,motion)=signal_analysis(&pixels,&[],duration);
+        let (source,target,fps)=((duration*30.+1e-6).floor()as u32,450,30);
+        let c=Some(pace(2.875,0.7961442352485101,[0.,0.,1.,0.]));
+        let baseline=select_with_cadence(&values,source,target,fps,&[],&quality,&motion,c);
+        let (selected,r)=choose_cadence_fidelity(&values,source,target,fps,&[],&quality,&motion,c,baseline.clone());
+        println!("ACTUAL REAL CADENCE {:?} canonical {:?} selected {:?}; scores {:.6} {:.6}; poor quality {:.6} {:.6}; boundaries {:?} {:?}",r,baseline.iter().map(|x|(x.source_in_frames,x.frames)).collect::<Vec<_>>(),selected.iter().map(|x|(x.source_in_frames,x.frames)).collect::<Vec<_>>(),average_quality(&baseline,target),average_quality(&selected,target),low_quality_fraction(&baseline,&quality,source,target),low_quality_fraction(&selected,&quality,source,target),boundary_stats(&baseline,&quality,&motion,source),boundary_stats(&selected,&quality,&motion,source));
+        assert_eq!(baseline.len(),3,"original actual fixture must reproduce canonical three-shot result");
+        valid_plan(&selected,source,target,15);
+        if let Some(r)=r{if r.applied{assert_eq!(selected.len(),5)}else{assert_eq!(selected,baseline)}}
     }
 
     #[test]

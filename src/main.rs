@@ -1924,6 +1924,9 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     let rhythm_strength=reference_rhythm_strength(&profile,&g.brief,g.preserve_original_audio);
     let (plan,report,rhythm)=footage::analyze_with_style_and_rhythm(&a.root,&raw,fps,want,&g.brief,&a.cancel,
         target,profile.cadence.confidence,profile.cadence.duration_fractions,rhythm_strength).await?;
+    if let Some(c)=&rhythm.cadence_fidelity{
+        job_event(a,"Cut","planning",&format!("Reference cadence preferred {} shots; canonical {}, selected {}. {}.",c.preferred_shots,c.canonical_shots,c.selected_shots,c.reason)).await;
+    }
     if rhythm.considered {job_event(a,"Sound","planning",&format!("Raw audio onset proximity: {} to {} of {} incoming cuts; {}. No reference sound copied.",rhythm.baseline_matches,rhythm.selected_matches,rhythm.cuts,if rhythm.applied{"bounded adjustment adopted"}else{"canonical cadence retained"})).await;}
     else if rhythm_strength>0.{job_event(a,"Sound","planning","Raw audio lacks sufficient regular transient evidence; retained canonical cadence").await;}
     for message in report.messages(){job_event(a,"Assets","editing",&message).await;}
