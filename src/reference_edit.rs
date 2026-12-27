@@ -51,3 +51,36 @@ pub fn transition_brief(p:&ReferenceStyle)->&'static str {
     else if p.cadence.confidence>=0.45&&p.cadence.median_shot_seconds>=3.0{"smooth transitions"}
     else{"dynamic"}
 }
+
+/// An actionable *unordered* mixture requires repeated evidence of both
+/// transition families. A fade/dip is adapted to the existing native moving
+/// dissolve, never reconstructed as a distinctive reference transition.
+pub fn mixed_gradual_fraction(p:&ReferenceStyle)->Option<f64>{
+    let t=p.transitions.as_ref()?;
+    let gradual=t.fade_dip_candidates.checked_add(t.dissolve_candidates)?;
+    let total=t.abrupt_candidates.checked_add(gradual)?;
+    if t.confidence<0.60||!t.confidence.is_finite()||t.abrupt_candidates<2||gradual<2
+        ||total<4||total!=p.cadence.cut_candidates{return None;}
+    Some(gradual as f64/total as f64)
+}
+
+/// Choose a quota from the *raw* plan's real available handles. Even targets
+/// over its boundary indices avoid replaying any reference timing/order;
+/// ties prefer longer safe handles and then earlier raw boundaries.
+pub fn mixed_handles(eligible:&[u32],gradual_fraction:f64)->Vec<u32>{
+    let mut out=vec![0;eligible.len()];
+    if eligible.len()<2||!gradual_fraction.is_finite()||!(0. ..=1.).contains(&gradual_fraction){return out;}
+    let boundaries=eligible.len()-1;
+    let mut options=eligible.iter().copied().enumerate().skip(1)
+        .filter(|(_,h)|*h>=3).collect::<Vec<_>>();
+    let allocated=((gradual_fraction*boundaries as f64).round()as usize).min(options.len());
+    for k in 0..allocated{
+        let target=0.5+(k as f64+0.5)*boundaries as f64/allocated as f64;
+        let Some((index,_))=options.iter().enumerate().min_by(|(_,a),(_,b)|{
+            (a.0 as f64-target).abs().total_cmp(&(b.0 as f64-target).abs())
+                .then_with(||b.1.cmp(&a.1)).then_with(||a.0.cmp(&b.0))
+        })else{break;};
+        let (i,h)=options.remove(index);out[i]=h;
+    }
+    out
+}
