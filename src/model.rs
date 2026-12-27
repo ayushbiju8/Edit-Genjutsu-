@@ -777,7 +777,7 @@ pub fn match_visual(scene: &Scene, assets: &[Asset], fallback: usize) -> Option<
 }
 /// A local sourced-photo showcase follows the explicitly supplied topic and
 /// ordered visual inventory, not inferred facts or the unverified file labels.
-fn scoped_photo_title(brief:&str)->String{
+fn scoped_visual_title(brief:&str,fallback:&str)->String{
     let compact=brief.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut title=compact.trim();
     let lower=title.to_ascii_lowercase();
@@ -792,7 +792,7 @@ fn scoped_photo_title(brief:&str)->String{
         }
     }
     let title=title.trim_matches(|c:char|c.is_whitespace()||matches!(c,'.'|'!'|'?'|':'|';'|'“'|'”'|'"'));
-    if title.is_empty(){return "Selected photos".into();}
+    if title.is_empty(){return fallback.into();}
     let mut clipped=title.chars().take(72).collect::<String>();
     if title.chars().count()>72 {
         if let Some(last)=clipped.rfind(char::is_whitespace){if last>30{clipped.truncate(last);}}
@@ -804,7 +804,7 @@ fn scoped_photo_title(brief:&str)->String{
 /// exist; the sole photo gets one continuous scene, not duplicate cuts.
 pub fn scoped_photo_plan(brief:&str,duration:f64,photo_count:usize)->Plan{
     debug_assert!(photo_count>0);
-    let title=scoped_photo_title(brief);
+    let title=scoped_visual_title(brief,"Selected photos");
     let count=if photo_count<=1{1}else{((duration/4.5).round()as usize).clamp(3,8).max(photo_count)};
     let scenes=(0..count).map(|k|{
         let mut creative=Creative{
@@ -822,6 +822,61 @@ pub fn scoped_photo_plan(brief:&str,duration:f64,photo_count:usize)->Plan{
         Scene{headline:if k==0{title.clone()}else{String::new()},detail:String::new(),creative}
     }).collect();
     Plan{title,scenes}
+}
+/// One original, distinct moving source per beat. No inferred facts,
+/// placeholder graphics or image-only camera movement are authored.
+pub fn scoped_video_plan(brief:&str,video_count:usize)->Plan{
+    let title=scoped_visual_title(brief,"Selected footage");
+    let scenes=(0..video_count).map(|k|{
+        let mut creative=Creative{visual:format!("asset_{}",k+1),presentation:ScenePresentation::Clean,
+            theme:"ink".into(),layout:"editorial".into(),accent:"#e7c79a".into(),motion:"none".into(),..Creative::default()};
+        creative.effects.fit="cover".into();creative.effects.frame=false;
+        Scene{headline:if k==0{title.clone()}else{String::new()},detail:String::new(),creative}
+    }).collect();
+    Plan{title,scenes}
+}
+/// Exact capacity-constrained allocation. Preserve order, use each selected
+/// source once, never create a repeated clip or a generated filler tail.
+pub fn scoped_video_spans(assets:&[Asset],requested:u32,fps:u32)->Result<Vec<(u32,u32)>,String>{
+    if assets.is_empty()||assets.len()>3||!(24..=60).contains(&fps){return Err("Invalid sourced-video inventory".into());}
+    let caps=assets.iter().map(|a|{
+        if a.kind!="video"||a.source.is_none()||!a.duration.is_finite()||a.duration<=0.||a.duration>120.{return Err("Invalid sourced-video duration");}
+        let n=(a.duration*fps as f64+1e-6).floor()as u32;
+        if n==0{return Err("Selected footage is shorter than one frame");}Ok(n)
+    }).collect::<Result<Vec<_>,_>>()?;
+    let target=requested.min(caps.iter().sum());
+    if target<fps||target<assets.len()as u32{return Err("Selected footage cannot supply at least one second without repetition".into());}
+    let mut lengths=vec![1u32;assets.len()];let mut remain=target-assets.len()as u32;
+    while remain>0{
+        let eligible=lengths.iter().zip(&caps).filter(|(n,c)|n<c).count()as u32;
+        if eligible==0{return Err("Insufficient sourced-video capacity".into());}
+        let share=(remain/eligible).max(1);
+        for (len,cap) in lengths.iter_mut().zip(&caps){
+            let add=share.min(*cap-*len).min(remain);*len+=add;remain-=add;
+            if remain==0{break}
+        }
+    }
+    let mut start=0;Ok(lengths.into_iter().map(|n|{let a=start;start+=n;(a,n)}).collect())
+}
+/// A shorter opener is permitted only when the exact original duration
+/// remains covered by the remaining distinct sources. Keep later beats
+/// within the bounded seven-second subject analysis interval.
+pub fn scoped_short_hook_spans(assets:&[Asset],spans:&[(u32,u32)],fps:u32)->Option<Vec<(u32,u32)>>{
+    if assets.len()!=spans.len()||assets.len()<2||assets.len()>3||!matches!(fps,24|25|30|60){return None}
+    let hook=fps*5/2;
+    if spans[0].1<hook+fps{return None}
+    if spans[0].0!=0||spans.iter().any(|(_,n)|*n==0)||spans.windows(2).any(|p|p[0].0.checked_add(p[0].1)!=Some(p[1].0)){return None}
+    let target=spans.last()?.0.checked_add(spans.last()?.1)?;
+    let mut lengths=spans.iter().map(|p|p.1).collect::<Vec<_>>();
+    let mut remain=lengths[0]-hook;lengths[0]=hook;
+    let caps=assets.iter().map(|a|if a.kind=="video"&&a.source.is_some()&&a.duration.is_finite()&&a.duration>0.&&a.duration<=120.{Some(((a.duration*fps as f64+1e-6).floor()as u32).min(fps*7))}else{None}).collect::<Option<Vec<_>>>()?;
+    if lengths.iter().zip(&caps).any(|(l,c)|l>c){return None}
+    while remain>0{
+        let i=(1..lengths.len()).filter(|&i|lengths[i]<caps[i]).min_by_key(|&i|lengths[i])?;
+        lengths[i]+=1;remain-=1;
+    }
+    let mut start=0;let revised=lengths.into_iter().map(|n|{let old=start;start+=n;(old,n)}).collect::<Vec<_>>();
+    (start==target).then_some(revised)
 }
 pub fn rule_plan(brief: &str) -> Plan {
     rule_plan_with_defaults(brief, false)
@@ -930,6 +985,28 @@ fn rule_plan_with_defaults(brief: &str, footage_first: bool) -> Plan {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sourced_video_capacity_allocates_once_and_shortens_without_filler(){
+        let make=|id:&str,duration:f64|Asset{id:id.into(),name:format!("{id}.mp4"),kind:"video".into(),url:format!("/media/{id}.mp4"),duration,source:Some(crate::sources::Provenance{source_id:format!("fixture:{id}"),title:id.into(),author:"fixture".into(),page:"https://example.invalid".into(),license:"CC0".into(),license_url:"https://creativecommons.org/publicdomain/zero/1.0/".into()}),voiceover:None,efhub_capture:None};
+        let assets=vec![make("a",2.),make("b",10.),make("c",2.)];
+        assert_eq!(scoped_video_spans(&assets,300,30).unwrap(),vec![(0,60),(60,180),(240,60)]);
+        assert_eq!(scoped_video_spans(&assets,600,30).unwrap(),vec![(0,60),(60,300),(360,60)]);
+        let p=scoped_video_plan("Create a cinematic short about real forest footage",assets.len());
+        assert_eq!(p.scenes.len(),3);
+        assert!(p.scenes.iter().enumerate().all(|(i,s)|s.creative.visual==format!("asset_{}",i+1)&&s.creative.presentation==ScenePresentation::Clean&&s.creative.motion=="none"&&s.detail.is_empty()));
+        let mut unscoped=assets.clone();unscoped[0].source=None;assert!(scoped_video_spans(&unscoped,300,30).is_err());
+        assert!(scoped_short_hook_spans(&assets,&[(0,60),(60,180),(240,60)],30).is_none());
+        let long=vec![make("a",10.),make("b",10.),make("c",10.)];
+        let equal=scoped_video_spans(&long,450,30).unwrap();
+        assert_eq!(equal,vec![(0,150),(150,150),(300,150)]);
+        assert_eq!(scoped_short_hook_spans(&long,&equal,30),Some(vec![(0,75),(75,188),(263,187)]));
+        let limited=vec![make("a",10.),make("b",5.),make("c",5.)];
+        assert!(scoped_short_hook_spans(&limited,&equal,30).is_none());
+        assert!(scoped_short_hook_spans(&long,&[(0,150),(151,150),(301,150)],30).is_none());
+        assert!(scoped_short_hook_spans(&long,&[(0,300),(300,300),(600,300)],30).is_none());
+
+    }
+
     use super::*;
     #[test]
     fn scoped_photo_plan_uses_all_aliases_without_placeholder_copy(){

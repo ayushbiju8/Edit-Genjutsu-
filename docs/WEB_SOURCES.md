@@ -4,7 +4,7 @@ Click **Find web media** in Assets & elements. Type an explicit public topic. No
 project files, filenames, scripts, previous conversation, media bytes or model
 API keys are sent to the search services (Wikimedia Commons and, when needed, Openverse). Search & review lists eligible results
 and source/license links; select at most three to import them. **Find + generate
-edit** automatically selects up to three suggested Commons matches (or the existing upstream first-three Pexels stock results), imports verified
+edit** automatically selects up to three suggested Commons matches or duration/aspect-ranked Pexels stock results (the upstream manual list remains unchanged), imports verified
 originals into the current project, then uses the entered topic as the creative
 brief for the selected planner, using exactly the newly imported assets as the candidate visual inventory. Plans that omit the selected visuals entirely are rejected before replacing the timeline. It replaces the timeline as normal generation
 does; existing assets and undo history remain local. No media is sourced during

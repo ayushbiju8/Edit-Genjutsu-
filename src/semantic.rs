@@ -359,10 +359,48 @@ fn outdoor_activities(brief:&str)->Vec<&'static str>{
     if labels.is_empty()&&["climbing","climb","climber"].iter().any(|cue|phrase(brief,cue)) {
         labels.extend(["ice climbing","rock climbing","mountaineering"]);
     }
-    if labels.is_empty()&&["outdoor adventure","outdoor action","adventure sports","outdoor sports","adventure video","adventure montage","adventure film"].iter().any(|cue|phrase(brief,cue)){
+    if labels.is_empty()&&["outdoor adventure","outdoor adventures","outdoor action","adventure sports","outdoor sports","adventure video","adventure montage","adventure film"].iter().any(|cue|phrase(brief,cue)){
         labels.extend(OUTDOOR_ACTIVITIES.iter().map(|(label,_)|*label));
     }
     labels
+}
+/// A controlled local visual label may suggest which fixed detector to
+/// run on an exact montage window. It never proves identity or activity.
+pub fn scoped_crop_hint(brief:&str,report:Option<&Report>,start:f64,end:f64)->Option<(crate::detection::SubjectClass,Option<crate::detection::SubjectClass>)>{
+    use crate::detection::{class_for_brief,companion_for_brief,SubjectClass};
+    if !start.is_finite()||!end.is_finite()||start<0.||end<=start{return None}
+    let brief=normalized(brief);
+    if ["birthday","crowd","group","herd","family gathering"].iter().any(|p|phrase(&brief,p)){return None}
+    let outdoors=outdoor_activities(&brief);
+    let hint=|label:&str|{
+        let class=class_for_brief(label)?;
+        (class!=SubjectClass::Bovine).then_some((class,companion_for_brief(label)))
+    };
+    if outdoors.len()<=1{
+        if let Some(explicit)=hint(&brief){return Some(explicit)}
+    }
+    // For a heterogeneous topic, require a relevant accepted local
+    // hypothesis overlapping the chosen source window. Do not read
+    // arbitrary source titles or pass text to the detector.
+    let Some(Report::Inferred{backend:Backend::Clip,evidence,..})=report else{return None};
+    scoped_crop_hint_from_evidence(&brief,&outdoors,evidence,start,end)
+}
+fn scoped_crop_hint_from_evidence(brief:&str,outdoors:&[&str],evidence:&[Observed],start:f64,end:f64)->Option<(crate::detection::SubjectClass,Option<crate::detection::SubjectClass>)>{
+    use crate::detection::{class_for_brief,companion_for_brief,SubjectClass};
+    if !start.is_finite()||!end.is_finite()||start<0.||end<=start||outdoors.is_empty(){return None}
+    if ["birthday","crowd","group","herd","family gathering"].iter().any(|p|phrase(brief,p)){return None}
+    let hint=|label:&str|{let class=class_for_brief(label)?;(class!=SubjectClass::Bovine).then_some((class,companion_for_brief(label)))};
+    let mut result=None;
+    for e in evidence{
+        let label=normalized(&e.label);
+        if !e.used||!outdoors.contains(&label.as_str())||!e.start.is_finite()||!e.end.is_finite(){continue}
+        let overlap=(end.min(e.end)-start.max(e.start)).max(0.);
+        if overlap<(0.60_f64.max((end-start)*0.25)){continue}
+        let Some(h)=hint(&label)else{continue};
+        if result.is_some_and(|old|old!=h){return None}
+        result=Some(h);
+    }
+    result
 }
 fn absent_or_distant_subject(label:&str)->bool{
     matches!(label,"empty rocky terrain"|"empty snowy landscape"|"distant person landscape")
@@ -418,6 +456,19 @@ pub struct Ranked {
     /// zero is lack of accepted support, not evidence that a person is absent.
     pub subject_support:Vec<f64>,
     pub activity_spans:Vec<(u32,u32,f64)>,
+    // Only locally accepted, brief-relevant action hypotheses, before the
+    // user-facing report is truncated to six high-scoring observations.
+    scoped_activity_evidence:Vec<Observed>,
+}
+impl Ranked {
+    pub fn scoped_hint(&self,brief:&str,start:f64,end:f64)->Option<(crate::detection::SubjectClass,Option<crate::detection::SubjectClass>)>{
+        let text=normalized(brief);
+        let outdoors=outdoor_activities(&text);
+        // Use the complete accepted activity evidence for a heterogeneous
+        // source. The shortened display report is not an analysis boundary.
+        if outdoors.len()>1{return scoped_crop_hint_from_evidence(&text,&outdoors,&self.scoped_activity_evidence,start,end)}
+        scoped_crop_hint(brief,Some(&self.report),start,end)
+    }
 }
 pub fn rank(base:&[f64],duration:f64,source:u32,brief:&str,data:Inference)->Ranked{
     let (brief,specific,birthday)=brief_terms(brief);
@@ -531,13 +582,34 @@ pub fn rank(base:&[f64],duration:f64,source:u32,brief:&str,data:Inference)->Rank
             }
         }
     }
+    let scoped_activity_evidence=if backend==Backend::Clip{evidence.iter().filter(|e|e.used&&outdoors.contains(&normalized(&e.label).as_str())).cloned().collect()}else{Vec::new()};
     evidence.sort_by(|a,b|b.score.total_cmp(&a.score));evidence.truncate(6);evidence.sort_by(|a,b|a.start.total_cmp(&b.start));
-    Ranked{values,protected,subject_support,activity_spans,report:Report::Inferred{backend,model:data.model,windows:data.windows.len(),sampled_frames:data.sample_count,relevant:matches.len(),evidence}}
+    Ranked{values,protected,subject_support,activity_spans,scoped_activity_evidence,report:Report::Inferred{backend,model:data.model,windows:data.windows.len(),sampled_frames:data.sample_count,relevant:matches.len(),evidence}}
 }
 
 #[cfg(test)]
 mod tests {
  use super::*;
+ #[test]fn scoped_crop_hint_is_conservative_and_source_window_specific(){
+    use crate::detection::SubjectClass;
+    assert_eq!(scoped_crop_hint("surfing",None,0.,5.),Some((SubjectClass::Person,Some(SubjectClass::Surfboard))));
+    assert_eq!(scoped_crop_hint("Outdoor adventures",None,0.,5.),None);
+    assert_eq!(scoped_crop_hint("birthday group",None,0.,5.),None);
+    let mk=|label:&str,start:f64,end:f64,used:bool|Observed{label:label.into(),start,end,score:0.3,used};
+    let report=|evidence|Report::Inferred{backend:Backend::Clip,model:"fixture".into(),windows:3,sampled_frames:6,relevant:1,evidence};
+    let r=report(vec![mk("surfing",10.,15.,true),mk("ice climbing",0.,5.,true),mk("cycling",10.,15.,false)]);
+    assert_eq!(scoped_crop_hint("Outdoor adventures",Some(&r),10.,15.),Some((SubjectClass::Person,Some(SubjectClass::Surfboard))));
+    assert_eq!(scoped_crop_hint("Outdoor adventures",Some(&r),20.,25.),None);
+    let conflict=report(vec![mk("surfing",0.,5.,true),mk("cycling",0.,5.,true)]);
+    assert_eq!(scoped_crop_hint("Outdoor adventures",Some(&conflict),0.,5.),None);
+ }
+ #[test]fn scoped_full_ranked_evidence_not_display_report(){
+    use crate::detection::SubjectClass;
+    let ranked=Ranked{values:vec![0.5],protected:vec![],subject_support:vec![],activity_spans:vec![],report:Report::Inferred{backend:Backend::Clip,model:"fixture".into(),windows:8,sampled_frames:16,relevant:7,evidence:vec![]},scoped_activity_evidence:vec![Observed{start:0.,end:4.,label:"ice climbing".into(),score:0.3,used:true}]};
+    assert_eq!(scoped_crop_hint("Outdoor adventures",Some(&ranked.report),0.,2.5),None);
+    assert_eq!(ranked.scoped_hint("Outdoor adventures",0.,2.5),Some((SubjectClass::Person,None)));
+    assert_eq!(ranked.scoped_hint("Outdoor adventures",10.,12.5),None);
+ }
  #[cfg(target_os="linux")]
  #[tokio::test]
  async fn cancelled_crop_helper_terminates_its_decoder_group(){

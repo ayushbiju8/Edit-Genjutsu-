@@ -243,8 +243,9 @@ fn ratio(value: &Value) -> Option<f64> {
     let value = n / d;
     (n > 0. && d > 0. && value.is_finite() && value > 0.).then_some(value)
 }
-fn fit(aspect: f64) -> Fit {
-    let retained = (aspect / APERTURE).min(APERTURE / aspect).clamp(0., 1.);
+fn fit(aspect: f64) -> Fit { fit_for_aspect(aspect,APERTURE) }
+fn fit_for_aspect(aspect:f64,target:f64)->Fit {
+    let retained = (aspect / target).min(target / aspect).clamp(0., 1.);
     let crop = (1. - retained) * 100.;
     Fit {
         mode: if crop > 20. { "contain" } else { "cover" },
@@ -454,7 +455,9 @@ fn source_metadata(info: &Value, kind: &str) -> Result<SourceMetadata, String> {
 }
 /// Metadata-only fallback; no decoded pixels or quality samples. At most
 /// two seconds per selected unknown source, and caller bounds unique probes.
-pub async fn quick_fit(root: &Path, asset: &Asset) -> Result<Fit, String> {
+pub async fn quick_fit(root: &Path, asset: &Asset) -> Result<Fit, String> {quick_fit_for_aspect(root,asset,APERTURE).await}
+pub async fn quick_fit_for_aspect(root:&Path,asset:&Asset,target:f64)->Result<Fit,String>{
+    if !target.is_finite()||target<=0.||target>10.{return Err("Invalid target aperture".into());}
     let path = source_path(root, asset)?;
     let before = fingerprint(&path)?;
     let info = timeout(Duration::from_secs(2), probe(&path, &asset.kind))
@@ -464,7 +467,7 @@ pub async fn quick_fit(root: &Path, asset: &Asset) -> Result<Fit, String> {
     if fingerprint(&path)? != before {
         return Err("Source changed during aspect probe".into());
     }
-    Ok(fit(metadata.aspect))
+    Ok(fit_for_aspect(metadata.aspect,target))
 }
 async fn inspect_source(path: &Path, asset: &Asset) -> Result<Report, String> {
     let info = probe(path, &asset.kind).await?;
@@ -555,6 +558,9 @@ mod tests {
     }
     #[test]
     fn fit_is_descriptive_and_respects_explicit_cues() {
+        assert_eq!(fit_for_aspect(9./16.,9./16.).mode,"cover");
+        assert_eq!(fit_for_aspect(16./9.,9./16.).mode,"contain");
+        assert!(fit_for_aspect(16./9.,9./16.).cover_crop_pct>68.);
         assert_eq!(fit(4.).mode, "contain");
         assert_eq!(fit(0.5).mode, "contain");
         assert_eq!(fit(1.25).mode, "cover");

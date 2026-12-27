@@ -47,9 +47,13 @@ fn stopped(cancel: &AtomicBool) -> Result<(), String> {
 async fn await_cancel(cancel: &AtomicBool) {
     while !cancel.load(Ordering::Relaxed) { sleep(Duration::from_millis(100)).await; }
 }
-fn source_path(root: &Path, asset: &Asset) -> Result<PathBuf, String> {
-    if asset.kind != "video" || !crate::proxy::valid_id(&asset.id)
-        || asset.source.is_some() || asset.voiceover.is_some() || asset.efhub_capture.is_some()
+fn source_path(root:&Path,asset:&Asset)->Result<PathBuf,String>{source_path_for_mode(root,asset,false)}
+/// The explicit sourced-video montage is separate from the original-import
+/// Highlights/Reference workflows. Both enforce the same exact local media
+/// filename, regular-file and same-workspace checks.
+fn source_path_for_mode(root:&Path,asset:&Asset,sourced:bool)->Result<PathBuf,String>{
+    if asset.kind!="video"||!crate::proxy::valid_id(&asset.id)
+        || asset.source.is_some()!=sourced || asset.voiceover.is_some() || asset.efhub_capture.is_some()
         || !asset.duration.is_finite() || asset.duration <= 0.
     { return Err("Choose one original imported local video".into()); }
     let name = asset.url.strip_prefix("/media/").ok_or("Invalid original media route")?;
@@ -288,6 +292,137 @@ fn window_score(values:&[f64],source:u32,start:u32,len:u32)->f64{
         if values[i]<0.22 {poor+=overlap;}
     }
     if weight==0.{0.}else{(sum/weight-0.12*poor/weight).clamp(0.,1.)}
+}
+/// A single contiguous source window for an already verified sourced video.
+/// Do not repeat, stretch, infer actions or replace footage with graphics.
+/// Prefer the original opening unless a bounded measured alternative wins.
+fn choose_scoped_window(values:&[f64],quality:&[f64],source:u32,len:u32,fps:u32,cuts:&[(u32,u32)],skip_prefix:u32)->Option<(u32,f64,f64)>{
+    if values.is_empty()||values.len()!=quality.len()||len==0||len>source||fps==0||values.iter().chain(quality).any(|v|!v.is_finite()){return None}
+    let cap=source-len;if cap<fps/4{return None}
+    let hook=len.min(fps);
+    let measure=|start|0.75*window_score(values,source,start,len)+0.25*window_score(values,source,start,hook);
+    let baseline=measure(0);let quality0=window_score(quality,source,0,len);
+    let mut best=None;let step=(fps/3).max((cap/96).max(1));
+    let mut starts=(0..=cap).step_by(step as usize).chain(std::iter::once(cap)).collect::<Vec<_>>();
+    if skip_prefix<=cap{starts.push(skip_prefix);}
+    for &(lo,hi) in cuts{if hi<=cap{starts.push(hi);}if let Some(t)=lo.checked_sub(len){if t<=cap{starts.push(t);}}}
+    starts.sort_unstable();starts.dedup();
+    for start in starts{
+        if start==0||start<skip_prefix||!source_window_clear(cuts,start,len){continue}
+        let v=measure(start);let q=window_score(quality,source,start,len);
+        let skip_title=skip_prefix>0&&start>=skip_prefix;
+        if v<0.22||q+0.025<quality0||(!skip_title&&v<baseline+0.055)||(skip_title&&v+0.025<baseline){continue;}
+        if best.as_ref().is_none_or(|&(_,_,score)|v>score+1e-9){best=Some((start,baseline,v));}
+    }
+    best
+}
+/// Scoped source selection is advisory, but integrity/capacity checks are
+/// mandatory even when the user opts out of analysis or an optional model
+/// or sampling helper fails. Only a stable, still valid original may fall
+/// back to its opening.
+#[derive(Debug,PartialEq)]
+pub enum ScopedWindow{
+    Original,
+    AnalysisUnavailable,
+    Selected(u32,f64,f64),
+}
+pub struct ScopedAnalysis{
+    pub window:ScopedWindow,
+    pub framing:Option<(crate::subject_track::VerifiedShot,bool)>,
+    pub short_hook:bool,
+    pub framing_note:&'static str,
+}
+pub async fn scoped_video_window(root:&Path,asset:&Asset,len:u32,fps:u32,brief:&str,cancel:&AtomicBool)->Result<ScopedWindow,String>{
+    scoped_video_analysis(root,asset,len,fps,brief,false,None,cancel).await.map(|a|a.window)
+}
+pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief:&str,smart_fit:bool,hook_frames:Option<u32>,cancel:&AtomicBool)->Result<ScopedAnalysis,String>{
+    stopped(cancel)?;
+    if len==0||!matches!(fps,24|25|30|60){return Err("Invalid sourced video frame budget".into());}
+    let path=source_path_for_mode(root,asset,true)?;
+    let initial=std::fs::symlink_metadata(&path).map_err(|_|"Original sourced footage unavailable")?;
+    let info=metadata(&path,cancel).await?;
+    if !info["streams"].as_array().is_some_and(|s|s.len()==1&&s[0]["codec_type"]=="video"&&s[0]["disposition"]["attached_pic"].as_u64().unwrap_or(0)==0){
+        return Err("Sourced footage must still contain exactly one video stream and no audio".into());
+    }
+    let aspect=display_aspect(&info)?;
+    let duration=crate::proxy::video_duration(&info)?.min(asset.duration);
+    if !duration.is_finite()||duration<=0.||duration>120.{return Err("Sourced footage duration is invalid or exceeds the analysis budget".into())}
+    let source=(duration*fps as f64+1e-6).floor()as u32;
+    if source<len{return Err("Original sourced footage no longer covers its assigned duration; reimport it".into());}
+    let choice=async{
+        // Only the same landscape mismatch for which the normal scoped
+        // planner would preserve the whole frame. Short clips and explicit
+        // manual fit/crop instructions keep their existing behavior.
+        let crop_requested=smart_fit&&crate::visual::permits_automatic_fit(brief)
+            &&(aspect/(9./16.)).min((9./16.)/aspect)<0.8&&len>=fps/2&&len<=fps*7;
+        let choose=!keep_reference_opening(brief)&&source-len>=fps/4;
+        if !choose&&!crop_requested{return Ok(ScopedAnalysis{window:ScopedWindow::Original,framing:None,short_hook:false,framing_note:"not requested"})}
+        let pixels=video_samples(&path,duration,cancel).await?;
+        let (raw,quality,_)=signal_analysis(&pixels,&[],duration);
+        let canonical=path.canonicalize().map_err(|_|"Original sourced footage unavailable")?;
+        let ranked=match crate::semantic::infer(&canonical,duration,cancel).await?{
+            Ok(data)=>Some(crate::semantic::rank(&raw,duration,source,brief,data)),
+            Err(_)=>None,
+        };
+        let values=ranked.as_ref().map(|r|r.values.as_slice()).unwrap_or(&raw);
+        let cuts=source_discontinuities(&path,duration,source,fps,cancel).await?;
+        let skip=reference_title_prefix(&pixels,&quality,duration,source,len,fps).map_or(0,|t|t.trim_frames);
+        let mut window=if choose{match choose_scoped_window(values,&quality,source,len,fps,&cuts,skip){
+            Some((start,before,after))=>ScopedWindow::Selected(start,before,after),
+            None=>ScopedWindow::Original,
+        }}else{ScopedWindow::Original};
+        let start=match window{ScopedWindow::Selected(s,_,_)=>s,_=>0};
+        let mut framing=None;let mut short_hook=false;let mut framing_note=if crop_requested{"detected cut intersects selected interval"}else{"outside bounded smart framing eligibility"};
+        let hint=|lo,hi|ranked.as_ref().map_or_else(||crate::semantic::scoped_crop_hint(brief,None,lo,hi),|r|r.scoped_hint(brief,lo,hi));
+        if crop_requested&&source_window_clear(&cuts,start,len){
+            let lo=start as f64/fps as f64;let hi=(start+len)as f64/fps as f64;
+            framing_note="no unambiguous accepted subject hint in the selected window";
+            if let Some((class,companion))=hint(lo,hi){
+                framing_note="local detector unavailable or incomplete sampled track";
+                if let Ok(o)=crate::detection::infer_ranges_with_companion(&canonical,duration,class,companion,&[(lo,hi)],cancel).await?{
+                    framing_note="subject could not be continuously verified in the chosen crop";
+                    if (o.aspect()/aspect-1.).abs()<=0.025{
+                        if let Some(v)=crate::subject_track::verify_shot(&o,9./16.,lo,len as f64/fps as f64,fps,true){
+                            if crate::scoped_fit::complete_track(&v,companion.is_some()){
+                                framing=Some((v,companion.is_some()));framing_note="complete sampled crop verified";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Only the first beat may become shorter, and only when a caller
+        // has proven that all remaining frames fit in the other distinct
+        // assets. No content-dependent hard-coded source time: compare the
+        // original opener, not a hand-selected edit. Keep the original
+        // selected window if that opener cannot be strictly verified.
+        if crop_requested&&choose&&framing.is_none()&&skip==0{
+            if let Some(n)=hook_frames.filter(|n|*n==fps*5/2&&*n+fps<=len&&source_window_clear(&cuts,0,*n)){
+                let end=n as f64/fps as f64;
+                if window_score(&quality,source,0,n)>=0.40{
+                    if let Some((class,companion))=hint(0.,end){
+                        if let Ok(o)=crate::detection::infer_ranges_with_companion(&canonical,duration,class,companion,&[(0.,end)],cancel).await?{
+                            if (o.aspect()/aspect-1.).abs()<=0.025{
+                                if let Some(v)=crate::subject_track::verify_shot(&o,9./16.,0.,end,fps,true){
+                                    if crate::scoped_fit::complete_track(&v,companion.is_some())&&v.opening_height>=0.20&&v.median_height>=0.20{
+                                        framing=Some((v,companion.is_some()));window=ScopedWindow::Original;short_hook=true;framing_note="verified readable subject in a shorter original opener";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok::<_,String>(ScopedAnalysis{window,framing,short_hook,framing_note})
+    }.await;
+    stopped(cancel)?;
+    let checked=source_path_for_mode(root,asset,true)?;
+    let final_meta=std::fs::symlink_metadata(&checked).map_err(|_|"Original sourced footage disappeared")?;
+    if checked!=path||!crate::native_original::same_identity(&initial,&final_meta){
+        return Err("Original sourced footage changed during analysis; reimport it".into());
+    }
+    Ok(choice.unwrap_or(ScopedAnalysis{window:ScopedWindow::AnalysisUnavailable,framing:None,short_hook:false,framing_note:"optional source analysis unavailable"}))
 }
 fn select_windows(values:&[f64],source:u32,target:u32,fps:u32)->Vec<Shot>{
     select_protected_windows(values,source,target,fps,&[],&[],&[])
@@ -1729,6 +1864,16 @@ mod tests {
         }
     }
     #[test]
+    fn scoped_window_prefers_measured_original_activity_without_crossing_cut(){
+        let mut scores=vec![0.18;20];for v in &mut scores[7..15]{*v=0.8;}
+        let quality=vec![0.8;20];let cuts=[(180,185),(450,455)];
+        let (start,before,after)=choose_scoped_window(&scores,&quality,600,90,30,&cuts,0).unwrap();
+        assert!(start>=185&&start+90<=450&&after>before+0.055&&source_window_clear(&cuts,start,90));
+        assert!(choose_scoped_window(&quality,&quality,600,90,30,&cuts,0).is_none());
+        let (start,_,_)=choose_scoped_window(&quality,&quality,600,90,30,&cuts,120).unwrap();
+        assert!(start>=120&&source_window_clear(&cuts,start,90));
+    }
+    #[test]
     fn joint_opening_search_preserves_exact_source_and_bounded_scan(){
         let shots=vec![Shot{source_in_frames:0,frames:54,score:0.8},Shot{source_in_frames:69,frames:78,score:0.8},Shot{source_in_frames:300,frames:90,score:0.8}];
         let raw=vec![0.8;120];let quality=raw.clone();let motion=vec![crate::shot_quality::MotionMetrics::default();119];let cuts=vec![(190,194)];
@@ -2202,6 +2347,28 @@ mod tests {
         stop.store(true,Ordering::Relaxed);assert_eq!(analyze(&root,&asset,30,90,&stop).await.unwrap_err(),CANCELLED);
         let mut invalid=asset.clone();invalid.url=format!("/media/{id}.mp4/../../x");
         assert!(source_path(&root,&invalid).is_err());
+        let mut sourced=asset.clone();sourced.source=Some(crate::sources::Provenance{
+            source_id:"fixture:1".into(),title:"fixture".into(),author:"fixture".into(),
+            page:"https://example.invalid/fixture".into(),license:"CC0".into(),
+            license_url:"https://creativecommons.org/publicdomain/zero/1.0/".into()});
+        assert!(source_path(&root,&sourced).is_err());
+        assert!(source_path_for_mode(&root,&asset,true).is_err());
+        assert_eq!(source_path_for_mode(&root,&sourced,true).unwrap(),path);
+        // The original fixture contains audio. Scoped providers admit silent
+        // originals only, including in a keep-opening request.
+        stop.store(false,Ordering::Relaxed);
+        assert!(scoped_video_window(&root,&sourced,90,30,"keep original opening",&stop).await.is_err());
+        let mut missing=sourced.clone();missing.id="cccccccccccccccccccccccccccccccc".into();
+        missing.url=format!("/media/{}.mp4",missing.id);
+        assert!(scoped_video_window(&root,&missing,90,30,"keep original opening",&stop).await.is_err());
+        let mut bad_route=sourced.clone();bad_route.url=format!("/media/{id}.mp4/../../x");
+        assert!(source_path_for_mode(&root,&bad_route,true).is_err());
+        #[cfg(unix)]{
+            let mut bad=sourced;bad.id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
+            bad.url=format!("/media/{}.mp4",bad.id);
+            std::os::unix::fs::symlink(&path,root.join("media").join(format!("{}.mp4",bad.id))).unwrap();
+            assert!(source_path_for_mode(&root,&bad,true).is_err());
+        }
         #[cfg(unix)] {let bad=root.join("media").join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.mp4");std::os::unix::fs::symlink(&path,&bad).unwrap();let mut symlink=asset;symlink.id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();symlink.url=format!("/media/{}.mp4",symlink.id);assert!(source_path(&root,&symlink).is_err());}
     }
 }

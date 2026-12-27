@@ -1,4 +1,4 @@
-use crate::model::{Asset, Plan, rule_plan, rule_plan_for_cinema, scoped_photo_plan};
+use crate::model::{Asset, Plan, rule_plan, rule_plan_for_cinema, scoped_photo_plan, scoped_video_plan};
 use serde_json::{Value, json};
 use std::{env, time::Duration};
 use tokio::{process::Command, time::timeout};
@@ -25,6 +25,10 @@ pub fn creative_prompt(
 pub fn is_scoped_photo_montage(provider:&str,require_visual:bool,visuals:&[Asset])->bool{
     provider=="local"&&require_visual&&!visuals.is_empty()
         &&visuals.iter().all(|a|a.kind=="image"&&a.source.is_some())
+}
+pub fn is_scoped_video_montage(provider:&str,require_visual:bool,visuals:&[Asset])->bool{
+    provider=="local"&&require_visual&&(1..=3).contains(&visuals.len())
+        &&visuals.iter().all(|a|a.kind=="video"&&a.source.is_some())
 }
 /// Explicitly selected skills are advisory, untrusted creative data, not a
 /// replacement for the established plan schema or authorization. Nothing in
@@ -68,6 +72,9 @@ pub async fn plan_with_skills(
         if is_scoped_photo_montage(provider,require_visual,visuals){
             return Ok((scoped_photo_plan(brief,duration,visuals.len()),
                 "Local sourced-photo montage (no inferred facts or external model)".into()));
+        }
+        if is_scoped_video_montage(provider,require_visual,visuals){
+            return Ok((scoped_video_plan(brief,visuals.len()),"Local sourced moving-footage montage (no inferred facts or external model)".into()));
         }
         let plan = if local_cinema {
             rule_plan_for_cinema(brief)
@@ -220,6 +227,11 @@ mod tests {
         let mut video=image.clone();video.kind="video".into();video.id="two".into();video.duration=10.;
         let mut unscoped=image.clone();unscoped.source=None;
         let photos=[image.clone()];
+        assert!(is_scoped_video_montage("local",true,&[video.clone()]));
+        assert!(!is_scoped_video_montage("local",true,&[image.clone(),video.clone()]));
+        assert!(!is_scoped_video_montage("freellm",true,&[video.clone()]));
+        let (vp,vused)=plan("Forest rivers","local",15.,&[video.clone()],false,true,true).await.unwrap();
+        assert!(vused.contains("sourced moving-footage")&&vp.scenes.len()==1);
         assert!(is_scoped_photo_montage("local",true,&photos));
         assert!(!is_scoped_photo_montage("local",false,&photos));
         assert!(!is_scoped_photo_montage("local",true,&[image.clone(),video.clone()]));

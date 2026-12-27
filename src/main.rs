@@ -18,6 +18,7 @@ mod reframe;
 mod diversity;
 mod detection;
 mod subject_track;
+mod scoped_fit;
 mod shortform;
 mod footage_audio;
 mod semantic;
@@ -681,6 +682,8 @@ struct Generate {
     #[serde(default)]
     visual_asset_ids: Option<Vec<String>>,
     #[serde(default)]
+    scoped_subject_fit: bool,
+    #[serde(default)]
     local_design: typography::LocalDesign,
     #[serde(default)]
     footage_asset_id: Option<String>,
@@ -889,7 +892,12 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
         ));
     }
     audio::assignments(&i.p.assets, g.audio_roles.as_ref()).map_err(err)?;
-    sources::scoped_visuals(&i.p.assets, g.visual_asset_ids.as_deref()).map_err(err)?;
+    let scoped_visuals=sources::scoped_visuals(&i.p.assets, g.visual_asset_ids.as_deref()).map_err(err)?;
+    if g.scoped_subject_fit&&(!matches!(g.local_design,typography::LocalDesign::Classic|typography::LocalDesign::Editorial|typography::LocalDesign::Cinema|typography::LocalDesign::Technical)
+        ||!provider::is_scoped_video_montage(&g.provider,g.visual_asset_ids.is_some(),&scoped_visuals)
+        ||scoped_visuals.iter().any(|v|v.voiceover.is_some()||v.efhub_capture.is_some())){
+        return Err(err("Smart subject-safe framing requires an explicitly selected local sourced-video montage"));
+    }
     i.running = true;
     a.cancel.store(false, Ordering::SeqCst);
     event(
@@ -2741,11 +2749,17 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
     }
     let snapshot = a.inner.lock().await.p.clone();
     let fps = snapshot.fps as f64;
-    let total_frames = (g.duration * fps).round() as u32;
-    let duration = total_frames as f64 / fps;
+    let requested_frames = (g.duration * fps).round() as u32;
     let assets = snapshot.assets;
     let visuals = sources::scoped_visuals(&assets, g.visual_asset_ids.as_deref())?;
-    let assigned_audio = audio::assignments(&assets, g.audio_roles.as_ref())?;
+    let video_montage=provider::is_scoped_video_montage(&g.provider,g.visual_asset_ids.is_some(),&visuals);
+    let exact_video_spans=if video_montage{Some(scoped_video_spans(&visuals,requested_frames,snapshot.fps)?)}else{None};
+    let total_frames=exact_video_spans.as_ref().map_or(requested_frames,|s|s.iter().map(|(_,len)|len).sum());
+    let duration=total_frames as f64/fps;
+    if video_montage&&total_frames<requested_frames{
+        job_event(a,"Director","planning",&format!("Selected original videos supply {:.2}s of the requested {:.2}s. Keeping exact available footage without repeats or filler.",duration,g.duration)).await;
+    }
+    let assigned_audio=if video_montage&&g.audio_roles.is_none(){Vec::new()}else{audio::assignments(&assets,g.audio_roles.as_ref())?};
     let narration = assigned_audio
         .iter()
         .find(|(_, r)| *r == audio::AudioRole::Narration)
@@ -2762,7 +2776,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
         skills,
     )
     .await?;
-    if g.provider == "local" && !photo_montage {
+    if g.provider == "local" && !photo_montage && !video_montage {
         for s in &mut plan.scenes {
             g.local_design.apply(&mut s.creative);
             if g.local_design == typography::LocalDesign::Cinema {
@@ -2779,12 +2793,13 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
     for s in &plan.scenes {
         s.creative.validate(visuals.len())?;
     }
-    if photo_montage {
+    if photo_montage||video_montage {
         let order=plan.scenes.iter().enumerate().map(|(k,s)|match_visual(s,&visuals,k)
-            .ok_or("Sourced-photo scene lacks an exact selected image")).collect::<Result<Vec<_>,_>>()?;
+            .ok_or("Sourced montage scene lacks an exact selected visual")).collect::<Result<Vec<_>,_>>()?;
         if order.iter().copied().collect::<std::collections::HashSet<_>>().len()!=visuals.len()
-            || visuals.len()>1&&order.windows(2).any(|p|p[0]==p[1]){
-            return Err("Sourced-photo plan does not cover the distinct selected images".into());
+            || visuals.len()>1&&order.windows(2).any(|p|p[0]==p[1])
+            || video_montage&&(!order.iter().copied().eq(0..visuals.len())||order.len()!=exact_video_spans.as_ref().map_or(0,Vec::len)){
+            return Err("Sourced montage plan does not cover the distinct selected visuals".into());
         }
     }
     // Local fit decisions use explicit cached inspections first, then at most
@@ -2797,7 +2812,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
     if g.provider == "local" && visual::permits_automatic_fit(&g.brief) {
         let mut probes = 0;
         for (k, scene) in plan.scenes.iter().enumerate() {
-            if scene.creative.effects.fit != "cover" || !scene.creative.presentation.is_legacy() {
+            if scene.creative.effects.fit != "cover" || (!scene.creative.presentation.is_legacy()&&!video_montage) {
                 continue;
             }
             let Some(asset) = match_visual(scene, &visuals, k)
@@ -2809,7 +2824,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
             if local_fits.contains_key(&asset.id) {
                 continue;
             }
-            if let Some(fit) = a.visual_inspector.cached_fit(&a.root, asset) {
+            if let Some(fit) = (!video_montage).then(||a.visual_inspector.cached_fit(&a.root,asset)).flatten() {
                 local_fits.insert(asset.id.clone(), Some((fit, "local source inspection")));
             } else if probes < 3 {
                 probes += 1;
@@ -2821,7 +2836,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                 )
                 .await;
                 let measured = tokio::select! {
-                    result=visual::quick_fit(&a.root,asset)=>result.ok(),
+                    result=async{if video_montage{visual::quick_fit_for_aspect(&a.root,asset,9./16.).await}else{visual::quick_fit(&a.root,asset).await}}=>result.ok(),
                     _=async {while !a.cancel.load(Ordering::SeqCst) {sleep(Duration::from_millis(50)).await;}}=>return Err("Editing cancelled before source metadata completed".into()),
                 };
                 local_fits.insert(
@@ -2833,7 +2848,46 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
             }
         }
     }
-    let spans = scene_spans(&plan, total_frames);
+    let mut spans=exact_video_spans.unwrap_or_else(||scene_spans(&plan,total_frames));
+    let mut video_source_in=vec![0u32;visuals.len()];
+    let mut video_verified_fit=vec![None;visuals.len()];
+    if video_montage{
+        for (k,asset) in visuals.iter().enumerate(){
+            job_event(a,"Cut","planning","Measuring bounded original footage windows locally; no inferred action claim").await;
+            let smart=g.scoped_subject_fit&&local_fit_override.is_none()&&visual::permits_automatic_fit(&g.brief);
+            let hook=if smart&&k==0{model::scoped_short_hook_spans(&visuals,&spans,snapshot.fps)}else{None};
+            let mut analysed=footage::scoped_video_analysis(&a.root,asset,spans[k].1,snapshot.fps,&g.brief,smart,hook.as_ref().map(|h|h[0].1),&a.cancel).await?;
+            if analysed.short_hook{
+                let revised=hook.as_ref().ok_or("Short opener has no verified exact duration allocation")?;
+                // Check the exact later clip mutation before accepting new
+                // timings. If the cached fit or effects conflict, preserve
+                // ordinary allocation and rerun without the short option.
+                let mut probe=Clip::new("Media",0.,revised[0].1 as f64/fps,"");
+                probe.asset_id=asset.id.clone();probe.motion=plan.scenes[0].creative.motion.clone();
+                probe.effects=plan.scenes[0].creative.effects.clone();
+                if probe.effects.fit=="cover"&&local_fits.get(&asset.id).and_then(Option::as_ref).is_none_or(|(fit,_)|fit.mode=="contain"){
+                    probe.effects.fit="contain".into();probe.effects.ambient=true;
+                }
+                let preflight=analysed.framing.as_ref().is_some_and(|(v,companion)|scoped_fit::apply_verified_crop(&mut probe,&asset.id,0,revised[0].1,snapshot.fps,false,*companion,Some(v)));
+                if preflight{
+                    spans=hook.ok_or("Short opener has no verified exact duration allocation")?;
+                    job_event(a,"Cut","planning","Verified a readable original opener and redistributed exact frames across the remaining distinct sources.").await;
+                }else{
+                    analysed=footage::scoped_video_analysis(&a.root,asset,spans[k].1,snapshot.fps,&g.brief,smart,None,&a.cancel).await?;
+                }
+            }
+            if smart{job_event(a,"QA","planning",analysed.framing_note).await;}
+            match analysed.window{
+                footage::ScopedWindow::Selected(start,before,after)=>{
+                    video_source_in[k]=start;
+                    job_event(a,"Cut","planning",&format!("Selected a continuous original window at {:.2}s (measured visual cue {:.3} to {:.3}); no retime or repeat.",start as f64/fps,before,after)).await;
+                }
+                footage::ScopedWindow::Original=>{},
+                footage::ScopedWindow::AnalysisUnavailable=>job_event(a,"QA","planning","Optional source window analysis unavailable; retained the validated original start").await,
+            }
+            video_verified_fit[k]=analysed.framing;
+        }
+    }
     job_commit(
         a,
         "Director",
@@ -2852,7 +2906,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
         a,
         "Script",
         "editing",
-        if photo_montage{"Building a visual sequence from the supplied topic, without inferred factual copy"}else{"Writing scene headlines and supporting copy"},
+        if photo_montage||video_montage{"Building a visual sequence from the supplied topic, without inferred factual copy"}else{"Writing scene headlines and supporting copy"},
     )
     .await;
     let n = plan.scenes.len();
@@ -2897,7 +2951,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
         a,
         "Assets",
         "editing",
-        if photo_montage{"Placing selected licensed photos in their ordered visual sequence"}else{"Selecting imported footage and original shape templates"},
+        if photo_montage{"Placing selected licensed photos in their ordered visual sequence"}else if video_montage{"Placing distinct licensed videos in their exact frame budget; no repeats"}else{"Selecting imported footage and original shape templates"},
     )
     .await;
     for (k, s) in plan.scenes.iter().enumerate() {
@@ -2909,11 +2963,10 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
         if let Some(asset) = usable {
             c.asset_id = asset.id.clone();
             if asset.kind == "video" {
-                let available = (asset.duration * fps).floor() / fps;
+                let available = ((asset.duration * fps)+if video_montage{1e-6}else{0.}).floor()/fps;
                 c.duration = dur.min(available);
                 // Reused footage gets a deterministic in-point inside source bounds.
-                c.source_in =
-                    (((available - c.duration) * k as f64 / n.max(1) as f64) * fps).floor() / fps;
+                c.source_in = if video_montage{video_source_in[k]as f64/fps}else{(((available-c.duration)*k as f64/n.max(1)as f64)*fps).floor()/fps};
             }
             c.style = "media".into();
             visual_name = asset.name.clone();
@@ -2937,21 +2990,31 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
             c.effects.fit = mode.into();
             if mode == "cover" { c.effects.ambient = false; }
             fit_note = format!("; explicit local {mode} fit request");
-        } else if c.effects.fit == "cover" && s.creative.presentation.is_legacy() {
-            if let Some((hint, basis)) = usable
-                .and_then(|asset| local_fits.get(&asset.id))
-                .and_then(Option::as_ref)
-            {
-                if hint.mode == "contain" {
-                    c.effects.fit = "contain".into();
-                    fit_note = format!(
-                        "; contain from {basis} (estimated cover crop {:.0}%)",
-                        hint.cover_crop_pct
-                    );
+        } else if c.effects.fit=="cover"&&(s.creative.presentation.is_legacy()||video_montage) {
+            if let Some((hint,basis))=usable.and_then(|asset|local_fits.get(&asset.id)).and_then(Option::as_ref){
+                if hint.mode=="contain"{
+                    c.effects.fit="contain".into();if video_montage{c.effects.ambient=true;}
+                    fit_note=format!("; contain from {basis} (estimated cover crop {:.0}%)",hint.cover_crop_pct);
                 }
+            }else if video_montage{
+                c.effects.fit="contain".into();c.effects.ambient=true;
+                fit_note="; preserve full source; portrait crop metadata unavailable or uncertain".into();
             }
         }
-        let remaining = dur - c.duration;
+        let remaining=dur-c.duration;
+        if video_montage&&(usable.is_none()||c.asset_id.is_empty()||remaining.abs()>1e-6||usable.is_some_and(|a|c.source_in+c.duration>a.duration+1e-6)){
+            return Err("Sourced-video plan exceeded verified source capacity; no filler inserted".into());
+        }
+        if video_montage&&g.scoped_subject_fit&&local_fit_override.is_none()&&visual::permits_automatic_fit(&g.brief)&&c.effects.fit=="contain"{
+            let asset=usable.ok_or("Missing scoped video")?;
+            let applied=video_verified_fit[k].as_ref().is_some_and(|(v,companion)|scoped_fit::apply_verified_crop(&mut c,&asset.id,video_source_in[k],spans[k].1,snapshot.fps,false,*companion,Some(v)));
+            if applied{
+                let v=&video_verified_fit[k].as_ref().unwrap().0;
+                fit_note=format!("; editable subject-safe portrait crop, {}/{} sampled focal boxes, no anatomy/action claim",v.visible,v.total);
+            }else{
+                fit_note.push_str("; smart framing kept the full foreground because a complete sampled crop was not verified");
+            }
+        }
         let next_start = start + c.duration;
         job_commit(
             a,
@@ -3057,8 +3120,8 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                     }
                 }
             }
-            if photo_montage {
-                job_event(a,"Captions","done","No inferred photo captions or factual claims; supplied narration may be transcribed separately").await;
+            if photo_montage||video_montage {
+                job_event(a,"Captions","done","No inferred sourced-media captions or factual claims; supplied narration may be transcribed separately").await;
                 return Ok::<(),String>(());
             }
             job_event(
@@ -3121,6 +3184,8 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                         job_commit(a,"Motion",Command::Update{clip:c},"Added editable gentle still-image movement without enlarging past the media aperture").await?;
                     }
                 }
+            }
+            if photo_montage||video_montage {
                 let opener=((fps*2.6).round()as u32).min(spans[0].1).max(1);
                 let mut title=highlight_overlay(0.,opener as f64/fps,&plan.title,fps,false,false);
                 let t=title.typography.as_mut().unwrap();
@@ -3348,13 +3413,14 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
             return Err(format!("QA found incomplete {track} coverage"));
         }
     }
-    if photo_montage {
+    if photo_montage||video_montage {
         let mut media=i.p.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
         media.sort_by(|a,b|a.start.total_cmp(&b.start));
         let expected=visuals.iter().map(|v|v.id.as_str()).collect::<std::collections::HashSet<_>>();
         let used=media.iter().map(|c|c.asset_id.as_str()).collect::<std::collections::HashSet<_>>();
-        if used!=expected||visuals.len()>1&&media.windows(2).any(|p|p[0].asset_id==p[1].asset_id){
-            return Err("QA found missing, unselected, or adjacent repeated sourced photos".into());
+        if used!=expected||visuals.len()>1&&media.windows(2).any(|p|p[0].asset_id==p[1].asset_id)
+            ||video_montage&&(media.len()!=visuals.len()||!media.iter().map(|c|c.asset_id.as_str()).eq(visuals.iter().map(|v|v.id.as_str()))){
+            return Err("QA found missing, unselected, or repeated sourced visuals".into());
         }
     }
     let count = i.p.clips.len();

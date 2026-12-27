@@ -8,8 +8,25 @@ function link(text,url){const a=htmlTag('a',text);try{const u=new URL(url);if(u.
 function current(){return ctx.getContext();}
 function setBusy(on){busy=on;ctx.changed();syncSources();renderButtons();}
 function status(text,error=false){refs.status.textContent=text;refs.status.classList.toggle('source-error',error);}
+function subjectFitAvailable(){
+ const c=current();
+ return refs.provider.value==='pexels'&&c.planner==='local'&&c.scopedVideoCompatible!==false;
+}
+// Only the automatic continuation of an explicitly selected stock-video
+// scope can request the optional local framing mode. Never infer it from
+// the current project, or let a malformed/mixed source inventory opt in.
+export function scopedSubjectFitPayload(project,ids,provider,requested=false){
+ if(requested!==true||provider!=='local'||!Array.isArray(ids)||ids.length<1||ids.length>3||new Set(ids).size!==ids.length)return {};
+ const assets=project?.assets||[];
+ if(!ids.every(id=>typeof id==='string'&&assets.some(a=>a.id===id&&a.kind==='video'&&typeof a.source?.source_id==='string'&&a.source.source_id.startsWith('pexels:')&&!a.efhub_capture&&!a.voiceover)))return {};
+ return {scoped_subject_fit:true};
+}
 function renderButtons(){
  if(!refs)return;const valid=state?.key===key;
+ const fitAvailable=subjectFitAvailable();
+ refs.subjectFitRow.hidden=!fitAvailable;
+ refs.subjectFit.disabled=!fitAvailable||busy||current().blocked;
+ if(!fitAvailable)refs.subjectFit.checked=false;
  refs.search.disabled=busy;refs.auto.disabled=busy;refs.query.disabled=busy;refs.provider.disabled=busy;
  refs.import.disabled=busy||!valid||!refs.results.querySelector('input:checked');
  refs.close.disabled=busy;refs.reference.hidden=!referenceQuery;
@@ -23,12 +40,11 @@ function renderCredits(){
  }
  refs.credits.hidden=!refs.credits.children.length;
 }
-// Commons recommendations are server metadata hints, never import URLs.
+// Recommendations are server metadata hints, never import URLs.
 // A missing/invalid list cannot silently become the first three results.
 export function selectedSourceDefaults(response,provider){
  const candidates=Array.isArray(response?.candidates)?response.candidates:[];
  const known=new Set(candidates.map(c=>c?.id).filter(id=>typeof id==='string'&&id));
- if(provider==='stock-video')return [...known].slice(0,3);
  const recommended=Array.isArray(response?.recommended_ids)?response.recommended_ids:[];
  return [...new Set(recommended.filter(id=>typeof id==='string'&&known.has(id)))].slice(0,3);
 }
@@ -42,7 +58,7 @@ function renderCandidates(){
   check.addEventListener('change',()=>{if(refs.results.querySelectorAll('input:checked').length>3){check.checked=false;status('Choose up to three sources.',true)}renderButtons()});
   const content=htmlTag('div');
   content.append(htmlTag('strong',c.source.title),htmlTag('span',`${c.source.author||'Creator unspecified'} · ${c.width}×${c.height} · ${Number.isFinite(c.duration)?`${c.duration}s · silent stock MP4`:`${(c.bytes/1024/1024).toFixed(1)} MB`}`));
-  if(state?.provider==='sources'&&recommended.has(c.id))content.append(htmlTag('span','Suggested by title metadata · review the actual source'));
+  if(recommended.has(c.id))content.append(htmlTag('span',state?.provider==='stock-video'?'Suggested by duration, new 9:16 montage fit and stock metadata · review the actual source':'Suggested by title metadata · review the actual source'));
   const links=htmlTag('div','','source-links');links.append(link(c.source.license,c.source.license_url),link('Inspect source',c.source.page));content.append(links);row.append(check,content);refs.results.append(row);
  }
  refs.reference.replaceChildren();
@@ -53,19 +69,23 @@ async function search(auto=false){
  const q=refs.query.value.trim();if(!q){status('Enter the exact public topic you want to search.',true);return}
  if(busy||current().blocked||!current().project)return;
  const opened=current(),project_id=opened.projectId,revision=opened.project.revision;
- const provider=refs.provider.value==='pexels'?'stock-video':'sources';state=null;referenceQuery=q;renderCandidates();setBusy(true);status('Searching licensed visuals…');
+ const provider=refs.provider.value==='pexels'?'stock-video':'sources';
+ const subjectFit=auto&&subjectFitAvailable()&&refs.subjectFit.checked; // capture before asynchronous search/import
+ state=null;referenceQuery=q;renderCandidates();setBusy(true);status('Searching licensed visuals…');
  try{
-  const response=await ctx.api(`/api/${provider}/search`,{query:q,project_id,revision});
+  const target=opened.targetDuration;
+  const duration=provider==='stock-video'&&Number.isFinite(target)&&target>=5&&target<=60?{target_duration:target}:{};
+  const response=await ctx.api(`/api/${provider}/search`,{query:q,project_id,revision,...duration});
   if(current().projectId!==project_id||current().project?.revision!==revision)throw Error('Project changed; search again');
   state={key:`${project_id}:${revision}`,response,query:q,provider};renderCandidates();
   if(!response.candidates.length){status('No eligible visuals found within the bounded search. Try a broader topic or inspect reference links.');return}
   const suggested=selectedSourceDefaults(response,provider);
-  status(`${response.candidates.length} eligible visual results (${response.discovery||(provider==='stock-video'?'Pexels':'Wikimedia Commons')}). ${provider==='stock-video'?'Review the first three stock clips.':suggested.length?`Suggested ${suggested.length} distinct title-metadata matches; review source links. This is not visual recognition.`:'No valid suggestions; choose sources manually.'}`);
-  if(auto&&suggested.length)await importSelected(true);
+  status(`${response.candidates.length} eligible visual results (${response.discovery||(provider==='stock-video'?'Pexels':'Wikimedia Commons')}). ${provider==='stock-video'?(suggested.length?`Suggested ${suggested.length} stock clips using estimated duration, new 9:16 montage fit and provider metadata. Review actual source links; footage is verified only after import.`:'No valid suggestions; choose sources manually.'):suggested.length?`Suggested ${suggested.length} distinct title-metadata matches; review source links. This is not visual recognition.`:'No valid suggestions; choose sources manually.'}`);
+  if(auto&&suggested.length)await importSelected(true,subjectFit);
  }catch(e){status(e.message,true)}
  finally{setBusy(false)}
 }
-async function importSelected(generate=false){
+async function importSelected(generate=false,subjectFit=false){
  const snap=state;
  if(!snap||snap.key!==key)throw Error('Search again before importing');
  const ids=generate?selectedSourceDefaults(snap.response,snap.provider):[...refs.results.querySelectorAll('input:checked')].slice(0,3).map(x=>x.value);
@@ -80,7 +100,7 @@ async function importSelected(generate=false){
   if(current().projectId!==projectId||current().project?.revision!==response.revision)throw Error('Sources imported, but the project changed. Generate manually when ready.');
   state=null;renderCandidates();renderCredits();
   status(`Imported ${response.assets.length} licensed visuals. Credits are saved with this project.`);
-  if(generate){refs.dialog.close();setBusy(false);await ctx.generate(snap.query,response.assets.map(a=>a.id));}
+  if(generate){refs.dialog.close();setBusy(false);await ctx.generate(snap.query,response.assets.map(a=>a.id),subjectFit&&snap.provider==='stock-video');}
  }catch(e){state=null;renderCandidates();status(e.message,true)}
  finally{setBusy(false)}
 }
@@ -94,11 +114,11 @@ export function initSources(options){
  document.querySelector('.assets>.pills').append(button);
  const dialog=document.createElement('dialog');dialog.id='webSourceDialog';
  // Static markup only; all external metadata uses textContent.
- dialog.innerHTML=`<h2>Find visuals for a topic</h2><p class="muted">Only the public topic below is sent to the selected source. No project files or filenames are sent. Wikimedia Commons may use Openverse for discovery; optional Pexels returns bounded silent stock videos. The Pexels key is server-side only. YouTube links remain references only.</p><label for="sourceProvider">Source <select id="sourceProvider"><option value="commons">Wikimedia Commons images / Openverse</option><option value="pexels">Pexels silent stock videos (server API key)</option></select></label><p><a href="https://www.pexels.com" target="_blank" rel="noopener noreferrer">Stock footage provided by Pexels</a></p><label for="sourceTopic">Search topic</label><input id="sourceTopic" maxlength="160" placeholder="e.g. monsoon waterfalls in Kerala"><div class="source-actions"><button id="sourceSearch" type="button">Search &amp; review</button><button id="sourceAuto" class="primary" type="button">Find + generate edit</button></div><p class="muted">Find + generate automatically imports up to 3 eligible visuals (Commons uses distinct title-metadata suggestions, not visual recognition; Pexels uses its existing search order), uses this topic as the creative brief, and replaces the current timeline (undo available). Check licenses/source pages before publishing; exported source credits must accompany the video.</p><div id="sourceStatus" role="status"></div><div id="sourceResults" class="source-results"></div><div id="sourceReferences" class="source-links" hidden></div><h3>Imported source credits</h3><ul id="sourceCredits" class="source-credits"></ul><div class="source-actions"><button id="sourceCopy" type="button">Save credits</button><button id="sourceClose" type="button">Close</button><button class="primary" id="sourceImport" type="button" disabled>Import selected</button></div>`;
+ dialog.innerHTML=`<h2>Find visuals for a topic</h2><p class="muted">Only the public topic below is sent to the selected source. New 9:16 montage dimensions and selected target duration are used locally for stock recommendations, never sent to Pexels. No project files or filenames are sent. Wikimedia Commons may use Openverse for discovery; optional Pexels returns bounded silent stock videos. The Pexels key is server-side only. YouTube links remain references only.</p><label for="sourceProvider">Source <select id="sourceProvider"><option value="commons">Wikimedia Commons images / Openverse</option><option value="pexels">Pexels silent stock videos (server API key)</option></select></label><p><a href="https://www.pexels.com" target="_blank" rel="noopener noreferrer">Stock footage provided by Pexels</a></p><label for="sourceTopic">Search topic</label><input id="sourceTopic" maxlength="160" placeholder="e.g. monsoon waterfalls in Kerala"><div class="source-actions"><button id="sourceSearch" type="button">Search &amp; review</button><button id="sourceAuto" class="primary" type="button">Find + generate edit</button></div><div id="sourceSubjectFitRow" hidden><label><input id="sourceSubjectFit" type="checkbox" disabled> Smart subject-safe portrait framing (use full source if crop is uncertain)</label><p class="muted">Optional local framing for the automatic stock-video edit; does not change search or import. Sampled evidence is not guaranteed subject detection.</p></div><p class="muted">Find + generate automatically imports up to 3 eligible visuals (Commons uses distinct title-metadata suggestions, not visual recognition; Pexels locally ranks estimated duration, new 9:16 montage fit and provider metadata; manual results remain in provider order), uses this topic as the creative brief, and replaces the current timeline (undo available). Check licenses/source pages before publishing; exported source credits must accompany the video.</p><div id="sourceStatus" role="status"></div><div id="sourceResults" class="source-results"></div><div id="sourceReferences" class="source-links" hidden></div><h3>Imported source credits</h3><ul id="sourceCredits" class="source-credits"></ul><div class="source-actions"><button id="sourceCopy" type="button">Save credits</button><button id="sourceClose" type="button">Close</button><button class="primary" id="sourceImport" type="button" disabled>Import selected</button></div>`;
  document.body.append(dialog);
  const creditLink=htmlTag('a','↓ Source credits');creditLink.id='sourceExportLink';creditLink.hidden=true;creditLink.download='edit-genjutsu-source-credits.txt';$('resultLink').after(creditLink);
- refs={button,dialog,query:$('sourceTopic'),provider:$('sourceProvider'),search:$('sourceSearch'),auto:$('sourceAuto'),status:$('sourceStatus'),results:$('sourceResults'),reference:$('sourceReferences'),credits:$('sourceCredits'),copy:$('sourceCopy'),close:$('sourceClose'),import:$('sourceImport'),creditLink};
- button.onclick=()=>{if(current().blocked||busy||!current().project)return;refs.query.value='';refs.provider.value='commons';state=null;referenceQuery='';renderCandidates();renderCredits();status('');dialog.showModal();refs.query.focus()};
+ refs={button,dialog,query:$('sourceTopic'),provider:$('sourceProvider'),search:$('sourceSearch'),auto:$('sourceAuto'),subjectFitRow:$('sourceSubjectFitRow'),subjectFit:$('sourceSubjectFit'),status:$('sourceStatus'),results:$('sourceResults'),reference:$('sourceReferences'),credits:$('sourceCredits'),copy:$('sourceCopy'),close:$('sourceClose'),import:$('sourceImport'),creditLink};
+ button.onclick=()=>{if(current().blocked||busy||!current().project)return;refs.query.value='';refs.provider.value='commons';refs.subjectFit.checked=false;state=null;referenceQuery='';renderCandidates();renderCredits();status('');dialog.showModal();refs.query.focus()};
  refs.provider.onchange=()=>{state=null;renderCandidates();status('')};
  refs.search.onclick=()=>void search(false);
  refs.auto.onclick=()=>void search(true);

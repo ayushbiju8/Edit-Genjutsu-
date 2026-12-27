@@ -60,6 +60,9 @@ pub struct SearchRequest {
     query: String,
     project_id: String,
     revision: u64,
+    // Local ranking only; never forwarded to Pexels.
+    #[serde(default)]
+    target_duration: Option<f64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -149,6 +152,53 @@ fn parse(v: &Value) -> Option<Candidate> {
         },
         download,
     })
+}
+// Keep the review list in upstream order. Compare all subsets of at most
+// three bounded candidates, using estimated source coverage before visual
+// metadata fit. Duration and dimensions are unverified until import; no
+// assumption about subject content, license suitability or usable subclips.
+fn recommended_ids(candidates: &[Candidate], width: u32, height: u32, duration: f64) -> Vec<String> {
+    if candidates.is_empty() || width == 0 || height == 0 || !duration.is_finite() || duration <= 0. {
+        return vec![];
+    }
+    let aspect = width as f64 / height as f64;
+    let scores = candidates.iter().enumerate().map(|(i,c)| {
+        let ratio = c.width as f64 / c.height as f64 / aspect;
+        let fit = ratio.min(1. / ratio); // fraction of source retained by a cover crop
+        let rank = 1. - i as f64 / candidates.len().saturating_sub(1).max(1) as f64;
+        let quality = (c.width.min(c.height) as f64 / 720.).min(1.);
+        0.70 * fit + 0.20 * rank + 0.10 * quality
+    }).collect::<Vec<_>>();
+    let mut best: Option<(bool, f64, f64, Vec<usize>)> = None;
+    // Search is already capped to MAX_RESULTS, so at most 175 subsets.
+    let mut consider = |indices: &[usize]| {
+        let seconds = indices.iter().map(|&i| candidates[i].duration).sum::<f64>();
+        let feasible = seconds + 1e-6 >= duration;
+        let coverage = seconds.min(duration);
+        // Duration-weighted visual preference avoids letting one very short
+        // well-shaped clip mask a much longer visibly mismatched selection.
+        let score = indices.iter().map(|&i| scores[i] * candidates[i].duration).sum::<f64>() / seconds;
+        let better = best.as_ref().is_none_or(|(old_feasible,old_coverage,old_score,old_indices)| {
+            feasible.cmp(old_feasible)
+                .then(coverage.total_cmp(old_coverage))
+                .then(score.total_cmp(old_score))
+                // Equal quality/coverage: avoid an unnecessary download.
+                .then(old_indices.len().cmp(&indices.len()))
+                .then(old_indices.as_slice().cmp(indices))
+                .is_gt()
+        });
+        if better { best=Some((feasible,coverage,score,indices.to_vec())); }
+    };
+    for i in 0..candidates.len() {
+        consider(&[i]);
+        for j in i+1..candidates.len() {
+            consider(&[i,j]);
+            for k in j+1..candidates.len() { consider(&[i,j,k]); }
+        }
+    }
+    let mut indices=best.map(|(_,_,_,v)|v).unwrap_or_default();
+    indices.sort_by(|&a,&b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    indices.into_iter().map(|i|candidates[i].id.clone()).collect()
 }
 async fn request(
     client: &Client,
@@ -250,6 +300,9 @@ pub async fn search(
         .try_acquire()
         .map_err(|_| conflict("Another web source request is running"))?;
     let query = sources::valid_query(&req.query).map_err(err)?;
+    if req.target_duration.is_some_and(|n| !n.is_finite() || !(5. ..=60.).contains(&n)) {
+        return Err(err("Choose a target duration between 5 and 60 seconds"));
+    }
     {
         let i = a.inner.lock().await;
         sources::exact_context(&i, &headers, &req.project_id, req.revision)?;
@@ -284,7 +337,11 @@ pub async fn search(
         .take(MAX_RESULTS)
         .collect();
     let id = Uuid::new_v4().simple().to_string();
-    let result = json!({"search_id":id,"candidates":results});
+    let target=req.target_duration.unwrap_or(i.p.duration.clamp(5.,60.));
+    // The ordinary source-generated montage resets to the portrait preset.
+    // Do not rank against a prior landscape timeline that will be replaced.
+    let recommended_ids=recommended_ids(&results,1080,1920,target);
+    let result = json!({"search_id":id,"candidates":results,"recommended_ids":recommended_ids});
     *a.stock_video.search.lock().await = Some(Search {
         id,
         project_id: req.project_id,
@@ -561,6 +618,27 @@ mod tests {
         f["duration"] = json!(600);
         assert!(parse(&f).is_none());
     }
+    #[test]
+    fn recommendations_prioritize_coverage_then_aspect_and_return_only_real_ids() {
+        let c=|id:&str,w:u64,h:u64,d:f64| {
+            let mut candidate=parse(&fixture(LINK)).unwrap();
+            candidate.id=id.into();candidate.width=w;candidate.height=h;candidate.duration=d;candidate
+        };
+        let candidates=vec![
+            c("wide1",1280,720,15.),c("wide2",1280,720,15.),
+            c("tall1",720,1280,12.),c("tall2",720,1280,12.),c("tall3",720,1280,12.),
+        ];
+        assert_eq!(recommended_ids(&candidates,1080,1920,30.),vec!["tall1","tall2","tall3"]);
+        assert_eq!(recommended_ids(&candidates,1920,1080,30.),vec!["wide1","wide2"]);
+        // When portrait-only cannot cover the target, a feasible mixed
+        // selection wins; if no set can cover, maximize available seconds.
+        let mixed=candidates[..4].to_vec();
+        let ids=recommended_ids(&mixed,1080,1920,40.);
+        assert_eq!(ids.len(),3);assert!(ids.contains(&"wide1".into()));assert!(ids.contains(&"wide2".into()));
+        assert_eq!(recommended_ids(&mixed,1080,1920,60.),ids);
+        assert_eq!(recommended_ids(&[],1080,1920,30.),Vec::<String>::new());
+        assert_eq!(candidates.iter().map(|x|x.id.as_str()).collect::<Vec<_>>(),vec!["wide1","wide2","tall1","tall2","tall3"]);
+    }
     #[tokio::test]
     async fn rejects_audio_and_corrupt_and_accepts_silent_video() {
         let dir = std::env::temp_dir().join(format!("eg-stock-test-{}", Uuid::new_v4()));
@@ -690,11 +768,14 @@ mod tests {
                     query: "public synthetic fixture".into(),
                     project_id: active.clone(),
                     revision,
+                    target_duration: Some(30.),
                 }),
             )
             .await
             .unwrap();
             assert_eq!(result["candidates"].as_array().unwrap().len(), 1);
+            assert_eq!(result["recommended_ids"],json!([result["candidates"][0]["id"]]));
+
             assert!(!result.to_string().contains(LINK));
             let req = ImportRequest {
                 project_id: active.clone(),
@@ -738,6 +819,26 @@ mod tests {
             let credit = sources::credits(&p).unwrap();
             assert!(credit.contains("Fixture author on Pexels"));
             assert!(credit.contains("https://www.pexels.com/license/"));
+            let stop=AtomicBool::new(false);
+            assert_eq!(crate::footage::scoped_video_window(&root,asset,30,30,"keep original opening",&stop).await.unwrap(),crate::footage::ScopedWindow::Original);
+            assert!(crate::footage::scoped_video_window(&root,asset,90,30,"keep original opening",&stop).await.is_err());
+            // Native generation receives the actual imported, fully decoded
+            // silent fixture. It may shorten a requested 15s, never fabricate
+            // a visual tail or duplicate the two-second source.
+            let g:crate::Generate=serde_json::from_value(json!({
+                "brief":"public synthetic stock fixture","provider":"local","duration":15,
+                "visual_asset_ids":[asset.id.clone()],"audio_roles":{}
+            })).unwrap();
+            crate::run_workers(&a,g,&[]).await.unwrap();
+            let saved=crate::projects::load(&root,&active).unwrap().project;
+            assert!((saved.duration-2.).abs()<1./saved.fps as f64+1e-6);
+            let media=saved.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
+            let scenes=saved.clips.iter().filter(|c|c.track=="Scenes").collect::<Vec<_>>();
+            assert_eq!(media.len(),1);assert_eq!(scenes.len(),1);
+            assert_eq!(media[0].asset_id,asset.id);assert_eq!(media[0].source_in,0.);
+            assert_eq!(media[0].duration,saved.duration);assert_eq!(scenes[0].duration,saved.duration);
+            assert_eq!(media[0].effects.fit,"contain");assert!(media[0].effects.ambient);
+            assert!(!saved.clips.iter().any(|c|matches!(c.track.as_str(),"Voice"|"Music"|"SFX"|"Captions")));
         }
         drop(a);
         fs::remove_dir_all(root).unwrap();
