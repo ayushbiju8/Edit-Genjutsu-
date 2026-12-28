@@ -354,11 +354,23 @@ fn scoped_subject_candidates(r:&crate::semantic::Ranked,quality:&[f64],source:u3
     if out.windows(2).any(|w|w[0].hint!=w[1].hint){return vec![]}
     out
 }
+fn scoped_phase(cuts:&[(u32,u32)],start:u32)->usize{cuts.iter().filter(|(_,hi)|*hi<=start).count()}
+/// Keep the top-ranked proposal, then deliberately test a different final
+/// source phase if available. Two near-identical coarse peaks in one
+/// phase are not independent candidate evidence.
+fn scoped_phase_diverse_pairs(pairs:&[(ScopedCandidate,ScopedCandidate)],cuts:&[(u32,u32)])->Vec<(ScopedCandidate,ScopedCandidate)>{
+    let Some(&first)=pairs.first()else{return vec![]};
+    let phase=|c:ScopedCandidate|scoped_phase(cuts,c.start);
+    let other=pairs.iter().copied().skip(1).find(|(_,b)|phase(*b)!=phase(first.1))
+        .or_else(||pairs.iter().copied().skip(1).find(|(a,_)|phase(*a)!=phase(first.0)))
+        .or_else(||pairs.iter().copied().skip(1).find(|p|*p!=first));
+    std::iter::once(first).chain(other).collect()
+}
 /// Coarse detector evidence proposes windows only. A single positive
 /// spatial equipment association can justify checking an interval; sparse
 /// misses are not absence evidence, and no candidate can win without the
 /// later same-track dense verification.
-fn scoped_coarse_candidates(o:&crate::detection::Observations,values:&[f64],quality:&[f64],duration:f64,source:u32,len:u32,alt:Option<u32>,fps:u32,cuts:&[(u32,u32)],skip:u32,baseline:u32,hint:ScopedHint,extra_phases:usize)->Vec<ScopedCandidate>{
+fn scoped_coarse_candidates(o:&crate::detection::Observations,values:&[f64],quality:&[f64],duration:f64,source:u32,len:u32,alt:Option<u32>,fps:u32,cuts:&[(u32,u32)],skip:u32,baseline:u32,hint:ScopedHint,extra_phases:usize,phase_diverse:bool)->Vec<ScopedCandidate>{
     if values.is_empty()||values.len()!=quality.len()||len==0||len>source||fps==0||hint.1.is_none(){return vec![]}
     let support=crate::subject_track::support_grid(o,o.aspect(),duration,values.len());
     let pair=crate::subject_track::companion_grid(o,duration,values.len());
@@ -385,7 +397,12 @@ fn scoped_coarse_candidates(o:&crate::detection::Observations,values:&[f64],qual
         if let Some(c)=options.first(){out.push(*c)}
         // If no alternate duration is possible, test a second genuinely
         // different continuous phase rather than trusting one coarse peak.
-        if alt.is_none(){for _ in 0..extra_phases.min(3){if let Some(c)=options.iter().find(|c|out.iter().all(|p|c.start+c.len<=p.start||p.start+p.len<=c.start)){out.push(*c)}else{break}}}
+        if alt.is_none(){for _ in 0..extra_phases.min(3){
+            let disjoint=|c:&&ScopedCandidate|out.iter().all(|p|c.start+c.len<=p.start||p.start+p.len<=c.start);
+            let next=if phase_diverse{options.iter().filter(disjoint).find(|c|out.iter().all(|p|scoped_phase(cuts,c.start)!=scoped_phase(cuts,p.start)))}else{None}
+                .or_else(||options.iter().find(disjoint));
+            if let Some(c)=next{out.push(*c)}else{break}
+        }}
     }
     out
 }
@@ -405,6 +422,18 @@ fn scoped_contain_track_score(v:&crate::subject_track::VerifiedShot,companion:bo
     let height=(v.median_height/0.25).clamp(0.,1.);
     let endpoint=((if closing{v.closing_height}else{v.opening_height.min(v.closing_height)})/0.25).clamp(0.,1.);
     Some(0.5*coverage+0.20*height+0.15*endpoint+if companion{0.15*equip}else{0.15*coverage})
+}
+/// Stricter selection-only evidence for a generic-person similarity conflict.
+/// No competing equipment hypothesis is overridden and this is never a
+/// crop permission. Both endpoint coverage and repeated observed pairing
+/// must be substantial before departing from the ordinary window.
+fn scoped_adjudicated_track_score(v:&crate::subject_track::VerifiedShot,closing:bool,lo:f64,hi:f64)->Option<f64>{
+    let score=scoped_contain_track_score(v,true,closing,lo,hi)?;
+    if v.total<10||v.tracked*10<v.total*9||v.visible*100<v.total*85||v.companion_visible<4||v.companion_visible*5<v.tracked*2{return None}
+    let mut third=[0usize;3];
+    for sample in &v.samples{if sample.companion.is_some(){let i=(((sample.time-lo)/(hi-lo)*3.).floor()as usize).min(2);third[i]+=1;}}
+    if third.iter().filter(|x|**x>0).count()<2||closing&&third[2]==0{return None}
+    Some(score)
 }
 /// Scoped source selection is advisory, but integrity/capacity checks are
 /// mandatory even when the user opts out of analysis or an optional model
@@ -435,6 +464,7 @@ pub struct ScopedAnalysis{
     pub subject_selection_note:bool,
     pub closing_pair:Option<[ScopedSegment;2]>,
     pub intermediate:Option<crate::subject_track::IntermediateCrop>,
+    pub force_contain:bool,
     pub selection_diagnostics:Vec<String>,
 }
 pub async fn scoped_video_window(root:&Path,asset:&Asset,len:u32,fps:u32,brief:&str,cancel:&AtomicBool)->Result<ScopedWindow,String>{
@@ -461,7 +491,7 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
         let crop_requested=smart_fit&&crate::visual::permits_automatic_fit(brief)
             &&(aspect/(9./16.)).min((9./16.)/aspect)<0.8&&len>=fps/2&&len<=fps*7;
         let choose=!keep_reference_opening(brief)&&source-len>=fps/4;
-        if !choose&&!crop_requested{return Ok(ScopedAnalysis{window:ScopedWindow::Original,framing:None,short_hook:false,framing_note:"not requested",selected_frames:len,subject_selection_note:false,closing_pair:None,intermediate:None,selection_diagnostics:vec![]})}
+        if !choose&&!crop_requested{return Ok(ScopedAnalysis{window:ScopedWindow::Original,framing:None,short_hook:false,framing_note:"not requested",selected_frames:len,subject_selection_note:false,closing_pair:None,intermediate:None,force_contain:false,selection_diagnostics:vec![]})}
         let pixels=video_samples(&path,duration,cancel).await?;
         let (raw,quality,_)=signal_analysis(&pixels,&[],duration);
         let canonical=path.canonicalize().map_err(|_|"Original sourced footage unavailable")?;
@@ -486,7 +516,7 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
             if let Some((s,v))=best{window=ScopedWindow::Selected(s,baseline,v);}
         }
         let mut start=match window{ScopedWindow::Selected(s,_,_)=>s,_=>0};
-        let mut selected_frames=len;let mut subject_selection_note=false;let mut verified_equipment_route=None;let mut closing_coarse=None;let mut closing_pair=None;let mut selection_diagnostics=Vec::new();
+        let mut selected_frames=len;let mut subject_selection_note=false;let mut verified_equipment_route=None;let mut closing_coarse=None;let mut closing_pair=None;let mut closing_adjudication=false;let mut force_contain=false;let mut selection_diagnostics=Vec::new();
         if smart_fit&&choose&&later_subject&&len<=fps*7{
             if let Some(r)=ranked.as_ref(){
                 let mut candidates=scoped_subject_candidates(r,&quality,source,len,later_alt,fps,&cuts,skip,start,brief);
@@ -500,7 +530,7 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
                     if let Ok(o)=samples{
                         if (o.aspect()/aspect-1.).abs()<=0.025{
                             if closing&&len>=fps*5&&len<=fps*7{closing_coarse=Some((o.clone(),route));}
-                            for c in scoped_coarse_candidates(&o,values,&quality,duration,source,len,later_alt,fps,&cuts,skip,start,route,1){
+                            for c in scoped_coarse_candidates(&o,values,&quality,duration,source,len,later_alt,fps,&cuts,skip,start,route,1,false){
                                 if candidates.len()>=4{break}
                                 if !r.scoped_route_conflicts(brief,c.start as f64/fps as f64,(c.start+c.len)as f64/fps as f64,c.hint)&&!candidates.iter().any(|p|p.start==c.start&&p.len==c.len){candidates.push(c)}
                             }
@@ -546,6 +576,22 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
                 }
             }
         }
+        // A generic-person visual similarity in the old window cannot
+        // prohibit probing a different, cut-separated source phase. If
+        // the ordinary final-beat selection could not even route a probe,
+        // allow one bounded independent equipment scan for an explicitly
+        // broad outdoor topic. Candidate hard conflicts remain forbidden,
+        // and this path can only select contained footage, never crop.
+        if smart_fit&&choose&&later_subject&&closing&&!subject_selection_note&&closing_coarse.is_none()&&len>=fps*5&&len<=fps*7&&crate::semantic::scoped_broad_outdoor_request(brief){
+            if let Some(route)=asset.source.as_ref().and_then(|p|crate::semantic::scoped_source_equipment_route(brief,p)).filter(|route|ranked.as_ref().is_some_and(|r|r.scoped_route_conflict_level(brief,start as f64/fps as f64,(start+len)as f64/fps as f64,*route)==crate::semantic::ScopedRouteConflict::GenericPerson)){
+                let samples=if duration<=60.{crate::detection::infer_ranges_with_companion(&canonical,duration,route.0,route.1,&[(0.,duration)],cancel).await?}
+                    else{crate::detection::infer_with_companion(&canonical,duration,route.0,route.1,cancel).await?};
+                if let Ok(o)=samples{if (o.aspect()/aspect-1.).abs()<=0.025{
+                    closing_coarse=Some((o,route));closing_adjudication=true;
+                    selection_diagnostics.push("Independent equipment probe for alternate closing phases; selection-only, full source preserved.".into());
+                }}
+            }
+        }
         // A final beat can contain two genuine disjoint original
         // intervals only when neither the ordinary full window nor a
         // continuous alternative has established adequate subject evidence.
@@ -553,16 +599,20 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
         if smart_fit&&choose&&closing&&!subject_selection_note{
             if let Some((coarse,route))=closing_coarse{
                 if let Some(r)=ranked.as_ref(){
-                    let mut splits=vec![len/2,fps*2,len-fps*2];
+                    let admissible=|c:&ScopedCandidate|{
+                        let level=r.scoped_route_conflict_level(brief,c.start as f64/fps as f64,(c.start+c.len)as f64/fps as f64,route);
+                        if closing_adjudication{level!=crate::semantic::ScopedRouteConflict::Hard}else{level==crate::semantic::ScopedRouteConflict::None}
+                    };
+                    let full=if closing_adjudication{scoped_coarse_candidates(&coarse,values,&quality,duration,source,len,None,fps,&cuts,skip,start,route,1,true).into_iter().filter(admissible).collect::<Vec<_>>()}else{vec![]};
+                    let mut splits=vec![len/2,fps*2,len-fps*2];if len>=fps*6{splits.extend([fps*3,len-fps*3]);}
                     splits.sort_unstable();splits.dedup();let mut pairs=Vec::new();
                     for first_len in splits{
                         let second_len=len-first_len;
                         if first_len<fps*2||second_len<fps*2{continue}
-                        let first=scoped_coarse_candidates(&coarse,values,&quality,duration,source,first_len,None,fps,&cuts,skip,start,route,3);
-                        let second=scoped_coarse_candidates(&coarse,values,&quality,duration,source,second_len,None,fps,&cuts,skip,start,route,3);
+                        let first=scoped_coarse_candidates(&coarse,values,&quality,duration,source,first_len,None,fps,&cuts,skip,start,route,3,closing_adjudication);
+                        let second=scoped_coarse_candidates(&coarse,values,&quality,duration,source,second_len,None,fps,&cuts,skip,start,route,3,closing_adjudication);
                         for a in &first{for b in &second{
-                            if a.start+a.len+fps/4>b.start||r.scoped_route_conflicts(brief,a.start as f64/fps as f64,(a.start+a.len)as f64/fps as f64,route)
-                                ||r.scoped_route_conflicts(brief,b.start as f64/fps as f64,(b.start+b.len)as f64/fps as f64,route){continue}
+                            if a.start+a.len+fps/4>b.start||!admissible(a)||!admissible(b){continue}
                             pairs.push((*a,*b));
                         }}
                     }
@@ -570,10 +620,23 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
                     // alternative pair plans in one capped dense scan.
                     pairs.sort_by(|(a,b),(c,d)|(0.45*c.rank+0.55*d.rank).total_cmp(&(0.45*a.rank+0.55*b.rank)));
                     pairs.dedup_by(|(a,b),(c,d)|a.start==c.start&&a.len==c.len&&b.start==d.start&&b.len==d.len);
-                    pairs.truncate(2);
+                    if closing_adjudication{pairs=scoped_phase_diverse_pairs(&pairs,&cuts);}else{pairs.truncate(2);}
                     selection_diagnostics.push(format!("Closing beat: {} disjoint pair proposal(s); dense verification required.",pairs.len()));
-                    if !pairs.is_empty(){
-                        let mut ranges=pairs.iter().flat_map(|(a,b)|[(a.start,a.start+a.len),(b.start,b.start+b.len)]).chain(std::iter::once((start,start+len))).collect::<Vec<_>>();
+                    if !pairs.is_empty()||!full.is_empty(){
+                        // Coarse sampling proposes a phase, not the exact
+                        // boundary. For selection-only adjudication acquire
+                        // modest original-source handles within the same
+                        // detected uninterrupted phase; refine exact frame
+                        // windows only from those dense positive samples.
+                        let handles=|c:ScopedCandidate|{
+                            let mut lo=c.start;let mut hi=c.start+c.len;
+                            if closing_adjudication{
+                                for _ in 0..fps/2{if lo>skip&&source_window_clear(&cuts,lo-1,hi-lo+1){lo-=1}else{break}}
+                                for _ in 0..fps{if hi<source&&source_window_clear(&cuts,lo,hi-lo+1){hi+=1}else{break}}
+                            }
+                            (lo,hi)
+                        };
+                        let mut ranges=pairs.iter().flat_map(|(a,b)|[handles(*a),handles(*b)]).chain(full.iter().map(|c|handles(*c))).chain(std::iter::once((start,start+len))).collect::<Vec<_>>();
                         ranges.sort_unstable();let mut merged=Vec::<(u32,u32)>::new();
                         for (lo,hi) in ranges{if let Some(last)=merged.last_mut(){if lo<=last.1{last.1=last.1.max(hi);continue}}merged.push((lo,hi));}
                         let ranges=merged.iter().map(|&(lo,hi)|(lo as f64/fps as f64,hi as f64/fps as f64)).collect::<Vec<_>>();
@@ -581,21 +644,66 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
                             if (o.aspect()/aspect-1.).abs()<=0.025{
                                 let measure=|s:u32,n:u32,last:bool|{
                                     let lo=s as f64/fps as f64;let d=n as f64/fps as f64;
-                                    crate::subject_track::verify_shot(&o,o.aspect(),lo,d,fps,false).and_then(|v|scoped_contain_track_score(&v,true,last,lo,lo+d))
+                                    let track=crate::subject_track::verify_shot(&o,o.aspect(),lo,d,fps,false).and_then(|v|if closing_adjudication{scoped_adjudicated_track_score(&v,last,lo,lo+d)}else{scoped_contain_track_score(&v,true,last,lo,lo+d)});
+                                    // A selection-only interval may feature a
+                                    // different rider in different snapshots.
+                                    // Repeated actual paired geometry suffices
+                                    // to review a full-source cut, but NOT to
+                                    // authorize tracking crop or identity.
+                                    track.or_else(||if closing_adjudication{crate::subject_track::contained_equipment_evidence(&o,lo,d,last).map(|v|v.readability)}else{None})
                                 };
                                 let baseline=if source_window_clear(&cuts,start,len){measure(start,len,true)}else{None};
+                                let mut full_best=None;
+                                for c in full{if let Some(score)=measure(c.start,c.len,true){if baseline.is_none_or(|z|score>=z+0.12)&&full_best.as_ref().is_none_or(|&(_,old)|score>old){full_best=Some((c,score));}}}
                                 let mut best=None;
+                                let mut cache=std::collections::HashMap::<(u32,u32,bool),Option<f64>>::new();
+                                let mut cached=|s:u32,n:u32,last:bool|*cache.entry((s,n,last)).or_insert_with(||measure(s,n,last));
+                                let mut checked=0usize;let mut accepted=0usize;
                                 for (a,b) in pairs{
-                                    let Some(x)=measure(a.start,a.len,false)else{continue};
-                                    let Some(y)=measure(b.start,b.len,true)else{continue};
-                                    let score=0.45*x+0.55*y;
-                                    if baseline.is_some_and(|z|score<z+0.12){continue}
-                                    if best.as_ref().is_none_or(|&(_,_,prior)|score>prior){best=Some((a,b,score))}
+                                    selection_diagnostics.push(format!("Closing coarse pair {:.2}+{:.2}s and {:.2}+{:.2}s.",a.start as f64/fps as f64,a.len as f64/fps as f64,b.start as f64/fps as f64,b.len as f64/fps as f64));
+                                    let ha=handles(a);let hb=handles(b);
+                                    let step=(fps/6).max(1);
+                                    let mut lengths=vec![a.len];
+                                    if closing_adjudication{
+                                        lengths.extend([a.len.saturating_sub(fps/2),a.len.saturating_add(fps/2),a.len.saturating_sub(fps),a.len.saturating_add(fps)]);
+                                    }
+                                    lengths.sort_unstable();lengths.dedup();
+                                    for n in lengths{
+                                        if n<fps*2||n>len-fps*2{continue}
+                                        let m=len-n;let mut aa=vec![a.start];let mut bb=vec![b.start];
+                                        if closing_adjudication{
+                                            if ha.1-ha.0>=n{aa.extend((ha.0..=ha.1-n).step_by(step as usize));}
+                                            if hb.1-hb.0>=m{bb.extend((hb.0..=hb.1-m).step_by(step as usize));}
+                                        }
+                                        aa.sort_unstable();aa.dedup();bb.sort_unstable();bb.dedup();
+                                        for x in aa{
+                                            let ca=ScopedCandidate{start:x,len:n,..a};
+                                            if x<ha.0||x+n>ha.1||!admissible(&ca)||!source_window_clear(&cuts,x,n){continue}
+                                            let q=window_score(&quality,source,x,n);
+                                            if closing_adjudication&&(q<0.40||q+0.12<window_score(&quality,source,start,n)){continue}
+                                            let Some(sx)=cached(x,n,false)else{checked+=1;continue};
+                                            for y in &bb{
+                                                let cb=ScopedCandidate{start:*y,len:m,..b};
+                                                if *y<hb.0||*y+m>hb.1||x+n+fps/4>*y||!admissible(&cb)||!source_window_clear(&cuts,*y,m){continue}
+                                                let q=window_score(&quality,source,*y,m);
+                                                if closing_adjudication&&(q<0.40||q+0.12<window_score(&quality,source,start,m)){continue}
+                                                checked+=1;let Some(sy)=cached(*y,m,true)else{continue};
+                                                accepted+=1;let score=0.45*sx+0.55*sy;
+                                                if baseline.is_some_and(|z|score<z+0.12){continue}
+                                                if best.as_ref().is_none_or(|&(_,_,prior)|score>prior){best=Some((ca,cb,score))}
+                                            }
+                                        }
+                                    }
                                 }
+                                selection_diagnostics.push(format!("Closing dense interval comparisons: {accepted} jointly supported of {checked} bounded candidates."));
+                                if let Some((c,score))=full_best{if best.as_ref().is_none_or(|&(_,_,pair_score)|pair_score<score+0.08){
+                                    let before=window_score(values,source,start,len);let after=window_score(values,source,c.start,c.len);
+                                    start=c.start;window=ScopedWindow::Selected(c.start,before,after);force_contain=true;subject_selection_note=true;best=None;
+                                }}
                                 if let Some((a,b,_))=best{
                                     let segment=|c:ScopedCandidate|{
                                         let lo=c.start as f64/fps as f64;let d=c.len as f64/fps as f64;
-                                        let framing=if crop_requested{crate::subject_track::verify_shot(&o,9./16.,lo,d,fps,true).filter(|v|crate::scoped_fit::complete_track(v,true)).map(|v|(v,true))}else{None};
+                                        let framing=if crop_requested&&!closing_adjudication{crate::subject_track::verify_shot(&o,9./16.,lo,d,fps,true).filter(|v|crate::scoped_fit::complete_track(v,true)).map(|v|(v,true))}else{None};
                                         ScopedSegment{start:c.start,frames:c.len,framing}
                                     };
                                     let pair=[segment(a),segment(b)];
@@ -607,9 +715,10 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
                 }
             }
         }
-        let mut framing=None;let mut intermediate=None;let mut short_hook=false;let mut framing_note=if closing_pair.is_some(){"two independent closing intervals selected; each keeps full context unless separately crop-verified"}else if crop_requested{"detected cut intersects selected interval"}else{"outside bounded smart framing eligibility"};
+        let mut framing=None;let mut intermediate=None;let mut short_hook=false;let mut framing_note=if closing_pair.is_some()&&closing_adjudication{"independent repeated equipment geometry selected two contained original intervals; no crop permission inferred"}else if closing_pair.is_some(){"two independent closing intervals selected; each keeps full context unless separately crop-verified"}else if crop_requested{"detected cut intersects selected interval"}else{"outside bounded smart framing eligibility"};
         let hint=|lo,hi|ranked.as_ref().map_or_else(||crate::semantic::scoped_crop_hint(brief,None,lo,hi),|r|r.scoped_hint(brief,lo,hi));
-        if closing_pair.is_none()&&crop_requested&&source_window_clear(&cuts,start,selected_frames){
+        if force_contain{framing_note="independent paired equipment evidence selected a contained original interval; no crop permission inferred";}
+        if closing_pair.is_none()&&!force_contain&&crop_requested&&source_window_clear(&cuts,start,selected_frames){
             let lo=start as f64/fps as f64;let hi=(start+selected_frames)as f64/fps as f64;
             framing_note="no unambiguous accepted subject hint in the selected window";
             let crop_hint=match verified_equipment_route{Some(route) if hint(lo,hi).is_none_or(|h|h==route)&&ranked.as_ref().is_none_or(|r|!r.scoped_route_conflicts(brief,lo,hi,route))=>Some(route),Some(_)=>None,None=>hint(lo,hi)};
@@ -654,7 +763,7 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
                 }
             }
         }
-        Ok::<_,String>(ScopedAnalysis{window,framing,short_hook,framing_note,selected_frames,subject_selection_note,closing_pair,intermediate,selection_diagnostics})
+        Ok::<_,String>(ScopedAnalysis{window,framing,short_hook,framing_note,selected_frames,subject_selection_note,closing_pair,intermediate,force_contain,selection_diagnostics})
     }.await;
     stopped(cancel)?;
     let checked=source_path_for_mode(root,asset,true)?;
@@ -662,7 +771,7 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
     if checked!=path||!crate::native_original::same_identity(&initial,&final_meta){
         return Err("Original sourced footage changed during analysis; reimport it".into());
     }
-    Ok(choice.unwrap_or(ScopedAnalysis{window:ScopedWindow::AnalysisUnavailable,framing:None,short_hook:false,framing_note:"optional source analysis unavailable",selected_frames:len,subject_selection_note:false,closing_pair:None,intermediate:None,selection_diagnostics:vec![]}))
+    Ok(choice.unwrap_or(ScopedAnalysis{window:ScopedWindow::AnalysisUnavailable,framing:None,short_hook:false,framing_note:"optional source analysis unavailable",selected_frames:len,subject_selection_note:false,closing_pair:None,intermediate:None,force_contain:false,selection_diagnostics:vec![]}))
 }
 fn select_windows(values:&[f64],source:u32,target:u32,fps:u32)->Vec<Shot>{
     select_protected_windows(values,source,target,fps,&[],&[],&[])
@@ -2112,6 +2221,30 @@ mod tests {
         assert!(choose_scoped_window(&quality,&quality,600,90,30,&cuts,0).is_none());
         let (start,_,_)=choose_scoped_window(&quality,&quality,600,90,30,&cuts,120).unwrap();
         assert!(start>=120&&source_window_clear(&cuts,start,90));
+    }
+    #[test]
+    fn adjudicated_selection_requires_strong_same_track_and_observed_equipment(){
+        use crate::{detection::Box2,subject_track::{FocalSample,VerifiedCrop,VerifiedShot}};
+        let rect=Box2{l:0.4,t:0.2,r:0.5,b:0.55};let bike=Box2{l:0.35,t:0.44,r:0.55,b:0.7};
+        let samples=(0..12).map(|k|FocalSample{time:k as f64*0.25,rect,confidence:0.8,score:0.7,companion:if [0,1,4,5,9,10].contains(&k){Some((bike,0.7))}else{None}}).collect::<Vec<_>>();
+        let mut v=VerifiedShot{crop:VerifiedCrop::Static{x:0.5,y:0.5},total:12,tracked:12,visible:12,minimum:1.,mean_score:0.7,companion_visible:6,median_height:0.35,opening_height:0.35,closing_height:0.35,probe_times:[0.,1.,2.],samples,active_picture:None};
+        assert!(scoped_adjudicated_track_score(&v,true,0.,3.).is_some());
+        v.tracked=10;assert!(scoped_adjudicated_track_score(&v,true,0.,3.).is_none());v.tracked=12;
+        v.companion_visible=3;assert!(scoped_adjudicated_track_score(&v,true,0.,3.).is_none());v.companion_visible=6;
+        for s in &mut v.samples{if s.time>=2.{s.companion=None;}}
+        assert!(scoped_adjudicated_track_score(&v,true,0.,3.).is_none());
+    }
+    #[test]
+    fn coarse_closing_pairs_test_distinct_final_source_phases(){
+        let hint=(crate::detection::SubjectClass::Person,Some(crate::detection::SubjectClass::Bicycle));
+        let c=|start,len,rank|ScopedCandidate{start,len,hint,rank};
+        let first=(c(100,60,0.9),c(600,150,0.9));
+        let same_phase=(c(110,150,0.88),c(650,60,0.85));
+        let alternate=(c(120,90,0.75),c(850,120,0.75));
+        let cuts=[(300,310),(800,810)];
+        assert_eq!(scoped_phase_diverse_pairs(&[first,same_phase,alternate],&cuts),vec![first,alternate]);
+        assert_eq!(scoped_phase_diverse_pairs(&[first,same_phase],&cuts),vec![first,same_phase]);
+        assert!(scoped_phase_diverse_pairs(&[],&cuts).is_empty());
     }
     #[test]
     fn scoped_closing_pair_guards_exact_duration_order_gap_and_capacity(){

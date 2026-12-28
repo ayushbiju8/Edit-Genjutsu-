@@ -34,13 +34,16 @@ with tempfile.TemporaryDirectory(prefix="eg-stock-browser-") as d:
             page.on("pageerror",lambda e:errors.append(str(e)))
             page.on("request",lambda r:outbound.append(r.url) if not r.url.startswith(BASE) else None)
             page.goto(BASE); page.wait_for_function("!document.querySelector('#findWebMedia').disabled"); page.locator("#duration").select_option("45"); page.locator("#findWebMedia").click()
-            smart=page.locator("#sourceSubjectFit")
+            smart=page.locator("#sourceSubjectFit");sound=page.locator("#sourceSoundDesign")
             assert smart.is_hidden() and smart.is_disabled() and not smart.is_checked()
+            assert sound.is_hidden() and sound.is_disabled() and not sound.is_checked()
             page.locator("#sourceProvider").select_option("pexels")
             assert smart.is_visible() and smart.is_enabled() and not smart.is_checked()
+            assert sound.is_visible() and sound.is_enabled() and not sound.is_checked();sound.check()
             smart.check()
             page.locator("#sourceProvider").select_option("commons")
             assert smart.is_hidden() and smart.is_disabled() and not smart.is_checked()
+            assert sound.is_hidden() and sound.is_disabled() and not sound.is_checked()
             page.locator("#sourceProvider").select_option("pexels")
             assert not smart.is_checked()
             smart.check()
@@ -51,7 +54,7 @@ with tempfile.TemporaryDirectory(prefix="eg-stock-browser-") as d:
             assert sent.value.post_data_json["query"]=="Original fixture waterfalls"
             assert set(sent.value.post_data_json)=={"query","project_id","revision","target_duration"}
             assert sent.value.post_data_json["target_duration"]==45
-            assert "scoped_subject_fit" not in sent.value.post_data_json
+            assert "scoped_subject_fit" not in sent.value.post_data_json and "scoped_sound_design" not in sent.value.post_data_json
             page.wait_for_function("document.querySelector('#sourceStatus').textContent.includes('EG_PEXELS_KEY')")
             assert page.locator("#sourceImport").is_disabled()
             assert state()["project"]==initial["project"]

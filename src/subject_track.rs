@@ -96,6 +96,44 @@ fn associate_tracks(o:&Observations,target_aspect:f64,dense:bool)->Vec<Track>{
     }
     tracks
 }
+/// Full-source editorial visibility evidence for a container that will
+/// NEVER crop. Distinct people may be present in different samples; no
+/// identity, coherent trajectory, anatomy, or recognized activity is
+/// asserted. Repeated paired equipment geometry and exact sample times
+/// prevent isolated detections from justifying a source interval.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct ContainedEquipmentEvidence{pub total:usize,pub people:usize,pub pairs:usize,pub readability:f64}
+pub fn contained_equipment_evidence(o:&Observations,start:f64,duration:f64,closing:bool)->Option<ContainedEquipmentEvidence>{
+    let source=o.aspect();let end=start+duration;
+    if o.primary!=Some(crate::detection::SubjectClass::Person)||!source.is_finite()||source<=0.||!start.is_finite()||start<0.||!duration.is_finite()||!(1.0..=7.0).contains(&duration){return None}
+    let frames=o.frames.iter().filter(|f|f.time>=start-1e-6&&f.time<end).collect::<Vec<_>>();let total=frames.len();
+    if total<((duration*3.).ceil()as usize).max(8)||frames.first()?.time-start>0.35||end-frames.last()?.time>0.4||frames.windows(2).any(|w|w[1].time<=w[0].time||w[1].time-w[0].time>0.5){return None}
+    let first_time=frames.first()?.time;let last_time=frames.last()?.time;
+    let mut gaps=frames.windows(2).map(|w|w[1].time-w[0].time).collect::<Vec<_>>();gaps.sort_by(f64::total_cmp);
+    if gaps[gaps.len()/2]>0.333334{return None}
+    let mut people=0usize;let mut pairs=0usize;let mut per_third=[0usize;3];let mut person_third=[0usize;3];let mut pair_third=[0usize;3];let mut heights=Vec::new();let mut paired_heights=Vec::new();let mut endpoints=[Vec::new(),Vec::new(),Vec::new()];let mut observed_times=Vec::new();
+    for f in frames{
+        let third=(((f.time-start)/duration*3.).floor()as usize).min(2);per_third[third]+=1;
+        let mut candidates=f.boxes.iter().filter(|b|b.class_id==0).filter_map(|b|viable(b,source,source).map(|v|(b,v))).collect::<Vec<_>>();
+        candidates.sort_by(|a,b|b.1.total_cmp(&a.1));
+        let paired=candidates.iter().filter_map(|(p,score)|paired_board(p,&f.boxes,source).map(|(_,c)|(*p,*score+c*0.20))).max_by(|a,b|a.1.total_cmp(&b.1));
+        if let Some((person,_))=paired{pairs+=1;pair_third[third]+=1;paired_heights.push(person.rect().h());}
+        if let Some((p,_))=paired.or_else(||candidates.first().copied()){
+            people+=1;person_third[third]+=1;observed_times.push(f.time);
+            heights.push(p.rect().h());endpoints[third].push(p.rect().h());
+        }
+    }
+    if people*10<total*9||pairs<4||pairs*5<total*2||pair_third.iter().filter(|p|**p>0).count()<2||closing&&pair_third[2]==0
+        ||per_third.iter().zip(person_third).any(|(n,p)|*n==0||p*4<*n*3)
+        ||(*observed_times.first()?-first_time).abs()>1e-6||(*observed_times.last()?-last_time).abs()>1e-6||observed_times.first()? -start>0.35||end-observed_times.last()?>0.40||observed_times.windows(2).any(|p|p[1]-p[0]>0.50){return None}
+    let median=|a:&mut Vec<f64>|{a.sort_by(f64::total_cmp);a[a.len()/2]};
+    let height=median(&mut heights).min(median(&mut paired_heights));let opening=median(&mut endpoints[0]);let closing_h=median(&mut endpoints[2]);
+    if height<0.08||opening<0.055||closing_h<0.055{return None}
+    let coverage=people as f64/total as f64;let equipment=pairs as f64/total as f64;
+    let end_height=if closing{closing_h}else{opening.min(closing_h)};
+    let score=0.92*(0.50*coverage+0.20*(height/0.25).clamp(0.,1.)+0.15*(end_height/0.25).clamp(0.,1.)+0.15*equipment);
+    Some(ContainedEquipmentEvidence{total,people,pairs,readability:score})
+}
 pub fn focal_samples(o:&Observations,target_aspect:f64)->Vec<Option<FocalSample>>{
     if !target_aspect.is_finite()||target_aspect<=0.||o.frames.is_empty(){return vec![]}
     let tracks=associate_tracks(o,target_aspect,false);
@@ -470,6 +508,15 @@ pub fn crop_path(o:&Observations,target:f64,source_in:f64,duration:f64,fps:u32)-
     for(i,f)in o.frames.iter_mut().enumerate(){f.boxes[0].x1=0.43;f.boxes[0].x2=0.57;f.boxes[0].y1=0.20;f.boxes[0].y2=0.55;
         if paired.contains(&i){f.boxes.push(ObservationBox{class_id:1,label:"bicycle".into(),score:0.78,x1:0.5-width/2.,x2:0.5+width/2.,y1:0.43,y2:0.68});}
     }o
+ }
+ #[test]fn contained_positive_equipment_need_not_be_one_identified_track(){
+    let mut o=panel_bike(0.25,&(0..10).collect::<Vec<_>>());
+    for(i,f)in o.frames.iter_mut().enumerate(){let dx=if i%2==0{-0.20}else{0.20};for b in &mut f.boxes{b.x1+=dx;b.x2+=dx;}}
+    assert!(verify_shot(&o,o.aspect(),0.,2.,30,false).is_none());
+    let v=contained_equipment_evidence(&o,0.,2.,true).unwrap();assert_eq!((v.total,v.people,v.pairs),(10,10,10));assert!(v.readability>0.5);
+    let mut no_end=o.clone();no_end.frames[9].boxes.clear();assert!(contained_equipment_evidence(&no_end,0.,2.,true).is_none());
+    let mut no_pair=o.clone();for f in no_pair.frames.iter_mut().skip(6){f.boxes.retain(|b|b.class_id==0);}assert!(contained_equipment_evidence(&no_pair,0.,2.,true).is_none());
+    let mut sparse=o.clone();sparse.frames.remove(4);sparse.frames.remove(4);assert!(contained_equipment_evidence(&sparse,0.,2.,true).is_none());
  }
  #[test]fn verified_intermediate_prefers_four_five_then_square(){
     let all=(0..10).collect::<Vec<_>>();let o=panel_bike(0.49,&all);

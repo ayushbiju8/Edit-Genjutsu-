@@ -48,16 +48,17 @@ function syncDraft(project){
 const waves = new Map();
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
+function generatedSoundAsset(a){return a.kind==='audio'&&a.name==='Original air texture and cut accents (local)'&&/^[a-f0-9]{32}$/i.test(a.id||'')&&a.url===`/media/${a.id}.wav`&&!a.source&&!a.voiceover&&!a.efhub_capture;}
 function defaultRole(project, asset) {
   // Generated speech is scene-bound (often several Voice clips per project),
   // not a reusable whole-video narrator. Keep it on the existing timeline;
   // only an explicit Audio roles choice can reuse it in a new edit.
-  if (asset.voiceover) return 'ignore';
+  if (asset.voiceover||generatedSoundAsset(asset)) return 'ignore';
   const clip = project.clips.find(c => c.asset_id === asset.id && audioTracks.has(c.track));
   if (clip) return {Voice:'narration',Music:'music',SFX:'sfx'}[clip.track];
   // Legacy default, visible and changeable: first audio file is narration.
   return !project.clips.some(c=>audioTracks.has(c.track))
-    && project.assets.find(a=>a.kind==='audio'&&!a.voiceover)?.id === asset.id ? 'narration' : 'ignore';
+    && project.assets.find(a=>a.kind==='audio'&&!a.voiceover&&!generatedSoundAsset(a))?.id === asset.id ? 'narration' : 'ignore';
 }
 export function roleForAsset(project, asset) {
   syncDraft(project);

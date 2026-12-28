@@ -21,7 +21,7 @@ pub enum AudioRole {
 pub type Assignments = HashMap<String, AudioRole>;
 
 /// Omitted assignments retain the old API's first imported audio behavior;
-/// previously generated narration cues are never reused without selection. An explicit
+/// previously generated narration cues and designed sound banks are never reused without selection. An explicit
 /// empty mapping means no audio. Explicit roles refer only to current imports.
 pub fn assignments<'a>(
     assets: &'a [Asset],
@@ -30,7 +30,7 @@ pub fn assignments<'a>(
     let Some(roles) = roles else {
         return Ok(assets
             .iter()
-            .find(|a| a.kind == "audio" && a.voiceover.is_none())
+            .find(|a| a.kind == "audio" && a.voiceover.is_none() && !crate::shortform::generated_sound_asset(a))
             .map(|a| vec![(a, AudioRole::Narration)])
             .unwrap_or_default());
     };

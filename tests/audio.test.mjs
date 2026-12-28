@@ -36,3 +36,9 @@ test('generated scene narration is not inferred as a new edit narrator',()=>{
  assert.deepEqual(audioRoles({assets,clips:[...clips,{asset_id:'speech',track:'Voice'},{asset_id:'music',track:'Music'}]}),{...defaults,speech:'narration',music:'music'});
  assert.equal(trackForAsset({assets,clips},generated[0]),'Voice'); // manual timeline use remains possible
 });
+
+test('locally generated cut accent banks never become automatic narration or SFX',()=>{
+ const id='a'.repeat(32),generated={id,kind:'audio',name:'Original air texture and cut accents (local)',url:`/media/${id}.wav`},speech={id:'speech',kind:'audio'};
+ assert.deepEqual(audioRoles({assets:[generated,speech],clips:[{asset_id:id,track:'SFX'}]}),{[id]:'ignore',speech:'ignore'});
+ assert.deepEqual(audioRoles({assets:[generated,speech],clips:[]}),{[id]:'ignore',speech:'narration'});
+});

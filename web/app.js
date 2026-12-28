@@ -19,7 +19,7 @@ import {drawTypography,lineMotion,installTypographyInspector,syncTypographyInspe
 import {transitionAt,drawSceneTransition,drawCompositeTransition,isCompositeTransition,opposingBoundaryFrame,installTransitionInspector,syncTransitionInspector,readSceneTransition} from "./transitions.mjs";
 import {initVisualControls,syncVisualControls,visualInspectionBusy} from "./visual.mjs";
 import {initYoutubeReference,syncYoutubeReference} from "./youtube.mjs";
-import {initSources,syncSources,sourceBusy,syncSourceExport,scopedSubjectFitPayload} from "./sources.mjs";
+import {initSources,syncSources,sourceBusy,syncSourceExport,scopedSubjectFitPayload,scopedSoundDesignPayload} from "./sources.mjs";
 import {initProxyControls,syncProxyControls,proxyBusy,loadVisualAsset,seekVideo,loadStrictVideoFrame,releaseVisualCache,seekTarget,expectedVideoFrame} from "./proxy.mjs";
 import {initAudioControls, refreshAudioControls, audioRoles, audioCaptionMode, trackForAsset, attachWaveform, syncAudioFades, readAudioFades, audioGainAt} from "./audio.mjs";
 import {drawSource,mediaLayers,fadeKeys,installMediaEffectsInspector,syncMediaEffectsInspector,readMediaEffects,reconcileCropKeyframes} from "./effects.mjs";
@@ -54,7 +54,7 @@ initVoiceoverControls({
 });
 initProxyControls(api,()=>{renderSerial++;lastPreviewKey='';showStatus();requestPreview()},toast);
 initVisualControls(api,showStatus,toast);
-initSources({api,getContext:()=>({project,projectId,targetDuration:Number($('duration').value),planner:$('provider').value,scopedVideoCompatible:!['highlights','reference_edit','data_story','research_comparison','fact_explainer','sports'].includes($('localDesign').value),blocked:running||exporting||saving||proxyBusy()||visualInspectionBusy()}),changed:()=>showStatus(),refresh:async()=>{while(polling)await new Promise(r=>setTimeout(r,10));const s=await api('/api/state');acceptProjectSnapshot(s,true);processEvents(s.events);activeTab='Media';document.querySelector('[data-tab=Media]').click();showStatus();},generate:async (topic,ids,subjectFit=false)=>{$('brief').value=topic;await runGeneration(ids,subjectFit);}});
+initSources({api,getContext:()=>({project,projectId,targetDuration:Number($('duration').value),planner:$('provider').value,scopedVideoCompatible:!['highlights','reference_edit','data_story','research_comparison','fact_explainer','sports'].includes($('localDesign').value),blocked:running||exporting||saving||proxyBusy()||visualInspectionBusy()}),changed:()=>showStatus(),refresh:async()=>{while(polling)await new Promise(r=>setTimeout(r,10));const s=await api('/api/state');acceptProjectSnapshot(s,true);processEvents(s.events);activeTab='Media';document.querySelector('[data-tab=Media]').click();showStatus();},generate:async (topic,ids,subjectFit=false,soundDesign=false)=>{$('brief').value=topic;await runGeneration(ids,subjectFit,soundDesign);}});
 initYoutubeReference({api,getContext:()=>({project,projectId,blocked:running||exporting||saving||proxyBusy()||sourceBusy()||visualInspectionBusy()})});
 initCreativeRepair({api,getContext:()=>({project,projectId,blocked:running||exporting||saving||proxyBusy()||sourceBusy()||visualInspectionBusy()}),changed:()=>showStatus(),refresh:async result=>{
  while(polling)await new Promise(r=>setTimeout(r,10));const s=await api('/api/state');acceptProjectSnapshot(s,true);processEvents(s.events);showStatus();
@@ -319,7 +319,7 @@ $('revisionForm').onsubmit=async e=>{
   workerState={};running=true;$('revisionDialog').close();
  }catch(e){toast(e.message,true)}finally{saving=false;$('revisionApply').disabled=false;showStatus()}
 };
-async function runGeneration(visualAssetIds=null,subjectFit=false){
+async function runGeneration(visualAssetIds=null,subjectFit=false,soundDesign=false){
  let ownsAutoSubmission=false,armed=false;
  try{
   const dataStory=dataStoryActive()?dataStoryPayload():null;
@@ -338,6 +338,8 @@ async function runGeneration(visualAssetIds=null,subjectFit=false){
   }
   const common={brief:comparison?researchComparisonTitle():dataStory?dataStory.data_story.title:$('brief').value,provider:$('provider').value,duration:Number($('duration').value),local_design:$('provider').value==='local'?$('localDesign').value:'classic'};
   const subjectFitOptions=scopedSubjectFitPayload(project,visualAssetIds,common.provider,subjectFit);
+  const soundOptions=scopedSoundDesignPayload(project,visualAssetIds,common.provider,soundDesign);
+  if(soundDesign&&(!soundOptions.scoped_sound_design||['highlights','reference_edit','data_story','research_comparison','fact_explainer','sports'].includes(common.local_design)))throw Error('Original sound design requires the imported local Pexels video scope and a compatible montage theme.');
   if(subjectFit&&(!subjectFitOptions.scoped_subject_fit||['highlights','reference_edit','data_story','research_comparison','fact_explainer','sports'].includes(common.local_design)))throw Error('Smart subject-safe framing requires the imported local Pexels video scope and a compatible montage theme.');
   // Data Story is a separate local-only reviewed workflow: do not send
   // selected skills, asset labels, audio roles, reference or visual scopes.
@@ -346,7 +348,7 @@ async function runGeneration(visualAssetIds=null,subjectFit=false){
   else if(dataStory)payload={...common,...dataStory,share_asset_labels:false};
   else{
    const skillOptions=skillsPayload($('provider').value),sportsDataset=sportsDatasetForGeneration(),sportsMedia=sportsMediaForGeneration();
-   payload={...common,...skillOptions,...subjectFitOptions,...(factPackId?{topic_fact_pack_id:factPackId}:{}),share_asset_labels:reference?false:$('shareLabels').checked,...(reference?reference:{audio_roles:audioRoles(project),caption_mode:audioCaptionMode()}),...(!reference&&sportsDataset?{sports_dataset:sportsDataset,sports_build_mode:sportsBuildModeForGeneration(),sports_media:sportsMedia,sports_media_confirmed:Object.keys(sportsMedia).length>0}:{}),...(!reference&&visualAssetIds?{visual_asset_ids:visualAssetIds}:!reference&&$('footagePicker').value?{footage_asset_id:$('footagePicker').value}:{})};
+   payload={...common,...skillOptions,...subjectFitOptions,...soundOptions,...(factPackId?{topic_fact_pack_id:factPackId}:{}),share_asset_labels:reference?false:$('shareLabels').checked,...(reference?reference:{audio_roles:audioRoles(project),caption_mode:audioCaptionMode()}),...(!reference&&sportsDataset?{sports_dataset:sportsDataset,sports_build_mode:sportsBuildModeForGeneration(),sports_media:sportsMedia,sports_media_confirmed:Object.keys(sportsMedia).length>0}:{}),...(!reference&&visualAssetIds?{visual_asset_ids:visualAssetIds}:!reference&&$('footagePicker').value?{footage_asset_id:$('footagePicker').value}:{})};
   }
   setPlaying(false);lastFailure=false;presence.reset();presence.updateProject(project);setFollow(true);lastPreviewKey='';for(const d of $('workerDots').children)d.classList.remove('active','done');for(const w of Object.values(widgets)){w.classList.remove('done','active');w.querySelector('.state').textContent='QUEUED';w.querySelector('.desc').textContent='Awaiting task'}workerState={};await api('/api/generate',payload);running=true;showStatus()
  }catch(e){if(armed)autoNarration.abandon();toast(e.message,true)}

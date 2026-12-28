@@ -397,6 +397,14 @@ pub fn scoped_source_equipment_route(brief:&str,p:&crate::sources::Provenance)->
     }
     scoped_equipment_route(brief,&p.title)
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ScopedRouteConflict{None,GenericPerson,Hard}
+/// A broad explicit outdoor topic may ask for several human activities.
+/// No title token alone expands an unrelated or explicitly excluded brief.
+pub fn scoped_broad_outdoor_request(brief:&str)->bool{
+    let text=normalized(brief);
+    !scoped_activity_negation(&text)&&outdoor_activities(&text).len()>1
+}
 /// A controlled local visual label may suggest which fixed detector to
 /// run on an exact montage window. It never proves identity or activity.
 pub fn scoped_crop_hint(brief:&str,report:Option<&Report>,start:f64,end:f64)->Option<(crate::detection::SubjectClass,Option<crate::detection::SubjectClass>)>{
@@ -497,15 +505,23 @@ impl Ranked {
     /// Unlike the display hint, this distinguishes absent evidence from
     /// any contradictory accepted visual activity over the exact interval.
     pub fn scoped_route_conflicts(&self,brief:&str,start:f64,end:f64,route:(crate::detection::SubjectClass,Option<crate::detection::SubjectClass>))->bool{
-        if !start.is_finite()||!end.is_finite()||start<0.||end<=start{return true}
+        self.scoped_route_conflict_level(brief,start,end,route)!=ScopedRouteConflict::None
+    }
+    pub fn scoped_route_conflict_level(&self,brief:&str,start:f64,end:f64,route:(crate::detection::SubjectClass,Option<crate::detection::SubjectClass>))->ScopedRouteConflict{
+        use crate::detection::SubjectClass;
+        if !start.is_finite()||!end.is_finite()||start<0.||end<=start{return ScopedRouteConflict::Hard}
         let text=normalized(brief);let outdoors=outdoor_activities(&text);
-        if scoped_activity_negation(&text){return true}
-        self.scoped_activity_evidence.iter().any(|e|{
-            let label=normalized(&e.label);
-            let overlap=(end.min(e.end)-start.max(e.start)).max(0.);
-            e.used&&outdoors.contains(&label.as_str())&&overlap>=0.60_f64.max((end-start)*0.25)
-                &&crate::detection::class_for_brief(&label).map(|class|(class,crate::detection::companion_for_brief(&label)))!=Some(route)
-        })
+        if scoped_activity_negation(&text){return ScopedRouteConflict::Hard}
+        let mut result=ScopedRouteConflict::None;
+        for e in &self.scoped_activity_evidence{
+            let label=normalized(&e.label);let overlap=(end.min(e.end)-start.max(e.start)).max(0.);
+            if !e.used||!outdoors.contains(&label.as_str())||overlap<0.60_f64.max((end-start)*0.25){continue}
+            let hint=crate::detection::class_for_brief(&label).map(|class|(class,crate::detection::companion_for_brief(&label)));
+            if hint==Some(route){continue}
+            if route.0==SubjectClass::Person&&route.1.is_some()&&hint==Some((SubjectClass::Person,None)){result=ScopedRouteConflict::GenericPerson;}
+            else{return ScopedRouteConflict::Hard}
+        }
+        result
     }
     pub fn scoped_hint(&self,brief:&str,start:f64,end:f64)->Option<(crate::detection::SubjectClass,Option<crate::detection::SubjectClass>)>{
         let text=normalized(brief);
@@ -672,6 +688,10 @@ mod tests {
     assert_eq!(ranked.scoped_hint("Outdoor adventures",0.,2.5),Some((SubjectClass::Person,None)));
     assert_eq!(ranked.scoped_hint("Outdoor adventures",10.,12.5),None);
     assert!(ranked.scoped_route_conflicts("Outdoor adventures",0.,2.5,(SubjectClass::Person,Some(SubjectClass::Surfboard))));
+    assert_eq!(ranked.scoped_route_conflict_level("Outdoor adventures",0.,2.5,(SubjectClass::Person,Some(SubjectClass::Surfboard))),ScopedRouteConflict::GenericPerson);
+    assert_eq!(ranked.scoped_route_conflict_level("Outdoor adventures",10.,12.5,(SubjectClass::Person,Some(SubjectClass::Surfboard))),ScopedRouteConflict::None);
+    assert_eq!(ranked.scoped_route_conflict_level("Outdoor adventures no surfing",10.,12.5,(SubjectClass::Person,Some(SubjectClass::Surfboard))),ScopedRouteConflict::Hard);
+
     assert!(!ranked.scoped_route_conflicts("Outdoor adventures",10.,12.5,(SubjectClass::Person,Some(SubjectClass::Surfboard))));
 
  }

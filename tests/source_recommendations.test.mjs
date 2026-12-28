@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {selectedSourceDefaults,scopedSubjectFitPayload} from '../web/sources.mjs';
+import {selectedSourceDefaults,scopedSubjectFitPayload,scopedSoundDesignPayload} from '../web/sources.mjs';
 const candidates=['a','b','c','d','e'].map(id=>({id}));
 test('Commons auto/review defaults use only actual recommended opaque IDs in ranked order',()=>{
  assert.deepEqual(selectedSourceDefaults({candidates,recommended_ids:['d','b','e']},'sources'),['d','b','e']);
@@ -25,4 +25,12 @@ test('subject-safe stock fit requires explicit local Pexels video selection, nev
  for(const [ids,provider,requested] of [[['a'],'local',false],[['a'],'freellm',true],[['a','c'],'local',true],[['d'],'local',true],[['e'],'local',true],[['missing'],'local',true],[['a','a'],'local',true],[null,'local',true],[[],'local',true]]){
   assert.deepEqual(scopedSubjectFitPayload(project,ids,provider,requested),{});
  }
+});
+
+test('sound design is optional local stock scope only',()=>{
+ const p={assets:[{id:'a',kind:'video',source:{source_id:'pexels:123'}},{id:'b',kind:'video'}]};
+ assert.deepEqual(scopedSoundDesignPayload(p,['a'],'local',true),{scoped_sound_design:true});
+ assert.deepEqual(scopedSoundDesignPayload(p,['a'],'local',false),{});
+ assert.deepEqual(scopedSoundDesignPayload(p,['a'],'freellm',true),{});
+ assert.deepEqual(scopedSoundDesignPayload(p,['a','b'],'local',true),{});
 });

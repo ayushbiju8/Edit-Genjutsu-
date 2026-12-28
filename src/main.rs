@@ -684,6 +684,8 @@ struct Generate {
     #[serde(default)]
     scoped_subject_fit: bool,
     #[serde(default)]
+    scoped_sound_design: bool,
+    #[serde(default)]
     local_design: typography::LocalDesign,
     #[serde(default)]
     footage_asset_id: Option<String>,
@@ -893,10 +895,10 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
     }
     audio::assignments(&i.p.assets, g.audio_roles.as_ref()).map_err(err)?;
     let scoped_visuals=sources::scoped_visuals(&i.p.assets, g.visual_asset_ids.as_deref()).map_err(err)?;
-    if g.scoped_subject_fit&&(!matches!(g.local_design,typography::LocalDesign::Classic|typography::LocalDesign::Editorial|typography::LocalDesign::Cinema|typography::LocalDesign::Technical)
+    if (g.scoped_subject_fit||g.scoped_sound_design)&&(!matches!(g.local_design,typography::LocalDesign::Classic|typography::LocalDesign::Editorial|typography::LocalDesign::Cinema|typography::LocalDesign::Technical)
         ||!provider::is_scoped_video_montage(&g.provider,g.visual_asset_ids.is_some(),&scoped_visuals)
         ||scoped_visuals.iter().any(|v|v.voiceover.is_some()||v.efhub_capture.is_some())){
-        return Err(err("Smart subject-safe framing requires an explicitly selected local sourced-video montage"));
+        return Err(err("Optional smart framing or original sound design requires an explicitly selected local sourced-video montage"));
     }
     i.running = true;
     a.cancel.store(false, Ordering::SeqCst);
@@ -1079,6 +1081,27 @@ async fn job_commit(a: &App, w: &str, cmd: Command, msg: &str) -> Result<(), Str
     drop(i);
     sleep(Duration::from_millis(100)).await;
     Ok(())
+}
+/// Atomic optional SFX insertion after native picture commits. The new WAV
+/// is cleaned up only if its asset and clips were not durably committed.
+async fn add_scoped_sound_design(a:&App)->Result<usize,String>{
+    let (id,snapshot)={let i=a.inner.lock().await;if a.cancel.load(Ordering::SeqCst){return Err("Editing cancelled".into())}(i.active_id.clone(),i.p.clone())};
+    if snapshot.clips.iter().any(|c|matches!(c.track.as_str(),"Voice"|"Music"|"SFX")){return Err("Existing audio must be preserved".into())}
+    let asset=shortform::create_audio(&a.root,snapshot.duration)?;
+    let result=async{
+        let clips=shortform::scoped_sound_clips(&snapshot,&asset)?;
+        let mut next=snapshot.clone();next.assets.push(asset.clone());next.clips.extend(clips.iter().cloned());
+        next.revision=snapshot.revision.checked_add(1).ok_or("Revision overflow")?;next.validate()?;
+        let mut i=a.inner.lock().await;
+        if a.cancel.load(Ordering::SeqCst)||i.active_id!=id||i.p.revision!=snapshot.revision{return Err("Editing cancelled or timeline changed before sound design commit".into())}
+        let mut history=i.history.clone();history.push(i.p.clone());projects::bound(&mut history);
+        save_current(&a.root,&i,&next,&history,&[])?;
+        i.p=next;i.history=history;i.redo.clear();
+        for c in &clips{event(&mut i,"Sound","committed","Placed original non-musical sound design (not source audio)",Some(c));}
+        Ok::<_,String>(clips.len())
+    }.await;
+    if result.is_err(){shortform::cleanup(&a.root,&asset);}
+    result
 }
 async fn run_comparison_workers(a:&App,plan:research_comparison::ResearchComparisonTimeline)->Result<(),String>{
     job_event(a,"Assets","editing",&format!("Reviewed Wikidata quantity statements from {} distinct public entities; no independent fact verification",plan.rows)).await;
@@ -2852,6 +2875,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
     let mut video_source_in=vec![0u32;visuals.len()];
     let mut video_verified_fit=vec![None;visuals.len()];
     let mut video_intermediate=vec![None;visuals.len()];
+    let mut video_force_contain=vec![false;visuals.len()];
     let mut video_closing_pair=vec![None;visuals.len()];
     if video_montage{
         for (k,asset) in visuals.iter().enumerate(){
@@ -2900,7 +2924,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                 footage::ScopedWindow::Original=>{},
                 footage::ScopedWindow::AnalysisUnavailable=>job_event(a,"QA","planning","Optional source window analysis unavailable; retained the validated original start").await,
             }}
-            video_verified_fit[k]=analysed.framing;video_intermediate[k]=analysed.intermediate;
+            video_verified_fit[k]=analysed.framing;video_intermediate[k]=analysed.intermediate;video_force_contain[k]=analysed.force_contain;
         }
     }
     job_commit(
@@ -3031,11 +3055,15 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                 fit_note="; preserve full source; portrait crop metadata unavailable or uncertain".into();
             }
         }
+        if video_montage&&video_force_contain[k]{
+            c.effects.fit="contain".into();c.effects.ambient=true;c.effects.frame=false;
+            fit_note="; independent paired geometry selected interval, full source retained".into();
+        }
         let remaining=dur-c.duration;
         if video_montage&&(usable.is_none()||c.asset_id.is_empty()||remaining.abs()>1e-6||usable.is_some_and(|a|c.source_in+c.duration>a.duration+1e-6)){
             return Err("Sourced-video plan exceeded verified source capacity; no filler inserted".into());
         }
-        if video_montage&&g.scoped_subject_fit&&local_fit_override.is_none()&&visual::permits_automatic_fit(&g.brief)&&c.effects.fit=="contain"{
+        if video_montage&&g.scoped_subject_fit&&!video_force_contain[k]&&local_fit_override.is_none()&&visual::permits_automatic_fit(&g.brief)&&c.effects.fit=="contain"{
             let asset=usable.ok_or("Missing scoped video")?;
             let applied=video_verified_fit[k].as_ref().is_some_and(|(v,companion)|scoped_fit::apply_verified_crop(&mut c,&asset.id,video_source_in[k],spans[k].1,snapshot.fps,false,*companion,Some(v)));
             if applied{
@@ -3399,7 +3427,14 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
         .map(|k| span(k).0)
         .collect::<Vec<_>>();
     let audio_clips = audio::plan_audio(&assigned_audio, duration, fps, &scene_starts);
-    if audio_clips.is_empty() {
+    let mut synthesized=false;
+    if video_montage&&assigned_audio.is_empty()&&shortform::scoped_sound_requested(&g.brief,g.scoped_sound_design){
+        match add_scoped_sound_design(a).await{
+            Ok(n)=>{synthesized=true;job_event(a,"Sound","done",&format!("Added {n} editable original non-musical accents/ambience layers at actual picture cuts.")).await;}
+            Err(e)=>{if a.cancel.load(Ordering::SeqCst){return Err(e)}job_event(a,"Sound","waiting","Optional local sound design unavailable; retained the silent picture edit.").await;}
+        }
+    }else if video_montage&&g.scoped_sound_design&&!assigned_audio.is_empty(){job_event(a,"Sound","editing","Kept selected audio; optional original sound design not layered over it.").await;}
+    if audio_clips.is_empty()&&!synthesized {
         job_event(
             a,
             "Sound",
@@ -3469,6 +3504,11 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
     let creative_project = i.p.clone();
     drop(i);
     let creative_report = creative_qa::assess(&creative_project);
+    if video_montage{
+        let weak=creative_project.clips.iter().filter(|c|c.track=="Media"&&c.effects.fit=="contain"&&local_fits.get(&c.asset_id).and_then(Option::as_ref).is_some_and(|(f,_)|f.cover_crop_pct>=45.)).count();
+        if weak>0{job_event(a,"QA","done",&format!("Creative advisory: {weak} retained wide-source beat(s) may appear small on a phone; review the actual subject framing before publishing.")).await;}
+        if shortform::scoped_sound_requested(&g.brief,true)&&!creative_project.clips.iter().any(|c|matches!(c.track.as_str(),"Voice"|"Music"|"SFX")){job_event(a,"QA","done","Creative advisory: this edit is silent; optional original non-musical sound design is available.").await;}
+    }
     job_event(a,"QA","done",&creative_report.summary()).await;
     for advisory in creative_report.advisories().iter().take(3) {
         job_event(a,"QA","done",&format!("Creative advisory: {}",advisory.message)).await;

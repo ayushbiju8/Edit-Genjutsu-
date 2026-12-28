@@ -32,6 +32,25 @@ pub fn sound_enabled(brief:&str)->bool{
     let t=format!(" {} ",words.join(" "));
     !["silent output","no sound","no audio","no sfx","no sound effects","without sound","without audio"].iter().any(|p|t.contains(&format!(" {p} ")))
 }
+/// Scope-local explicit non-musical audio opt-in. A silence/no-effects
+/// instruction wins over the checkbox or positive phrase. "No music"
+/// alone does not exclude original non-tonal ambience and cut accents.
+pub fn scoped_sound_requested(brief:&str,opt_in:bool)->bool{
+    let t=format!(" {} ",brief.split(|c:char|!c.is_alphanumeric()).filter(|x|!x.is_empty()).map(str::to_lowercase).collect::<Vec<_>>().join(" "));
+    let has=|p:&str|t.contains(&format!(" {p} "));
+    let targets=["sound","audio","sfx","sound effects","sound design","original sound design","original sound effects"];
+    let prefixes=["no","without","without any","avoid","avoid any","exclude","disable","remove","turn off","do not add","do not use","don t add","don t use"];
+    let veto=["silent","silence","mute","muted"].iter().any(|p|has(p))
+        ||prefixes.iter().any(|prefix|targets.iter().any(|target|has(&format!("{prefix} {target}"))))
+        ||targets.iter().any(|target|has(&format!("{target} off"))||has(&format!("{target} disabled")));
+    !veto&&(opt_in||["original sound design","add sound effects","include sound effects","use sound effects","with sound effects"].iter().any(|p|has(p)))
+}
+/// Reserved locally generated asset name and exact storage shape identify
+/// sound designs for default role suppression only, not source trust.
+pub fn generated_sound_asset(a:&Asset)->bool{
+    a.kind=="audio"&&a.name=="Original air texture and cut accents (local)"&&a.id.len()==32&&a.id.bytes().all(|b|b.is_ascii_hexdigit())
+        &&a.url==format!("/media/{}.wav",a.id)&&a.source.is_none()&&a.voiceover.is_none()&&a.efhub_capture.is_none()
+}
 fn noise(seed:&mut u32)->f64{
     *seed^=*seed<<13;*seed^=*seed>>17;*seed^=*seed<<5;
     (*seed as f64/u32::MAX as f64)*2.-1.
@@ -79,7 +98,7 @@ pub fn create_audio(root:&Path,duration:f64)->Result<Asset,String>{
     let id=Uuid::new_v4().simple().to_string();
     let path=media.join(format!("{id}.wav"));
     let mut f=OpenOptions::new().write(true).create_new(true).open(&path).map_err(|_|"Could not create original accents")?;
-    if f.write_all(&wav_bytes(duration)).is_err(){drop(f);let _=fs::remove_file(&path);return Err("Could not write original accents".into())}
+    if f.write_all(&wav_bytes(duration)).and_then(|_|f.sync_all()).is_err(){drop(f);let _=fs::remove_file(&path);return Err("Could not write original accents".into())}
     Ok(Asset{id:id.clone(),name:"Original air texture and cut accents (local)".into(),kind:"audio".into(),url:format!("/media/{id}.wav"),duration:1.+(duration*RATE as f64).round()/RATE as f64,source:None,voiceover:None,efhub_capture:None})
 }
 pub fn cleanup(root:&Path,asset:&Asset){
@@ -170,6 +189,29 @@ pub fn apply_framing(p:&mut Project,plan:&FootagePlan,focus:&[Option<crate::refr
     }
     Ok((ordered,report))
 }
+/// Produce editable low-gain original sound design on exact Media cuts,
+/// including a distinct internal closing cut. No invented source audio.
+pub fn scoped_sound_clips(p:&Project,asset:&Asset)->Result<Vec<Clip>,String>{
+    if !generated_sound_asset(asset)||!p.duration.is_finite()||!(1.0..=60.0).contains(&p.duration)||!matches!(p.fps,24|25|30|60)||asset.duration+1e-6<1.+p.duration||p.clips.iter().any(|c|matches!(c.track.as_str(),"Voice"|"Music"|"SFX")){
+        return Err("Original sound design needs a silent valid scoped timeline".into())
+    }
+    let fps=p.fps;let total=(p.duration*fps as f64).round()as u32;
+    if (p.duration*fps as f64-total as f64).abs()>1e-6||p.clips.iter().filter(|c|c.track=="Media").any(|c|!c.start.is_finite()||!c.duration.is_finite()||(c.start*fps as f64-(c.start*fps as f64).round()).abs()>1e-6||(c.duration*fps as f64-(c.duration*fps as f64).round()).abs()>1e-6){return Err("Sound design needs exact picture frame grid".into())}
+    let mut media=p.clips.iter().filter(|c|c.track=="Media").map(|c|((c.start*fps as f64).round()as u32,(c.duration*fps as f64).round()as u32)).collect::<Vec<_>>();
+    media.sort_unstable();let mut at=0u32;
+    for &(s,n) in &media{if s!=at||n==0{return Err("Original sound design requires exact contiguous Media cut times".into())}at=at.checked_add(n).ok_or("Sound frame overflow")?;}
+    if at!=total||media.is_empty()||media.len()>4{return Err("Original sound design Media duration mismatch".into())}
+    let mut clips=Vec::new();
+    for (k,&(start,n)) in media.iter().enumerate().skip(1){
+        let len=(if k%2==0{fps/5}else{fps*3/10}).min(n);if len<2{continue}
+        let mut c=Clip::new("SFX",start as f64/fps as f64,len as f64/fps as f64,"Original cut accent");
+        c.asset_id=asset.id.clone();c.source_in=if k%2==0{0.}else{SWISH_START as f64/RATE as f64};c.volume=0.30;c.fade_in=0.005;c.fade_out=0.02;
+        clips.push(c);
+    }
+    let mut bed=Clip::new("SFX",0.,p.duration,"Original designed air texture (not source audio)");
+    bed.asset_id=asset.id.clone();bed.source_in=1.;bed.volume=0.14;bed.fade_in=0.2;bed.fade_out=0.35;clips.push(bed);
+    Ok(clips)
+}
 #[derive(Default,Debug)]
 pub struct PolishReport{pub hook:bool,pub accents:usize,pub ambience:bool}
 /// Adds one concise original hook and a few accents to actual cut times.
@@ -213,6 +255,28 @@ pub fn apply(p:&mut Project,plan:&FootagePlan,hook:Option<&str>,audio:Option<&As
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn scoped_original_sound_is_opt_in_and_preserves_explicit_silence(){
+    assert!(!scoped_sound_requested("Outdoor adventures",false));
+    assert!(scoped_sound_requested("No music, original sound design",false));
+    assert!(scoped_sound_requested("Outdoor adventures",true));
+    assert!(!scoped_sound_requested("No sound effects, original sound design",true));
+    assert!(!scoped_sound_requested("Silent, sound effects",false));
+    assert!(!scoped_sound_requested("Without SFX",true));
+    for text in ["no original sound design","without any sound effects","sound effects off","don't add SFX","disable sound effects","remove sound effects","silence"]{assert!(!scoped_sound_requested(text,true),"{text}");}
+    assert!(!scoped_sound_requested("original ambient sound",false));assert!(!scoped_sound_requested("History of sound effects",false));assert!(scoped_sound_requested("add sound effects, no music",false));
+    let id="a".repeat(32);let asset=Asset{id:id.clone(),name:"Original air texture and cut accents (local)".into(),kind:"audio".into(),url:format!("/media/{id}.wav"),duration:16.,source:None,voiceover:None,efhub_capture:None};
+    let mut p=Project::default();p.duration=15.;p.fps=30;
+    for (start,n) in [(0.,2.5),(2.5,5.5),(8.,3.5),(11.5,3.5)]{p.clips.push(Clip::new("Media",start,n,""));}
+    let c=scoped_sound_clips(&p,&asset).unwrap();
+    assert_eq!(c.iter().map(|c|c.start).collect::<Vec<_>>(),vec![2.5,8.,11.5,0.]);
+    assert!(c.iter().all(|c|c.track=="SFX"&&c.volume<=0.30&&c.source_in+c.duration<=asset.duration&&c.start+c.duration<=p.duration));
+    assert_eq!(c.last().unwrap().duration,15.);
+    assert!(crate::audio::assignments(&[asset.clone()],None).unwrap().is_empty());
+    let roles=std::collections::HashMap::from([(asset.id.clone(),crate::audio::AudioRole::Sfx)]);
+    assert_eq!(crate::audio::assignments(&[asset.clone()],Some(&roles)).unwrap().len(),1);
+    p.clips[1].start=2.6;assert!(scoped_sound_clips(&p,&asset).is_err());p.clips[1].start=2.5;
+    p.clips.push(Clip::new("Voice",0.,1.,""));assert!(scoped_sound_clips(&p,&asset).is_err());
+ }
  #[test]fn focus_moves_hard_cut_aperture_and_only_explicit_montage_hook(){
   use crate::footage::Shot;use crate::reframe::Focus;
   let mut p=Project::default();p.width=1080;p.height=1920;p.duration=6.;p.fps=30;
