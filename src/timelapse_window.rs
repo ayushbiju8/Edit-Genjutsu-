@@ -23,7 +23,7 @@ fn translation_veto(early:&[f64],late:&[f64])->bool{
 }
 #[derive(Clone,Copy)]struct Patch{cx:usize,cy:usize,size:usize,score:f64}
 fn indices(p:Patch)->impl Iterator<Item=usize>{let y0=p.cy-p.size/2;let x0=p.cx-p.size/2;(y0..y0+p.size).flat_map(move |y|(x0..x0+p.size).map(move |x|y*SIDE+x))}
-fn state_score(pixels:&[u8],sample_ids:&[usize])->f64{
+fn state_score_policy(pixels:&[u8],sample_ids:&[usize],persistent:bool)->f64{
  // Two actual samples at each endpoint, with at least one interior sample.
  // Do not extrapolate sparse or over-budget evidence.
  let n=sample_ids.len();if !(5..=64).contains(&n){return 0.}
@@ -50,9 +50,16 @@ fn state_score(pixels:&[u8],sample_ids:&[usize])->f64{
   // Reject one-frame flashes/jumps and repeated reversals. Endpoint
   // averages alone cannot be considered temporal progression.
   if positive<2||backwards>0.40||jump>0.68{continue}
+  if persistent{
+   let corr=|j:usize,i:usize|frame(j)[i]as f64/255.-early[i]-offsets[j];
+   let local=indices(p).map(|i|delta[i].abs()).sum::<f64>()/(p.size*p.size)as f64;
+   let mut min_cross=1.0_f64;for j in [0,1]{for k in [n-2,n-1]{min_cross=min_cross.min(indices(p).map(|i|(corr(j,i)-corr(k,i)).abs()).sum::<f64>()/(p.size*p.size)as f64);}}
+   if projection[..2].iter().any(|v|v.abs()>0.25)||projection[n-2..].iter().any(|v|(v-1.).abs()>0.25)||min_cross<0.75*local{continue}
+  }
   if translation_veto(&early,&late){return 0.}return p.score;
  }0.
 }
+fn state_score(pixels:&[u8],sample_ids:&[usize])->f64{state_score_policy(pixels,sample_ids,false)}
 /// Caller supplies only measured original pixels, quality and cut bands.
 /// Baseline is the existing plan's source-in; None leaves it unchanged.
 pub fn choose(pixels:&[u8],quality:&[f64],source:u32,len:u32,fps:u32,cuts:&[(u32,u32)],baseline:u32,skip_prefix:u32)->Option<(u32,f64,f64)>{
@@ -159,5 +166,62 @@ pub fn choose_closing_pair(pixels:&[u8],quality:&[f64],source:u32,len:u32,fps:u3
   let q=vec![0.9;30];for mode in [1,2,3]{assert!(choose_closing_pair(&packed(30,mode),&q,450,135,30,&[(180,185)],0,0).is_none());}
   assert!(choose_closing_pair(&packed(30,0),&q,450,135,30,&[(185,180)],0,0).is_none());
   assert!(choose_closing_pair(&packed(30,0),&q,450,135,30,&[(90,100)],0,0).is_none());
+ }
+}
+/// A sampled visual-state transformation in one original source. Segments
+/// are (source-in frames, length frames); no identity or life-cycle claim.
+#[derive(Clone,Debug,PartialEq)]
+pub struct TransformationProof{pub segments:Vec<(u32,u32)>,pub score:f64,pub quality:f64}
+/// Absolute, comparable localized visual evidence at the requested exact
+/// frame budget. The caller explicitly authorizes choosing one source.
+/// No duration reduction, new media, motion synthesis, overlap or retime.
+pub fn best_transform(pixels:&[u8],quality:&[f64],source:u32,len:u32,fps:u32,cuts:&[(u32,u32)],skip_prefix:u32)->Option<TransformationProof>{
+ if !(24..=60).contains(&fps)||source==0||source>fps*120||len<fps||len>source||skip_prefix>source-len||pixels.len()%PIXELS!=0||cuts.len()>32||cuts.iter().any(|&(lo,hi)|lo>=hi||hi>source)||cuts.windows(2).any(|p|p[0].1>p[1].0){return None}
+ let n=pixels.len()/PIXELS;if !(5..=240).contains(&n)||quality.len()!=n||quality.iter().any(|v|!v.is_finite()||!(0.0..=1.0).contains(v)){return None}
+ let clear=|s:u32,l:u32|s>=skip_prefix&&l<=source&&s<=source-l&&!cuts.iter().any(|&(lo,hi)|s<hi&&s+l>lo);
+ let q0=quality_window(quality,source,skip_prefix,len);
+ let windows=|l:u32,max_starts:usize,min_samples:usize|{
+  if l==0||l>source{return Vec::new()}
+  let stride=n.div_ceil(max_starts).max(1);let cap=source-l;
+  let mut starts=(0..n).step_by(stride).map(|i|(i as f64*source as f64/n as f64).round()as u32).filter(|&s|s<=cap).collect::<Vec<_>>();starts.extend([cap,skip_prefix]);for &(lo,hi) in cuts{if hi<=cap{starts.push(hi)}if let Some(x)=lo.checked_sub(l){if x<=cap{starts.push(x)}}}starts.sort_unstable();starts.dedup();
+  starts.into_iter().filter(|&s|clear(s,l)).filter_map(|s|{let q=quality_window(quality,source,s,l);let ids=selected_samples(n,source,s,l);(q>=0.40&&q+0.025>=q0&&ids.len()>=min_samples&&ids.len()<=64).then_some((s,q,ids))}).collect::<Vec<_>>()
+ };
+ let mut continuous:Option<TransformationProof>=None;
+ for (s,q,ids) in windows(len,96,5){let score=state_score_policy(pixels,&ids,true);if score<0.04{continue}
+  if continuous.as_ref().is_none_or(|p|score>p.score+1e-9){continuous=Some(TransformationProof{segments:vec![(s,len)],score,quality:q});}
+ }
+ if cuts.is_empty()||cuts.len()>16||len<fps*3||len>fps*7{return continuous}
+ let min=(3*fps).div_ceil(2);let step=(fps/2).max(1);if min*2>len{return continuous}
+ let mut splits=(min..=len-min).step_by(step as usize).collect::<Vec<_>>();splits.push(len-min);splits.sort_unstable();splits.dedup();splits.sort_by_key(|&x|(x.abs_diff(len/2),x));
+ let mut pair:Option<TransformationProof>=None;
+ for l in splits{let r=len-l;let a=windows(l,32,3);let b=windows(r,32,3);let mut proposals=Vec::new();
+  for(i,(s,_,_))in a.iter().enumerate(){for(j,(t,_,_))in b.iter().enumerate(){let end=*s+l;if *t<end+fps/2||*t-end>fps*30||!cuts.iter().any(|&(lo,hi)|end<=lo&&hi<=*t){continue}proposals.push((i,j));}}
+  let stride=proposals.len().div_ceil(256).max(1);
+  for (i,j) in proposals.into_iter().step_by(stride){let(s,qa,ids_a)=&a[i];let(t,qb,ids_b)=&b[j];let score=(pair_state_score(pixels,ids_a,ids_b)-0.02).max(0.);if score<0.04||continuous.as_ref().is_some_and(|p|score<p.score+0.04){continue}
+   let segments=vec![(*s,l),(*t,r)];let q=(*qa*l as f64+*qb*r as f64)/len as f64;
+   let earlier=|p:&TransformationProof|(segments[0].0,segments[1].0,segments[0].1)<(p.segments[0].0,p.segments[1].0,p.segments[0].1);
+   if pair.as_ref().is_none_or(|p|score>p.score+1e-9||(score-p.score).abs()<=1e-9&&earlier(p)){pair=Some(TransformationProof{segments,score,quality:q});}
+  }
+ }pair.or(continuous)
+}
+#[cfg(test)]mod best_transform_tests{
+ use super::*;
+ fn packed(n:usize,f:impl Fn(usize,usize,usize)->u8)->Vec<u8>{let mut a=Vec::with_capacity(n*PIXELS);for i in 0..n{for y in 0..SIDE{for x in 0..SIDE{a.push(f(i,x,y))}}}a}
+ fn center(x:usize,y:usize)->bool{(28..36).contains(&x)&&(28..36).contains(&y)}
+ #[test]fn coherent_absolute_best_and_earliest_tie(){
+  let a=packed(40,|i,x,y|if center(x,y){if i<10{80+(i*12)as u8}else if (20..30).contains(&i){80+((i-20)*12)as u8}else{80}}else{80});
+  let q=vec![0.9;40];let cuts=[(150,165),(285,300),(450,465)];
+  let p=best_transform(&a,&q,600,150,30,&cuts,0).expect("absolute visual progression");assert_eq!(p.segments,vec![(0,150)]);assert!(p.score>=0.04&&p.quality>=0.89);assert_eq!(best_transform(&a,&q,600,150,30,&cuts,0),Some(p));
+ }
+ #[test]fn coherent_pair_requires_stronger_cut_separated_progress(){
+  let a=packed(30,|i,x,y|if center(x,y){if i<12{80+(i*2)as u8}else{(140+(i-12)*4).min(230)as u8}}else{80});let q=vec![0.9;30];let cuts=[(180,195)];
+  let p=best_transform(&a,&q,450,150,30,&cuts,0).expect("strong sampled progression");assert_eq!(p.segments.len(),2);assert_eq!(p.segments.iter().map(|s|s.1).sum::<u32>(),150);assert!(p.segments[0].1>=45&&p.segments[1].1>=45);assert!(p.segments[0].0+p.segments[0].1<=180&&p.segments[1].0>=195&&p.segments[0].0+p.segments[0].1+15<=p.segments[1].0&&p.segments[1].0+p.segments[1].1<=450);assert!(p.score>=0.04);
+ }
+ #[test]fn coherent_static_flash_exposure_quality_and_hidden_cut_fail(){
+  let q=vec![0.9;30];let static_=packed(30,|_,_,_|100);let flash=packed(30,|i,x,y|if i==20&&center(x,y){245}else{80});let exposure=packed(30,|i,_,_|80+(i*3)as u8);
+  for a in [&static_,&flash,&exposure]{assert!(best_transform(a,&q,450,150,30,&[(180,195)],0).is_none());}
+  let growth=packed(30,|i,x,y|if center(x,y){80+(i.saturating_sub(15).min(10)*14)as u8}else{80});let mut bad=q.clone();bad[12..].fill(0.55);assert!(best_transform(&growth,&bad,450,150,30,&[(180,195)],0).is_none());
+  let tiny_phases=(30..450).step_by(30).map(|s|(s,s+2)).collect::<Vec<_>>();assert!(best_transform(&growth,&q,450,150,30,&tiny_phases,0).is_none());
+  assert!(best_transform(&growth,&q,450,150,30,&[(200,180)],0).is_none());assert!(best_transform(&growth,&q,450,451,30,&[],0).is_none());
  }
 }

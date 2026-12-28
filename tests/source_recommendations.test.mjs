@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {selectedSourceDefaults,sourceSearchRoute,parseKnownCommonsPageIds,scopedSubjectFitPayload,scopedSoundDesignPayload,scopedConciseEditPayload,conciseRecommendationReady,conciseDurationIssue} from '../web/sources.mjs';
+import {selectedSourceDefaults,sourceSearchRoute,parseKnownCommonsPageIds,scopedSubjectFitPayload,scopedSoundDesignPayload,scopedConciseEditPayload,conciseRecommendationReady,conciseDurationIssue,scopedCoherentEditPayload,coherentBriefIssue,coherentDurationIssue,coherentRecommendationIssue} from '../web/sources.mjs';
 const candidates=['a','b','c','d','e'].map(id=>({id}));
 test('Commons auto/review defaults use only actual recommended opaque IDs in ranked order',()=>{
  assert.deepEqual(selectedSourceDefaults({candidates,recommended_ids:['d','b','e']},'sources'),['d','b','e']);
@@ -101,4 +101,58 @@ test('known Commons file page IDs are explicit bounded safe numerical IDs only, 
  assert.throws(()=>sourceSearchRoute('commons-video',45,'123,123'),/unique positive/);
  assert.deepEqual(sourceSearchRoute('pexels',45,'123'),{endpoint:'stock-video',fields:{target_duration:45}});
  assert.deepEqual(sourceSearchRoute('commons',45,'123'),{endpoint:'sources',fields:{}});
+});
+
+test('coherent opt-in requires one to three distinct local sources of the same strict stock provider',()=>{
+ const stock=(id,source_id)=>({id,kind:'video',source:{source_id}});
+ const project={assets:[stock('a','pexels:1'),stock('b','pexels:2'),stock('c','pexels:3'),stock('d','pexels:4'),stock('dup','pexels:1'),stock('e','commons-video:1'),stock('f','commons-video:2'),stock('bad','pexels:fake'),stock('zero','pexels:0'),stock('huge','commons-video:9223372036854775808'),stock('over','pexels:18446744073709551616'),{...stock('voice','pexels:6'),voiceover:{}},{...stock('efhub','pexels:7'),efhub_capture:{}}]};
+ assert.deepEqual(scopedCoherentEditPayload(project,['a'],'local',true),{scoped_coherent_edit:true});
+ assert.deepEqual(scopedCoherentEditPayload(project,['b','a','c'],'local',true),{scoped_coherent_edit:true});
+ assert.deepEqual(scopedCoherentEditPayload(project,['e','f'],'local',true),{scoped_coherent_edit:true});
+ assert.deepEqual(scopedCoherentEditPayload(project,['a'],'local'),{});
+ for(const [ids,provider,requested] of [[['a'],'local',false],[['a'],'local',1],[['a'],'freellm',true],[[], 'local',true],[null,'local',true],[['a','b','c','d'],'local',true],[['a','e'],'local',true],[['a','dup'],'local',true],[['a','a'],'local',true],[['missing'],'local',true],[['voice'],'local',true],[['efhub'],'local',true],[['zero'],'local',true],[['bad'],'local',true],[['huge'],'local',true],[['over'],'local',true]]){
+  assert.deepEqual(scopedCoherentEditPayload(project,ids,provider,requested),{});
+ }
+ assert.deepEqual(scopedConciseEditPayload(project,['a'],'local',true),{});
+ assert.deepEqual(scopedConciseEditPayload(project,['a'],'local',true,true),{scoped_concise_edit:true});
+ assert.deepEqual(scopedConciseEditPayload(project,['a'],'local',false,true),{});
+ assert.deepEqual(scopedConciseEditPayload(project,['a','e'],'local',true,true),{});
+});
+test('coherent brief requires literal time-lapse token, compatible scope and no selected audio',()=>{
+ for(const brief of ['plant timelapse','TIMELAPSE of a seed','growth time lapse','plant time-lapse'])assert.equal(coherentBriefIssue(brief),null);
+ for(const brief of ['plant growth','timelapses','retimelapse','time lapse2',''])assert.match(coherentBriefIssue(brief),/explicit time-lapse/);
+ for(const brief of ['timelapse use all source clips','time lapse include every source','time-lapse keep source order','timelapse preserve the original source order','timelapse no cuts','timelapse keep whole footage','timelapse keep the entire original','timelapse uncut','timelapse do not trim'])assert.match(coherentBriefIssue(brief),/conflicts/);
+ assert.match(coherentBriefIssue('plant timelapse',true),/audio/);
+ assert.equal(coherentBriefIssue('plant timelapse exact duration'),null);
+ assert.match(coherentBriefIssue('plant timelapse exact duration',false,true),/exact-duration/);
+});
+test('coherent readiness is based on one original capacity, not pooled media length',()=>{
+ const stock=(id,source_id,duration)=>({id,source:{source_id},duration});
+ const candidates=[stock('a','commons-video:1',18.919),stock('b','commons-video:2',9.766),stock('c','commons-video:3',4),stock('dup','commons-video:1',22),stock('other','pexels:2',30)];
+ const ready=(ids,target=15,concise=false)=>coherentRecommendationIssue({candidates,recommended_ids:ids},'commons-video',30,target,concise);
+ assert.equal(ready(['a','b']),null);
+ assert.equal(ready(['a']),null);
+ assert.match(ready(['a','b'],30),/exact target/); // no pooling durations
+ assert.equal(ready(['a','b'],30,true),null);
+ assert.equal(ready(['b'],30,true),null);
+ assert.match(ready(['b'],15),/exact target/);
+ assert.match(ready(['c'],15,true),/five seconds/);
+ assert.match(ready(['a','dup']),/distinct/);
+ assert.match(ready(['a','other']),/selected stock provider/);
+ for(const ids of [undefined,[],['a','a'],['a','missing'],['a','b','c','other']])assert.match(ready(ids),/distinct/);
+ assert.match(coherentRecommendationIssue({candidates:[...candidates,candidates[0]],recommended_ids:['a']},'commons-video'),/distinct/);
+ assert.equal(coherentDurationIssue([{duration:5}],30,15,true),null);
+ assert.match(coherentDurationIssue([{duration:4.999}],30,15,true),/five seconds/);
+ assert.match(coherentDurationIssue([{duration:3},{duration:3}],30,15,true),/five seconds/);
+ assert.match(coherentDurationIssue([{duration:15},{duration:NaN}],30,15),/eligible/);
+ assert.equal(coherentDurationIssue([{duration:4},{duration:15}],30,15),null);
+ // No fetch metadata changes: local flags are sent only to Generate.
+ assert.deepEqual(sourceSearchRoute('commons-video',15,'123'),{endpoint:'stock-video',fields:{provider:'commons-video',target_duration:15,commons_page_ids:[123]}});
+});
+
+// Mirrored in model.rs coherent stock scope tests.
+test("coherent brief token and punctuation policy matches server cases",()=>{
+ for(const b of ["plant timelapse","plant time-lapse","plant time lapse","TIMELAPSE of a seed","Time-lapse—germination","(Timelapse), plant","plant timelapse exact duration","timelapse only one plant","timelapse use only one source","timelapse in order to show growth"])assert.equal(coherentBriefIssue(b),null,b);
+ for(const b of ["plant growth","retimelapse","timelapses","time lapse2","time/lapse","time.lapse","time  lapse","time–lapse","my_timelapse","étimelapse","no time-lapse","not a timelapse","without timelapse","without time/lapse timelapse","avoid time-lapse","don’t use timelapse","do not use time lapse","timelapse use every clip","timelapse retain both","timelapse all clips must appear","timelapse no cuts","timelapse no-cuts","timelapse keep whole footage","timelapse preserve the original source order","timelapse keep intro","timelapse preserve the existing intro","timelapse keep original title","timelapse full-length","timelapse no trimming","timelapse don’t trim","timelapse keep the order","timelapse preserve sequence","timelapse original order","timelapse entire video","timelapse use the two clips","timelapse include the three originals","timelapse retain full source","timelapse keep the ending","timelapse preserve final frame","timelapse use only the first source","timelapse only lettuce clip","timelapse only source 2"])assert.ok(coherentBriefIssue(b),b);
+ for(const b of ["timelapse exact duration","timelapse keep the duration","timelapse don’t shorten"]){assert.equal(coherentBriefIssue(b),null,b);assert.match(coherentBriefIssue(b,false,true),/exact-duration/,b)}
 });

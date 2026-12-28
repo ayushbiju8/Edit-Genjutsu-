@@ -662,6 +662,51 @@ pub struct ScopedAnalysis{
     pub force_contain:bool,
     pub selection_diagnostics:Vec<String>,
 }
+/// Positive sampled transformation proof from one untouched silent original.
+pub struct CoherentSourceProofs{
+    pub proofs:Vec<(u32,crate::timelapse_window::TransformationProof)>,
+    pub capacity:u32,
+    path:PathBuf,
+    original:std::fs::Metadata,
+}
+impl CoherentSourceProofs{
+    pub fn verify_identity(&self,root:&Path,asset:&Asset)->Result<(),String>{
+        let path=source_path_for_mode(root,asset,true)?;
+        if path!=self.path||!std::fs::symlink_metadata(&path).is_ok_and(|m|crate::native_original::same_identity(&self.original,&m)){
+            return Err("Original coherent source changed after analysis; previous edit kept".into());
+        }
+        Ok(())
+    }
+}
+pub async fn scoped_coherent_candidate(root:&Path,asset:&Asset,lengths:&[u32],fps:u32,cancel:&AtomicBool)->Result<CoherentSourceProofs,String>{
+    stopped(cancel)?;
+    let path=source_path_for_mode(root,asset,true)?;
+    let initial=std::fs::symlink_metadata(&path).map_err(|_|"Original sourced footage unavailable")?;
+    let info=metadata(&path,cancel).await?;
+    if !info["streams"].as_array().is_some_and(|s|s.len()==1&&s[0]["codec_type"]=="video"&&s[0]["disposition"]["attached_pic"].as_u64().unwrap_or(0)==0){
+        return Err("Coherent edit requires exactly one video stream and no audio".into());
+    }
+    let duration=crate::proxy::video_duration(&info)?.min(asset.duration);
+    if !duration.is_finite()||duration<=0.||duration>120.{return Err("Invalid coherent source duration".into())}
+    let source=(duration*fps as f64+1e-6).floor()as u32;
+    let mut proofs=Vec::new();
+    if lengths.iter().any(|&n|n<=source){
+        let pixels=video_samples(&path,duration,cancel).await?;
+        let(_,quality,_)=signal_analysis(&pixels,&[],duration);
+        let cuts=source_discontinuities(&path,duration,source,fps,cancel).await?;
+        for &n in lengths.iter().filter(|&&n|n<=source){
+            stopped(cancel)?;
+            let skip=reference_title_prefix(&pixels,&quality,duration,source,n,fps).map_or(0,|t|t.trim_frames);
+            if let Some(proof)=crate::timelapse_window::best_transform(&pixels,&quality,source,n,fps,&cuts,skip){proofs.push((n,proof));}
+        }
+    }
+    stopped(cancel)?;
+    let checked=source_path_for_mode(root,asset,true)?;
+    if checked!=path||!std::fs::symlink_metadata(&checked).is_ok_and(|m|crate::native_original::same_identity(&initial,&m)){
+        return Err("Original coherent source changed during analysis; reimport it".into());
+    }
+    Ok(CoherentSourceProofs{proofs,capacity:source,path,original:initial})
+}
 pub async fn scoped_video_window(root:&Path,asset:&Asset,len:u32,fps:u32,brief:&str,cancel:&AtomicBool)->Result<ScopedWindow,String>{
     scoped_video_analysis(root,asset,len,fps,brief,false,None,None,false,false,false,cancel).await.map(|a|a.window)
 }
@@ -2598,6 +2643,22 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn coherent_source_identity_rejects_replaced_winner(){
+        let root=std::env::temp_dir().join(format!("eg-coherent-{}",uuid::Uuid::new_v4().simple()));
+        struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(root.clone());std::fs::create_dir_all(root.join("media")).unwrap();
+        let id="1234567890abcdef1234567890abcdef".to_string();
+        let path=root.join("media").join(format!("{id}.webm"));
+        std::fs::write(&path,b"first original").unwrap();
+        let asset=Asset{id:id.clone(),name:"fixture".into(),kind:"video".into(),url:format!("/media/{id}.webm"),duration:8.,source:Some(crate::sources::Provenance{source_id:"commons-video:123".into(),title:"fixture".into(),author:"fixture".into(),page:"https://example.invalid".into(),license:"CC0".into(),license_url:"https://creativecommons.org/publicdomain/zero/1.0/".into()}),voiceover:None,efhub_capture:None};
+        let identity=CoherentSourceProofs{proofs:vec![],capacity:240,path:path.clone(),original:std::fs::symlink_metadata(&path).unwrap()};
+        assert!(identity.verify_identity(&root,&asset).is_ok());
+        std::fs::write(root.join("new"),b"other original").unwrap();
+        std::fs::rename(root.join("new"),&path).unwrap();
+        assert!(identity.verify_identity(&root,&asset).is_err());
+    }
+
     #[test]
     fn saliency_scope_does_not_override_people_equipment_or_context(){
         assert!(super::narrow_saliency_brief("Plant timelapse"));

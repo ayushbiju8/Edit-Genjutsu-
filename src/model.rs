@@ -876,6 +876,62 @@ pub fn scoped_video_spans(assets:&[Asset],requested:u32,fps:u32)->Result<Vec<(u3
     }
     let mut start=0;Ok(lengths.into_iter().map(|n|{let a=start;start+=n;(a,n)}).collect())
 }
+/// Coherent mode is explicitly allowed to choose one of the supplied stock
+/// originals. Validation never silently reduces an exact requested duration.
+pub fn validate_coherent_stock_scope(assets:&[Asset],requested:u32,fps:u32,concise:bool)->Result<(),String>{
+    if !(1..=3).contains(&assets.len())||!matches!(fps,24|25|30|60)||requested<fps*5{
+        return Err("Coherent time-lapse requires one to three original videos and at least five seconds".into());
+    }
+    let mut ids=std::collections::HashSet::new();let mut sources=std::collections::HashSet::new();let mut provider=None;let mut feasible=false;
+    let required=if concise{fps*5}else{requested};
+    for a in assets{
+        let src=a.source.as_ref().ok_or("Coherent edit requires verified stock originals")?;
+        let(kind,num)=src.source_id.split_once(':').ok_or("Invalid stock provenance")?;
+        let canonical=num.bytes().all(|b|b.is_ascii_digit())&&!num.starts_with('0')&&num.parse::<u64>().ok().is_some_and(|n|n>0&&(kind!="commons-video"||n<=i64::MAX as u64));
+        if a.kind!="video"||a.voiceover.is_some()||a.efhub_capture.is_some()||!matches!(kind,"pexels"|"commons-video")||!canonical||provider.is_some_and(|p|p!=kind)||!ids.insert(a.id.as_str())||!sources.insert(src.source_id.as_str())||!a.duration.is_finite()||a.duration<=0.||a.duration>120.{
+            return Err("Coherent edit requires distinct verified originals from one stock provider".into());
+        }
+        provider=Some(kind);feasible|=(a.duration*fps as f64+1e-6).floor()as u32>=required;
+    }
+    if !feasible{return Err("No supplied original covers the required coherent edit duration".into())}
+    Ok(())
+}
+// Same explicit ASCII-token policy as web/sources.mjs. Keep unsupported
+// non-ASCII characters as word blockers. Common punctuation is normalized,
+// but slash/dot/multiple-space spellings cannot activate a time-lapse mode.
+pub fn coherent_brief_allowed(brief:&str,concise:bool)->bool{
+    let normalized=brief.chars().map(|c|match c{
+        '\u{2018}'|'\u{2019}'=>'\'',
+        '\u{00a0}'|'\u{2013}'|'\u{2014}'|'\u{201c}'|'\u{201d}'|'\u{2026}'|'\u{3000}'|'\u{3001}'|'\u{3002}'=>';',
+        c if c.is_ascii()=>c.to_ascii_lowercase(),
+        _=>'_',
+    }).collect::<String>();
+    let word=|c:char|c.is_ascii_alphanumeric()||c=='_'||c=='\'';
+    let words=normalized.split(|c:char|!word(c)).filter(|s|!s.is_empty()).collect::<Vec<_>>();
+    let has=|phrase:&str|{let p=phrase.split(' ').collect::<Vec<_>>();words.windows(p.len()).any(|w|w==p.as_slice())};
+    let flags=["timelapse","time lapse","time-lapse"].iter().any(|marker|normalized.match_indices(*marker).any(|(i,m)|{
+        let previous=normalized[..i].chars().next_back();
+        let after=normalized[i+m.len()..].chars().next();
+        !previous.is_some_and(word)&&!after.is_some_and(word)
+    }));
+    if !flags||["no timelapse","no time lapse","not a timelapse","not a time lapse","not timelapse","not time lapse","without timelapse","without time lapse","avoid timelapse","avoid time lapse","do not use timelapse","do not use time lapse","don't use timelapse","don't use time lapse"].iter().any(|p|has(p)){return false}
+    let use_all=words.iter().enumerate().any(|(i,w)|["use","include","keep","show","retain","preserve"].contains(w)&&(words.get(i+1).is_some_and(|w|["all","every","each","both"].contains(w))||(words.get(i+1)==Some(&"the")&&words.get(i+2).is_some_and(|w|["two","three","both"].contains(w)))));
+    let only_source=words.iter().enumerate().any(|(i,w)|{
+        if *w!="only"{return false}
+        let rest=&words[i+1..words.len().min(i+6)];
+        if rest.first()==Some(&"one")&&rest.get(1).is_some_and(|w|["source","sources","clip","clips","original","originals","footage","video","videos"].contains(w)){return false}
+        rest.iter().any(|v|["source","sources","clip","clips","original","originals","footage","video","videos"].contains(v))
+    });
+    let keep_opening=words.iter().enumerate().any(|(i,w)|{
+        if !["keep","preserve","retain","maintain"].contains(w){return false}
+        let mut j=i+1;
+        while words.get(j).is_some_and(|w|["the","original","source","existing"].contains(w)){j+=1;}
+        words.get(j).is_some_and(|w|["intro","opening","opener","title","credits","ending","end","outro","closing","final","entire","whole","full","complete","order"].contains(w))
+    });
+    if ["no cuts","uncut","full footage","full length","entire video","entire footage","whole video","whole footage","no trim","no trimming","do not trim","don't trim","do not cut","don't cut","no edits","keep everything","retain everything","use everything","original order","source order","clip order","footage order","same order","order provided","preserve sequence","keep sequence","all sources","all clips","all footage","all originals","every source","every clip","every original","each source","each clip","each original","both sources","both clips","both originals","full source","full original","complete source","complete original","no truncation","do not truncate","don't truncate","no source changes","no source omissions","do not omit","don't omit"].iter().any(|p|has(p))||use_all||only_source||keep_opening{return false}
+    if concise&&["exact duration","do not shorten","don't shorten","original duration","same duration","keep duration","keep the duration"].iter().any(|p|has(p)){return false}
+    true
+}
 /// Explicit concise montage: use distinct originals rather than stretching
 /// each selected source to fill an arbitrary target. The shorter opener and
 /// longer final view are timing defaults, not a claim about source semantics.
@@ -1084,6 +1140,27 @@ mod tests {
 
     }
 
+    #[test]
+    fn coherent_mode_requires_single_source_capacity_and_literal_opt_in(){
+        let make=|id:&str,duration:f64|Asset{id:id.into(),name:format!("{id}.webm"),kind:"video".into(),url:format!("/media/{id}.webm"),duration,source:Some(crate::sources::Provenance{source_id:format!("commons-video:{}",id.as_bytes()[0]),title:id.into(),author:"fixture".into(),page:"https://example.invalid".into(),license:"CC0".into(),license_url:"https://creativecommons.org/publicdomain/zero/1.0/".into()}),voiceover:None,efhub_capture:None};
+        let sources=vec![make("a",7.),make("b",9.),make("c",15.)];
+        assert!(validate_coherent_stock_scope(&sources,450,30,false).is_ok());
+        assert!(validate_coherent_stock_scope(&sources[..2],450,30,false).is_err());
+        assert!(validate_coherent_stock_scope(&sources[..1],450,30,true).is_ok());
+        assert!(validate_coherent_stock_scope(&[make("a",3.),make("b",3.)],450,30,true).is_err());
+        assert!(validate_coherent_stock_scope(&[sources[0].clone(),sources[0].clone()],450,30,true).is_err());
+        let mut mixed=sources.clone();mixed[1].source.as_mut().unwrap().source_id="pexels:321".into();
+        assert!(validate_coherent_stock_scope(&mixed,450,30,true).is_err());
+        for id in ["commons-video:0","commons-video:01","commons-video:9223372036854775808","pexels:18446744073709551616"]{let mut a=sources[0].clone();a.source.as_mut().unwrap().source_id=id.into();assert!(validate_coherent_stock_scope(&[a],450,30,true).is_err());}
+        for b in ["plant timelapse","plant time-lapse","plant time lapse","TIMELAPSE of a seed"]{assert!(coherent_brief_allowed(b,false),"{b}")}
+        for b in ["not a timelapse","no time-lapse","without timelapse","retimelapse","timelapses","timelapse no cuts","timelapse keep intro","timelapse full-length","timelapse use every clip","timelapse preserve original source order","timelapse no trimming"]{assert!(!coherent_brief_allowed(b,false),"{b}")}
+        assert!(coherent_brief_allowed("timelapse exact duration",false));
+        assert!(!coherent_brief_allowed("timelapse exact duration",true));
+        // Mirrored in tests/source_recommendations.test.mjs.
+        for b in ["plant timelapse","plant time-lapse","plant time lapse","TIMELAPSE of a seed","Time-lapse—germination","(Timelapse), plant","plant timelapse exact duration","timelapse only one plant","timelapse use only one source","timelapse in order to show growth"]{assert!(coherent_brief_allowed(b,false),"{b}")}
+        for b in ["plant growth","retimelapse","timelapses","time lapse2","time/lapse","time.lapse","time  lapse","time–lapse","my_timelapse","étimelapse","no time-lapse","not a timelapse","without timelapse","without time/lapse timelapse","avoid time-lapse","don’t use timelapse","do not use time lapse","timelapse use every clip","timelapse retain both","timelapse all clips must appear","timelapse no cuts","timelapse no-cuts","timelapse keep whole footage","timelapse preserve the original source order","timelapse keep intro","timelapse preserve the existing intro","timelapse keep original title","timelapse full-length","timelapse no trimming","timelapse don’t trim","timelapse keep the order","timelapse preserve sequence","timelapse original order","timelapse entire video","timelapse use the two clips","timelapse include the three originals","timelapse retain full source","timelapse keep the ending","timelapse preserve final frame","timelapse use only the first source","timelapse only lettuce clip","timelapse only source 2"]{assert!(!coherent_brief_allowed(b,false),"{b}")}
+        for b in ["timelapse exact duration","timelapse keep the duration","timelapse don’t shorten"]{assert!(coherent_brief_allowed(b,false),"{b}");assert!(!coherent_brief_allowed(b,true),"{b}");}
+    }
     #[test]
     fn concise_stock_montage_has_exact_shorter_cadence_and_distinct_capacity(){
         let make=|id:&str,duration:f64|Asset{id:id.into(),name:format!("{id}.webm"),kind:"video".into(),url:format!("/media/{id}.webm"),duration,source:Some(crate::sources::Provenance{source_id:format!("commons-video:{}",id.as_bytes()[0]),title:id.into(),author:"fixture".into(),page:"https://example.invalid".into(),license:"CC0".into(),license_url:"https://creativecommons.org/publicdomain/zero/1.0/".into()}),voiceover:None,efhub_capture:None};

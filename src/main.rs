@@ -694,6 +694,8 @@ struct Generate {
     #[serde(default)]
     scoped_concise_edit: bool,
     #[serde(default)]
+    scoped_coherent_edit: bool,
+    #[serde(default)]
     local_design: typography::LocalDesign,
     #[serde(default)]
     footage_asset_id: Option<String>,
@@ -903,12 +905,16 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
     }
     let selected_audio=audio::assignments(&i.p.assets, g.audio_roles.as_ref()).map_err(err)?;
     let scoped_visuals=sources::scoped_visuals(&i.p.assets, g.visual_asset_ids.as_deref()).map_err(err)?;
-    if (g.scoped_subject_fit||g.scoped_sound_design||g.scoped_concise_edit)&&(!matches!(g.local_design,typography::LocalDesign::Classic|typography::LocalDesign::Editorial|typography::LocalDesign::Cinema|typography::LocalDesign::Technical)
+    if (g.scoped_subject_fit||g.scoped_sound_design||g.scoped_concise_edit||g.scoped_coherent_edit)&&(!matches!(g.local_design,typography::LocalDesign::Classic|typography::LocalDesign::Editorial|typography::LocalDesign::Cinema|typography::LocalDesign::Technical)
         ||!provider::is_scoped_video_montage(&g.provider,g.visual_asset_ids.is_some(),&scoped_visuals)
         ||scoped_visuals.iter().any(|v|v.voiceover.is_some()||v.efhub_capture.is_some())){
         return Err(err("Optional smart framing, concise edit or original sound design requires an explicitly selected local sourced-video montage"));
     }
-    if g.scoped_concise_edit{
+    if g.scoped_coherent_edit{
+        if g.audio_roles.is_some()&&!selected_audio.is_empty(){return Err(err("Coherent edit conflicts with explicitly selected audio"));}
+        if !model::coherent_brief_allowed(&g.brief,g.scoped_concise_edit){return Err(err("Coherent mode requires an explicit time-lapse brief without a conflicting keep-all, uncut or timing instruction"));}
+        model::validate_coherent_stock_scope(&scoped_visuals,(g.duration*i.p.fps as f64).round()as u32,i.p.fps,g.scoped_concise_edit).map_err(err)?;
+    }else if g.scoped_concise_edit{
         // The stock workflow does not auto-assign unrelated audio. Preserve
         // any explicitly selected audio by refusing duration-changing mode.
         if g.audio_roles.is_some()&&!selected_audio.is_empty(){return Err(err("Concise edit cannot shorten explicitly selected audio; use the standard duration edit instead"));}
@@ -2843,9 +2849,47 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
     let fps = snapshot.fps as f64;
     let requested_frames = (g.duration * fps).round() as u32;
     let assets = snapshot.assets;
-    let visuals = sources::scoped_visuals(&assets, g.visual_asset_ids.as_deref())?;
+    let mut visuals = sources::scoped_visuals(&assets, g.visual_asset_ids.as_deref())?;
+    let mut coherent_proof=None;
+    let mut coherent_identity=None;
+    if g.scoped_coherent_edit{
+        model::validate_coherent_stock_scope(&visuals,requested_frames,snapshot.fps,g.scoped_concise_edit)?;
+        let lengths=if g.scoped_concise_edit{
+            let upper=requested_frames.min(7*snapshot.fps);
+            let mut lengths=vec![upper];for n in [6*snapshot.fps,5*snapshot.fps]{if n<upper{lengths.push(n)}}lengths
+        }else{vec![requested_frames]};
+        let mut candidates=Vec::new();
+        let mut identities=Vec::new();
+        for (k,asset) in visuals.iter().enumerate(){
+            job_event(a,"Cut","planning","Measuring one candidate original for a localized visual transformation").await;
+            let measured=footage::scoped_coherent_candidate(&a.root,asset,&lengths,snapshot.fps,&a.cancel).await?;
+            if measured.proofs.is_empty(){job_event(a,"QA","planning",&format!("Original candidate {}: no adequate sampled continuous transformation",k+1)).await;}
+            for (n,p) in &measured.proofs{
+                job_event(a,"QA","planning",&format!("Original candidate {}: {:.2}s, {} interval(s), localized change {:.3}, sampled quality {:.3}",k+1,*n as f64/fps,p.segments.len(),p.score,p.quality)).await;
+                candidates.push((k,*n,p.clone()));
+            }
+            identities.push(measured);
+        }
+        let mut winner:Option<(usize,u32,timelapse_window::TransformationProof)>=None;
+        for n in lengths{
+            let best=candidates.iter().filter(|(_,len,_)|*len==n).max_by(|(ka,_,a),(kb,_,b)|a.score.total_cmp(&b.score).then(a.quality.total_cmp(&b.quality)).then(kb.cmp(ka)));
+            if let Some((k,n,p))=best{
+                if winner.as_ref().is_none_or(|(_,_,old)|p.score>=old.score+0.06&&p.score>=old.score*1.25&&p.quality+0.025>=old.quality){
+                    winner=Some((*k,*n,p.clone()));
+                }
+            }
+        }
+        let (k,n,proof)=winner.ok_or("No candidate supplied a verified coherent visual transformation; previous edit kept")?;
+        job_event(a,"QA","planning",&format!("Selected one of {} original candidates: {:.2}s, {} interval(s), localized state-change cue {:.3}; other sources kept in the project. No biological stage or identity inferred.",visuals.len(),n as f64/fps,proof.segments.len(),proof.score)).await;
+        let identity=identities.into_iter().nth(k).ok_or("Missing coherent source identity")?;
+        identity.verify_identity(&a.root,&visuals[k])?;
+        if proof.segments.iter().any(|&(start,frames)|frames==0||start.checked_add(frames).is_none_or(|end|end>identity.capacity)){
+            return Err("Coherent transformation exceeds measured source capacity".into())
+        }
+        visuals=vec![visuals[k].clone()];coherent_proof=Some((n,proof));coherent_identity=Some(identity);
+    }
     let video_montage=provider::is_scoped_video_montage(&g.provider,g.visual_asset_ids.is_some(),&visuals);
-    let exact_video_spans=if video_montage{Some(if g.scoped_concise_edit{scoped_concise_video_spans(&visuals,requested_frames,snapshot.fps)?}else{scoped_video_spans(&visuals,requested_frames,snapshot.fps)?})}else{None};
+    let exact_video_spans=if let Some((n,_))=&coherent_proof{Some(vec![(0,*n)])}else if video_montage{Some(if g.scoped_concise_edit{scoped_concise_video_spans(&visuals,requested_frames,snapshot.fps)?}else{scoped_video_spans(&visuals,requested_frames,snapshot.fps)?})}else{None};
     let total_frames=exact_video_spans.as_ref().map_or(requested_frames,|s|s.iter().map(|(_,len)|len).sum());
     let duration=total_frames as f64/fps;
     if video_montage&&g.scoped_concise_edit{
@@ -2953,6 +2997,21 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
         for (k,asset) in visuals.iter().enumerate(){
             job_event(a,"Cut","planning","Measuring bounded original footage windows locally; no inferred action claim").await;
             let smart=g.scoped_subject_fit&&local_fit_override.is_none()&&visual::permits_automatic_fit(&g.brief);
+            if let Some((n,proof))=&coherent_proof{
+                if k!=0||*n!=spans[k].1{return Err("Coherent transformation frame budget mismatch".into())}
+                match proof.segments.as_slice(){
+                    [(start,frames)] if frames==n=>{video_source_in[k]=*start;if smart{video_saliency[k].push(footage::scoped_saliency_panel(&a.root,asset,*start,*frames,snapshot.fps,&g.brief,&a.cancel).await?);}},
+                    [(s,l),(t,r)]=>{
+                        let seg=|start,frames|footage::ScopedSegment{start,frames,framing:None,intermediate:None};
+                        let pair=[seg(*s,*l),seg(*t,*r)];
+                        if !footage::scoped_pair_valid(&pair,*n,coherent_identity.as_ref().ok_or("Missing coherent identity")?.capacity,snapshot.fps){return Err("Invalid coherent original intervals".into())}
+                        if smart{for seg in &pair{video_saliency[k].push(footage::scoped_saliency_panel(&a.root,asset,seg.start,seg.frames,snapshot.fps,&g.brief,&a.cancel).await?);}}
+                        video_closing_pair[k]=Some(pair);
+                    },
+                    _=>return Err("Invalid coherent original interval count".into()),
+                }
+                continue;
+            }
             let hook=if smart&&k==0{model::scoped_short_hook_spans(&visuals,&spans,snapshot.fps)}else{None};
             let middle=if smart&&k==1{model::scoped_middle_short_spans(&visuals,&spans,snapshot.fps)}else{None};
             let mut analysed=footage::scoped_video_analysis(&a.root,asset,spans[k].1,snapshot.fps,&g.brief,smart,hook.as_ref().map(|h|h[0].1),middle.as_ref().map(|h|h[k].1),k>0,k+1==visuals.len(),g.scoped_concise_edit,&a.cancel).await?;
@@ -3016,6 +3075,9 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                 }
             }
         }
+    }
+    if let Some(identity)=&coherent_identity{
+        identity.verify_identity(&a.root,visuals.first().ok_or("Missing coherent source")?)?;
     }
     job_commit(
         a,
@@ -3093,6 +3155,9 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                 c.asset_id=asset.id.clone();c.style="media".into();c.color=s.creative.accent.clone();
                 c.source_in=seg.start as f64/fps;c.motion="none".into();c.effects=s.creative.effects.clone();
                 c.effects.fit="contain".into();c.effects.ambient=true;
+                if g.scoped_coherent_edit{
+                    if let Some(mode)=local_fit_override{c.effects.fit=mode.into();c.effects.ambient=mode=="contain";}
+                }
                 let can_frame=g.scoped_subject_fit&&local_fit_override.is_none()&&visual::permits_automatic_fit(&g.brief);
                 let fitted=can_frame&&seg.framing.as_ref().is_some_and(|(v,companion)|scoped_fit::apply_verified_crop(&mut c,&asset.id,seg.start,seg.frames,snapshot.fps,false,*companion,Some(v)));
                 let panel=!fitted&&can_frame&&seg.intermediate.as_ref().is_some_and(|p|scoped_fit::apply_intermediate_panel(&mut c,&asset.id,seg.start,seg.frames,snapshot.fps,p));
@@ -3347,10 +3412,10 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
             }
             if photo_montage||video_montage {
                 let b=g.brief.to_lowercase();
-                let concise_no_title=g.scoped_concise_edit&&["no text","no title","no captions","without text","without titles"].iter().any(|p|b.contains(p));
+                let concise_no_title=(g.scoped_concise_edit||g.scoped_coherent_edit)&&["no text","no title","no captions","without text","without titles"].iter().any(|p|b.contains(p));
                 if !concise_no_title{
                     let mut labels=vec![(0,plan.title.clone())];
-                    if video_montage&&g.scoped_concise_edit&&["timelapse","time lapse","time-lapse"].iter().any(|p|b.contains(p)){
+                    if video_montage&&(g.scoped_concise_edit||g.scoped_coherent_edit)&&["timelapse","time lapse","time-lapse"].iter().any(|p|b.contains(p)){
                         // A title from the supplied source is helpful when a
                         // contained macro beat uses only the center of a tall
                         // canvas. Preserve full picture, avoid covering an
