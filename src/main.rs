@@ -2446,7 +2446,12 @@ async fn run_highlight_workers(a: &App, g: Generate, asset: Asset) -> Result<(),
         let(p,r)=footage::analyze_with_brief(&a.root,&asset,fps,requested,&g.brief,&a.cancel).await?;(p,r,None)
     };
     for message in report.messages() { job_event(a, "Assets", "editing", &message).await; }
-    if let Some(p)=portrait.as_ref(){job_event(a,"Assets","editing",&format!("Portrait verification: {} actual sampled timestamps, {} with requested-class boxes; {}. No reference or action recognition.",p.samples,p.box_samples,p.note)).await;}
+    if let Some(p)=portrait.as_ref(){
+        if let Some(reason)=p.coarse_note{job_event(a,"Assets","editing",&format!("Optional coarse portrait detector unavailable ({reason}); retained conservative source analysis.")).await;}
+        if p.cut_scan_reused{job_event(a,"Assets","editing","Reused the same-job verified original source-change bands; exact-core focal and text checks remain independent.").await;}
+        job_event(a,"Assets","editing",&format!("Portrait verification: {} actual sampled timestamps, {} with requested-class boxes; {}. No reference or action recognition.",p.samples,p.box_samples,p.note)).await;
+        job_event(a,"Cut","planning",&format!("Portrait middle retry: {} original-window proposals, {} actual additional detector timestamps, {} independently verified exact replacement cores; first/last and durations retained.",p.retry_candidates,p.retry_samples,p.retry_slots.len())).await;
+    }
     if wants_full_source&&!g.highlights_portrait {
         plan.shots = vec![footage::Shot {source_in_frames: 0, frames: plan.duration_frames, score: 0.}];
     }
@@ -2459,7 +2464,12 @@ async fn run_highlight_workers(a: &App, g: Generate, asset: Asset) -> Result<(),
     job_event(a, "Cut", "editing", &format!("Building {} chronological source cuts", plan.shots.len())).await;
     // Validate editable video and typography before extracting or committing audio.
     let mut preflight=compose_highlight(&snapshot,&g,&asset,&plan,None)?;
-    if let Some(p)=portrait.as_ref(){apply_highlight_portrait_crops(&mut preflight,&asset,&plan,&g.brief,&p.cores,p.companion)?;p.verify_identity(&a.root,&asset)?;}
+    if let Some(p)=portrait.as_ref(){
+        apply_highlight_portrait_crops(&mut preflight,&asset,&plan,&g.brief,&p.cores,p.companion)?;
+        let media=preflight.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
+        if p.retry_slots.iter().any(|&k|media.get(k).is_none_or(|c|c.effects.fit!="cover")){return Err("Verified portrait replacement could not be applied; previous edit kept".into())}
+        p.verify_identity(&a.root,&asset)?;
+    }
     let original = if plan.has_audio {
         job_event(a, "Sound", "editing", "Extracting the original video sound locally").await;
         Some(footage_audio::extract(&a.root, &asset, &a.cancel).await?
@@ -2469,7 +2479,13 @@ async fn run_highlight_workers(a: &App, g: Generate, asset: Asset) -> Result<(),
     };
     let result = async {
         let mut next=compose_highlight(&snapshot,&g,&asset,&plan,original.as_ref())?;
-        let applied=if let Some(p)=portrait.as_ref(){p.verify_identity(&a.root,&asset)?;apply_highlight_portrait_crops(&mut next,&asset,&plan,&g.brief,&p.cores,p.companion)?}else{0};
+        let applied=if let Some(p)=portrait.as_ref(){
+            p.verify_identity(&a.root,&asset)?;
+            let count=apply_highlight_portrait_crops(&mut next,&asset,&plan,&g.brief,&p.cores,p.companion)?;
+            let media=next.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
+            if p.retry_slots.iter().any(|&k|media.get(k).is_none_or(|c|c.effects.fit!="cover")){return Err("Verified portrait replacement could not be applied; previous edit kept".into())}
+            count
+        }else{0};
         job_event(a, "QA", "validating", "Checking source bounds, frame coverage, dissolves and audio timing").await;
         let mut i = a.inner.lock().await;
         if a.cancel.load(Ordering::SeqCst) {

@@ -99,7 +99,7 @@ async fn metadata(path:&Path,cancel:&AtomicBool)->Result<Value,String>{
     let mut cmd=Command::new("ffprobe");
     cmd.args(["-v","error","-protocol_whitelist","file,pipe","-format_whitelist",FORMATS,
       "-probesize","5000000","-analyzeduration","5000000","-show_entries",
-      "format=duration,start_time:stream=codec_type,duration,start_time,width,height,sample_aspect_ratio,display_aspect_ratio:stream_disposition=attached_pic:stream_side_data=rotation","-of","json"]).arg(path);
+      "format=duration,start_time,format_name:stream=codec_type,codec_name,pix_fmt,duration,start_time,width,height,sample_aspect_ratio,display_aspect_ratio:stream_disposition=attached_pic:stream_side_data=rotation:stream_tags=rotate","-of","json"]).arg(path);
     let data=bounded(&mut cmd,32*1024,Duration::from_secs(5),cancel,"Footage metadata probe").await?;
     serde_json::from_slice(&data).map_err(|_|"Invalid local video metadata".into())
 }
@@ -205,10 +205,309 @@ async fn ocr_decode_frame(path:&Path,source_aspect:f64,requested:f64,lo:f64,hi:f
     if !ocr_pgm_valid(&image,w,h){return Err("decode_pgm_unverified")}
     Ok((time,w,h,image))
 }
-async fn ocr_recognize_frame(image:Vec<u8>,cancel:&AtomicBool)->Result<Vec<u8>,&'static str>{
+fn ocr_batch_allowed(info:&Value,aspect:f64)->bool{
+    let zero=|x:&Value|x.as_str().and_then(|s|s.parse::<f64>().ok()).is_some_and(|v|v.is_finite()&&v.abs()<=1e-9);
+    if !zero(&info["format"]["start_time"])||info["format"]["format_name"]!="matroska,webm"||!aspect.is_finite(){return false}
+    let Some(streams)=info["streams"].as_array()else{return false};
+    if streams.len()!=1{return false}
+    let v=&streams[0];
+    let (Some(w),Some(h))=(v["width"].as_u64(),v["height"].as_u64())else{return false};
+    if w==0||h==0||w>8192||h>8192||w*h>32_000_000||(w as f64/h as f64-aspect).abs()>1e-8{return false}
+    v["codec_type"]=="video"&&v["codec_name"]=="vp8"&&v["pix_fmt"]=="yuv420p"&&zero(&v["start_time"])
+        &&v["sample_aspect_ratio"]=="1:1"&&v["disposition"]["attached_pic"].as_u64()==Some(0)
+        &&(v["tags"]["rotate"].is_null()||v["tags"]["rotate"]=="0")
+        &&(v["side_data_list"].is_null()||v["side_data_list"].as_array().is_some_and(|items|items.iter().all(|s|s["rotation"].as_i64()==Some(0))))
+}
+const OCR_STRATA:[f64;5]=[0.10,0.30,0.50,0.70,0.90];
+fn ocr_batch_observed_pts(stderr:&[u8],requested:&[f64;5],lo:f64,hi:f64,w:u32,h:u32)->Option<[f64;5]>{
+    let text=std::str::from_utf8(stderr).ok()?;
+    let mut config=text.lines().filter(|l|l.contains("Parsed_showinfo")&&l.contains("config in time_base:"));
+    let value=config.next()?.split_once("config in time_base:")?.1.split(',').next()?.trim();
+    if config.next().is_some(){return None}
+    let (num,den)=value.split_once('/')?;
+    let num=num.parse::<i64>().ok()?;let den=den.parse::<i64>().ok()?;
+    if !(1..=1_000_000_000).contains(&num)||!(1..=1_000_000_000).contains(&den){return None}
+    let tb=num as f64/den as f64;
+    let mut lines=text.lines().filter(|l|l.contains("Parsed_showinfo")&&l.contains("pts_time:"));
+    let size=format!("{w}x{h}");
+    let mut pts=[0.;5];let mut last_tick=None;
+    for i in 0..5{
+        let line=lines.next()?;
+        let token=|key:&str|line.split_once(key)?.1.split_whitespace().next();
+        if token(" n:")?.parse::<usize>().ok()!=Some(i)||token(" fmt:")?!="gray"||token(" sar:")?!="1/1"||token(" s:")?!=size.as_str(){return None}
+        let tick=token(" pts:")?.parse::<i64>().ok()?;
+        let reported=token(" pts_time:")?.parse::<f64>().ok()?;
+        let t=tick as f64*tb;
+        // Same six-decimal seek thresholds as the original independent
+        // decodes. Integer original ticks are authoritative; showinfo's
+        // printed seconds are only a corroborating rounded representation.
+        let threshold=format!("{:.6}",requested[i]).parse::<f64>().ok()?;
+        if tick<0||last_tick.is_some_and(|p|p>=tick)||!reported.is_finite()||!t.is_finite()
+            ||(t-reported).abs()>0.001||t<lo||t>=hi||t+1e-6<threshold||(t-requested[i]).abs()>0.15
+            // If an earlier selection was already at the next requested
+            // threshold, independent first-frame semantics are ambiguous.
+            ||i>0&&pts[i-1]+1e-6>=threshold{return None}
+        pts[i]=t;last_tick=Some(tick);
+    }
+    if lines.next().is_some(){return None}
+    Some(pts)
+}
+fn ocr_split_pgm_batch(data:Vec<u8>,w:u32,h:u32)->Option<Vec<Vec<u8>>>{
+    if w==0||h==0||w>960||h>960{return None}
+    let header=format!("P5\n{w} {h}\n255\n");
+    let stride=header.len().checked_add((w as usize).checked_mul(h as usize)?)?;
+    if data.len()!=stride.checked_mul(5)?{return None}
+    let mut out=Vec::with_capacity(5);
+    for pgm in data.chunks_exact(stride){
+        if !ocr_pgm_valid(pgm,w,h){return None}
+        out.push(pgm.to_vec());
+    }
+    Some(out)
+}
+async fn ocr_decode_batch(path:&Path,source_aspect:f64,lo:f64,d:f64,cancel:&AtomicBool)->Result<Vec<(f64,u32,u32,Vec<u8>)>,&'static str>{
+    let hi=lo+d;
+    if !source_aspect.is_finite()||!(0.2..=5.).contains(&source_aspect)||!lo.is_finite()||lo<0.
+        ||!d.is_finite()||!(0.5..=7.).contains(&d)||!hi.is_finite(){return Err("decode_geometry")}
+    let (w,h)=if source_aspect>=1.{(960,(960./source_aspect).round()as u32)}else{((960.*source_aspect).round()as u32,960)};
+    let requested=OCR_STRATA.map(|f|lo+d*f);
+    // At most five selections, one first accurate source seek and one
+    // sequential original decode. selected_n increases only after a
+    // selected actual frame. No fps resampling, interpolation or fallback.
+    let select=requested.iter().enumerate().map(|(i,t)|format!("eq(selected_n,{i})*gte(t,{t:.6})")).collect::<Vec<_>>().join("+");
+    let filter=format!("select='{select}',scale={w}:{h}:flags=area,setsar=1,format=gray,showinfo");
+    let mut cmd=Command::new("ffmpeg");
+    cmd.args(["-hide_banner","-loglevel","info","-nostdin","-threads","2","-protocol_whitelist","file,pipe","-format_whitelist",FORMATS,"-ss",&format!("{:.6}",requested[0]),"-copyts","-i"]).arg(path);
+    cmd.args(["-map","0:V:0","-an","-sn","-dn","-filter_threads","1","-vf",&filter,"-frames:v","5","-fps_mode","passthrough","-threads:v","1","-f","image2pipe","-vcodec","pgm","pipe:1"]);
+    // No more aggregate decode time/output than the original five children.
+    let cap=5*(format!("P5\n{w} {h}\n255\n").len()+w as usize*h as usize);
+    let (images,err)=bounded_ocr_child(&mut cmd,None,cap,5*48*1024,Duration::from_secs(15),cancel).await.map_err(|e|ocr_child_code(&e,true))?;
+    let times=ocr_batch_observed_pts(&err,&requested,lo,hi,w,h).ok_or("decode_pts_unverified")?;
+    let images=ocr_split_pgm_batch(images,w,h).ok_or("decode_pgm_unverified")?;
+    Ok(times.into_iter().zip(images).map(|(t,image)|(t,w,h,image)).collect())
+}
+// Insert into src/footage.rs beside the existing ocr_pgm_valid helper.
+// No file IO, TIFF reader, external metadata, or new dependencies.
+const OCR_PAGE_COUNT:usize=5;
+const OCR_PAGE_TSV_CAP:usize=64*1024;
+const OCR_PAGE_TSV_ROWS:usize=512;
+const OCR_TSV_HEADER:&str="level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext";
+
+/// Fixed, uncompressed, little-endian TIFF containing exactly five
+/// single-channel 8-bit BlackIsZero pages. Only already verified PGM
+/// raster bytes enter the TIFF; no DPI, EXIF, arbitrary tags or paths.
+fn ocr_tiff_five(images:&[&[u8]],w:u32,h:u32)->Option<Vec<u8>>{
+    if images.len()!=OCR_PAGE_COUNT||!(2..=960).contains(&w)||!(2..=960).contains(&h)
+        ||images.iter().any(|img|!ocr_pgm_valid(img,w,h)){return None}
+    const TAGS:usize=10;
+    const IFD_BYTES:usize=2+TAGS*12+4;
+    const FIRST_IFD:usize=8;
+    const STRIP_START:usize=FIRST_IFD+IFD_BYTES*OCR_PAGE_COUNT;
+    let pixels=(w as usize).checked_mul(h as usize)?;
+    let stride=pixels.checked_add(1)?&!1usize; // word-aligned strip starts
+    let total=STRIP_START.checked_add(stride.checked_mul(OCR_PAGE_COUNT)?)?;
+    if total>5*960*960+1024{return None}
+    let mut out=Vec::with_capacity(total);
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42u16.to_le_bytes());
+    out.extend_from_slice(&(FIRST_IFD as u32).to_le_bytes());
+    for i in 0..OCR_PAGE_COUNT{
+        let at=FIRST_IFD+i*IFD_BYTES;
+        if out.len()!=at{return None}
+        let strip=u32::try_from(STRIP_START+i*stride).ok()?;
+        let next=if i+1==OCR_PAGE_COUNT{0}else{u32::try_from(at+IFD_BYTES).ok()?};
+        // All entries are sorted and fit their inline 4-byte value field.
+        // SHORT values occupy the low two bytes; all others use LONG.
+        let entries:[
+            (u16,u16,u32);TAGS
+        ]=[
+            (256,4,w), // ImageWidth
+            (257,4,h), // ImageLength
+            (258,3,8), // BitsPerSample
+            (259,3,1), // Compression: none
+            (262,3,1), // PhotometricInterpretation: BlackIsZero
+            (273,4,strip), // StripOffsets
+            (277,3,1), // SamplesPerPixel
+            (278,4,h), // RowsPerStrip: exactly one full page strip
+            (279,4,u32::try_from(pixels).ok()?), // StripByteCounts
+            (284,3,1), // PlanarConfiguration: chunky
+        ];
+        out.extend_from_slice(&(TAGS as u16).to_le_bytes());
+        for (tag,kind,value) in entries{
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes()); // exactly one value
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&next.to_le_bytes());
+    }
+    if out.len()!=STRIP_START{return None}
+    for img in images{
+        out.extend_from_slice(&img[img.len()-pixels..]); // exact verified PGM bytes
+        if stride>pixels{out.push(0)}
+    }
+    (out.len()==total).then_some(out)
+}
+
+/// Require one positive, exact level-1 page geometry row before any
+/// subrows, strictly ordered pages 1..=5. Never infer an empty page from
+/// missing OCR output. Normalize only the page_num field; leave all text,
+/// geometry, confidence, hierarchy, and row order for the existing parser.
+fn ocr_split_five_tsv(data:&[u8],w:u32,h:u32)->Option<Vec<Vec<u8>>>{
+    if !(2..=960).contains(&w)||!(2..=960).contains(&h)||data.len()>OCR_PAGE_COUNT*OCR_PAGE_TSV_CAP{return None}
+    let text=std::str::from_utf8(data).ok()?;
+    let mut rows=text.lines();
+    if rows.next()?!=OCR_TSV_HEADER{return None}
+    let mut pages:Vec<Vec<u8>>=Vec::with_capacity(OCR_PAGE_COUNT);
+    let mut count=0usize;
+    for row in rows{
+        if row.is_empty(){return None}
+        let c=row.splitn(12,'\t').collect::<Vec<_>>();
+        if c.len()!=12{return None}
+        let level=c[0].parse::<u8>().ok()?;
+        let page=c[1].parse::<usize>().ok()?;
+        if !(1..=5).contains(&level)||c[0]!=level.to_string()||c[1]!=page.to_string()
+            ||!(1..=OCR_PAGE_COUNT).contains(&page){return None}
+        if level==1{
+            if page!=pages.len()+1||c[2..8].iter().any(|x|*x!="0")
+                ||c[8].parse::<u32>().ok()!=Some(w)||c[9].parse::<u32>().ok()!=Some(h)
+                ||c[10].parse::<f64>().ok()!=Some(-1.)||!c[11].is_empty(){return None}
+            let mut p=Vec::with_capacity(1024);
+            p.extend_from_slice(OCR_TSV_HEADER.as_bytes());p.push(b'\n');
+            pages.push(p);
+            count=0;
+        }else if page!=pages.len(){return None}
+        count+=1;
+        if count>OCR_PAGE_TSV_ROWS{return None}
+        let out=pages.last_mut()?;
+        // Exact input row minus page number, plus canonical "1".
+        // Construct only from the fixed first two TSV columns, preserving
+        // trailing text verbatim (even text containing further tabs).
+        let (_,rest)=row.split_once('\t')?;
+        let (_,tail)=rest.split_once('\t')?;
+        let added=c[0].len().checked_add(3)?.checked_add(tail.len())?.checked_add(1)?;
+        if out.len().checked_add(added)?>OCR_PAGE_TSV_CAP{return None}
+        out.extend_from_slice(c[0].as_bytes());out.extend_from_slice(b"\t1\t");
+        out.extend_from_slice(tail.as_bytes());out.push(b'\n');
+    }
+    (pages.len()==OCR_PAGE_COUNT).then_some(pages)
+}
+
+// Only the verified local recognizer version used in the actual identical-TSV
+// tests may use the optional multipage route. Other versions keep independent
+// page recognition; no retry/fallback after a chosen batch fails.
+async fn ocr_multipage_supported(cancel:&AtomicBool)->bool{
+ let mut cmd=Command::new("/usr/bin/tesseract");cmd.arg("--version");
+ let Ok((out,err))=bounded_ocr_child(&mut cmd,None,8*1024,4*1024,Duration::from_secs(2),cancel).await else{return false};
+ err.is_empty()&&std::str::from_utf8(&out).ok().and_then(|s|s.lines().next())==Some("tesseract 5.5.0")
+}
+fn ocr_multipage_diagnostics_valid(bytes:&[u8])->bool{
+ let Ok(s)=std::str::from_utf8(bytes)else{return false};let mut page=0;
+ for line in s.lines(){let line=line.trim();if line.is_empty(){continue}
+  if let Some(n)=line.strip_prefix("Page "){if n.parse::<usize>().ok()!=Some(page+1)||page>=OCR_PAGE_COUNT{return false}page+=1;continue}
+  if page==0{return false}
+  if let Some(n)=line.strip_prefix("Estimating resolution as "){if n.parse::<u32>().ok().is_some_and(|n|n>0&&n<=10000){continue}}
+  if line=="Empty page!!"{continue}
+  return false // includes unknown option, decoder warnings or other uncertainty
+ }
+ page==OCR_PAGE_COUNT
+}
+async fn ocr_recognize_five(images:&[&[u8]],w:u32,h:u32,cancel:&AtomicBool)->Result<Vec<Vec<u8>>,&'static str>{
+ let tiff=ocr_tiff_five(images,w,h).ok_or("multipage_raster_unverified")?;
+ let mut cmd=Command::new("/usr/bin/tesseract");
+ // Both documented adaptive-classifier switches were verified supported in
+ // the exact local version. No image may see another image's learned state.
+ cmd.args(["stdin","stdout","-l","eng","--psm","11","-c","classify_enable_learning=0","-c","classify_enable_adaptive_matcher=0","tsv"]);
+ let (tsv,err)=bounded_ocr_child(&mut cmd,Some(tiff),OCR_PAGE_COUNT*OCR_PAGE_TSV_CAP,OCR_PAGE_COUNT*16*1024,Duration::from_secs(10),cancel).await.map_err(|e|ocr_child_code(&e,false))?;
+ if !ocr_multipage_diagnostics_valid(&err){return Err("multipage_diagnostics_unverified")}
+ ocr_split_five_tsv(&tsv,w,h).ok_or("multipage_tsv_unverified")
+}
+#[cfg(test)]
+mod ocr_multipage_tests{
+    use super::*;
+    fn pgm(w:u32,h:u32,seed:u8)->Vec<u8>{
+        let mut v=format!("P5\n{w} {h}\n255\n").into_bytes();
+        v.extend((0..w*h).map(|i|seed.wrapping_add(i as u8)));v
+    }
+    fn word_tsv(page:usize)->String{
+        format!("1\t{page}\t0\t0\t0\t0\t0\t0\t960\t720\t-1\t\n5\t{page}\t1\t1\t1\t1\t2\t3\t10\t10\t95.0\tword\t{page}\n")
+    }
+    fn tsv()->String{
+        let mut s=format!("{OCR_TSV_HEADER}\n");
+        for p in 1..=5{s.push_str(&word_tsv(p));}s
+    }
+    #[test]
+    fn multipage_diagnostics_requires_all_pages_and_no_unknown_options(){
+        let ok=b"Page 1\nEstimating resolution as 70\nPage 2\nPage 3\nEmpty page!!\nPage 4\nPage 5\n";
+        assert!(ocr_multipage_diagnostics_valid(ok));assert!(!ocr_multipage_diagnostics_valid(b"Page 1\nPage 2\nPage 3\nPage 4\n"));
+        assert!(!ocr_multipage_diagnostics_valid(b"Could not set option: foo\nPage 1\nPage 2\nPage 3\nPage 4\nPage 5\n"));
+        assert!(!ocr_multipage_diagnostics_valid(b"Page 1\nPage 2\nPage 2\nPage 4\nPage 5\n"));
+        assert!(!ocr_multipage_diagnostics_valid(b"Page 1\nPage 2\nPage 3\nPage 4\nPage 5\nPage 6\n"));
+    }
+    #[test]
+    fn five_page_tiff_exact_rasters_and_no_extra_metadata(){
+        let input=(0..5).map(|i|pgm(3,3,i*13)).collect::<Vec<_>>();
+        let refs=input.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let t=ocr_tiff_five(&refs,3,3).unwrap();
+        let u16at=|i:usize|u16::from_le_bytes(t[i..i+2].try_into().unwrap());
+        let u32at=|i:usize|u32::from_le_bytes(t[i..i+4].try_into().unwrap())as usize;
+        assert_eq!(&t[..4],b"II*\0");
+        let mut offset=u32at(4);let mut last_raster=0;
+        for (i,img) in input.iter().enumerate(){
+            assert_eq!(u16at(offset),10);
+            let entries=(0..10).map(|j|{
+                let at=offset+2+j*12;
+                assert_eq!(u32at(at+4),1);
+                (u16at(at),u16at(at+2),u32at(at+8))
+            }).collect::<Vec<_>>();
+            assert_eq!(entries.iter().map(|e|e.0).collect::<Vec<_>>(),[256,257,258,259,262,273,277,278,279,284]);
+            let strip=entries[5].2;
+            assert_eq!(strip%2,0);
+            assert_eq!(entries[8].2,9);
+            assert_eq!(&t[strip..strip+9],&img[img.len()-9..]);
+            assert!(strip>last_raster);last_raster=strip;
+            offset=u32at(offset+2+10*12);
+            assert_eq!(offset==0,i==4);
+        }
+        assert_eq!(t.len(),last_raster+10);
+        assert!(ocr_tiff_five(&refs[..4],3,3).is_none());
+        assert!(ocr_tiff_five(&refs,2,3).is_none());
+        let mut corrupt=input[0].clone();corrupt.pop();
+        let mut invalid=refs.clone();invalid[0]=&corrupt;
+        assert!(ocr_tiff_five(&invalid,3,3).is_none());
+        let mut extra=input[0].clone();extra.push(0);
+        invalid[0]=&extra;assert!(ocr_tiff_five(&invalid,3,3).is_none());
+    }
+    #[test]
+    fn normalized_tsv_preserves_rows_and_checks_all_page_headers(){
+        let input=tsv();
+        let pages=ocr_split_five_tsv(input.as_bytes(),960,720).unwrap();
+        assert_eq!(pages.len(),5);
+        for (i,page) in pages.iter().enumerate(){
+            let p=i+1;
+            let expected=format!("{OCR_TSV_HEADER}\n1\t1\t0\t0\t0\t0\t0\t0\t960\t720\t-1\t\n5\t1\t1\t1\t1\t1\t2\t3\t10\t10\t95.0\tword\t{p}\n");
+            assert_eq!(page,expected.as_bytes());
+        }
+        let check=|s:&str|ocr_split_five_tsv(s.as_bytes(),960,720);
+        assert!(check(&input.replace(&word_tsv(3),"")).is_none());
+        assert!(check(&input.replace(&word_tsv(3),&word_tsv(2))).is_none());
+        assert!(check(&(input.clone()+&word_tsv(6))).is_none());
+        assert!(check(&input.replace("1\t3\t0\t0","1\t3\t1\t0")).is_none());
+        assert!(check(&input.replace("960\t720\t-1","960\t721\t-1")).is_none());
+        assert!(check(&input.replace("5\t3\t1","5\t2\t1")).is_none());
+        assert!(check(&input.replace("1\t3\t0\t0","2\t3\t0\t0")).is_none());
+        assert!(check(&input.replace("word\t3",&"x".repeat(64*1024))).is_none());
+        // Blank pages are valid only with positive complete level-1 rows.
+        let mut blank=format!("{OCR_TSV_HEADER}\n");
+        for p in 1..=5{blank.push_str(&format!("1\t{p}\t0\t0\t0\t0\t0\t0\t960\t720\t-1\t\n"));}
+        assert_eq!(check(&blank).unwrap().len(),5);
+    }
+}
+
+fn ocr_recognizer_budget(verified_batch:bool)->Duration{Duration::from_secs(if verified_batch{4}else{2})}
+async fn ocr_recognize_frame(image:Vec<u8>,verified_batch:bool,cancel:&AtomicBool)->Result<Vec<u8>,&'static str>{
     let mut ocr=Command::new("/usr/bin/tesseract");
     ocr.args(["stdin","stdout","-l","eng","--psm","11","tsv"]);
-    let (tsv,_)=bounded_ocr_child(&mut ocr,Some(image),64*1024,16*1024,Duration::from_secs(2),cancel).await.map_err(|e|ocr_child_code(&e,false))?;
+    let (tsv,_)=bounded_ocr_child(&mut ocr,Some(image),64*1024,16*1024,ocr_recognizer_budget(verified_batch),cancel).await.map_err(|e|ocr_child_code(&e,false))?;
     Ok(tsv)
 }
 // Return a positive veto only from actual, time-correlated OCR boxes.
@@ -231,13 +530,58 @@ async fn scoped_text_veto_with_aperture(path:&Path,info:&Value,source_aspect:f64
         // Keep exactly five already verified grayscale images; the second
         // fixed luminance representation reuses each actual PTS, not a
         // duplicate seek. Long edge 960 bounds the cache to <4.7 MiB.
+        let mut batched=if ocr_batch_allowed(info,source_aspect){
+            phase="decode_gray_batch";
+            // For an eligible batch, failure stays unverified. Never
+            // retry with weaker or duplicate independent observations.
+            let actual=ocr_decode_batch(path,source_aspect,lo,d,cancel).await?;
+            decoded=actual.len();
+            // Positive source batch and known local version only. Preserve
+            // all same five gray + five independently transformed observations.
+            if ocr_multipage_supported(cancel).await{
+                let (_,w,h,_)=actual.first().ok_or("decode_pgm_unverified")?;let (w,h)=(*w,*h);
+                if actual.len()!=OCR_PAGE_COUNT||actual.iter().any(|(_,a,b,_)|*a!=w||*b!=h){return Err("multipage_geometry_unverified")}
+                phase="recognize_gray_multipage";
+                let images=actual.iter().map(|(_,_,_,p)|p.as_slice()).collect::<Vec<_>>();
+                let normalized=ocr_recognize_five(&images,w,h,cancel).await?;
+                if normalized.len()!=OCR_PAGE_COUNT{return Err("multipage_tsv_unverified")}
+                for ((t,_,_,_),tsv) in actual.iter().zip(&normalized){
+                    let frame=crate::scoped_ocr::parse_tsv(tsv,w,h,*t).ok_or("tsv_unverified")?;
+                    recognized+=1;samples.push(frame);
+                }
+                phase="corroborate_gray";
+                let observed=crate::scoped_ocr::corroborated_boxes(&samples);
+                if crate::scoped_ocr::would_cut_text(&observed,&mut aperture).ok_or("aperture_unverified")?{return Ok::<bool,&'static str>(true)}
+                drop(normalized);drop(images);
+                phase="white_overlay";
+                let mut times=Vec::with_capacity(OCR_PAGE_COUNT);let mut whites=Vec::with_capacity(OCR_PAGE_COUNT);
+                for (t,w,h,image) in actual{times.push(t);whites.push(ocr_white_overlay(&image,w,h).ok_or("overlay_pgm_unverified")?)}
+                phase="recognize_white_multipage";
+                let refs=whites.iter().map(Vec::as_slice).collect::<Vec<_>>();let normalized=ocr_recognize_five(&refs,w,h,cancel).await?;
+                if normalized.len()!=OCR_PAGE_COUNT{return Err("multipage_tsv_unverified")}
+                for (t,tsv) in times.into_iter().zip(&normalized){
+                    let frame=crate::scoped_ocr::parse_tsv(tsv,w,h,t).ok_or("tsv_unverified")?;
+                    recognized+=1;samples.push(frame);
+                }
+                phase="corroborate_white";
+                let observed=crate::scoped_ocr::corroborated_boxes(&samples);
+                return crate::scoped_ocr::would_cut_text(&observed,&mut aperture).ok_or("aperture_unverified")
+            }
+            Some(actual.into_iter())
+        }else{None};
+        let verified_batch=batched.is_some();
         let mut original_frames=Vec::with_capacity(5);
-        for f in [0.10,0.30,0.50,0.70,0.90]{
-            phase="decode_gray";
-            let (t,w,h,image)=ocr_decode_frame(path,source_aspect,lo+d*f,lo,lo+d,cancel).await?;
-            decoded+=1;
+        for f in OCR_STRATA{
+            let (t,w,h,image)=match &mut batched{
+                Some(it)=>it.next().ok_or("decode_pgm_unverified")?,
+                None=>{
+                    phase="decode_gray";
+                    let actual=ocr_decode_frame(path,source_aspect,lo+d*f,lo,lo+d,cancel).await?;
+                    decoded+=1;actual
+                }
+            };
             phase="recognize_gray";
-            let tsv=ocr_recognize_frame(image.clone(),cancel).await?;
+            let tsv=ocr_recognize_frame(image.clone(),verified_batch,cancel).await?;
             let frame=crate::scoped_ocr::parse_tsv(&tsv,w,h,t).ok_or("tsv_unverified")?;
             recognized+=1;
             samples.push(frame);
@@ -256,7 +600,7 @@ async fn scoped_text_veto_with_aperture(path:&Path,info:&Value,source_aspect:f64
             let white=ocr_white_overlay(&image,w,h).ok_or("overlay_pgm_unverified")?;
             drop(image);
             phase="recognize_white";
-            let tsv=ocr_recognize_frame(white,cancel).await?;
+            let tsv=ocr_recognize_frame(white,verified_batch,cancel).await?;
             let frame=crate::scoped_ocr::parse_tsv(&tsv,w,h,t).ok_or("tsv_unverified")?;
             recognized+=1;
             samples.push(frame);
@@ -265,9 +609,10 @@ async fn scoped_text_veto_with_aperture(path:&Path,info:&Value,source_aspect:f64
         let observed=crate::scoped_ocr::corroborated_boxes(&samples);
         crate::scoped_ocr::would_cut_text(&observed,&mut aperture).ok_or("aperture_unverified")
     };
-    // Five bounded decodes and at most ten bounded OCR calls; aggregate still
-    // fails closed. Allow measured native browser/worker scheduling overhead
-    // without weakening either per-child deadline or OCR evidence threshold.
+    // One bounded five-frame decode (or five legacy decodes), at most two
+    // ten-second multi-page recognizers for the verified route, or unchanged
+    // individual recognizers. Positive exact OCR evidence and 25s aggregate
+    // cap are unchanged; on chosen batch failure never retry or infer clear.
     let checked=timeout(Duration::from_secs(25),job).await;
     stopped(cancel)?;
     match checked{
@@ -1544,8 +1889,22 @@ pub async fn analyze_with_style(root:&Path,asset:&Asset,fps:u32,requested_frames
 }
 /// Counts compare against the unchanged native cadence result; these are
 /// measured proximity hints, not beat detection or a guarantee of musicality.
+#[derive(Clone,Debug,PartialEq)]
+struct PortraitRetrySignal{raw:Vec<f64>,quality:Vec<f64>,motion:Vec<crate::shot_quality::MotionMetrics>,protected:Vec<(u32,u32,f64)>,cells:Vec<[f64;64]>}
+// Private, same-analysis proof only; never persisted or accepted from UI.
+#[derive(Clone,Debug)]
+struct PortraitCutEvidence{path:PathBuf,metadata:std::fs::Metadata,duration_bits:u64,source_frames:u32,fps:u32,bands:Vec<(u32,u32)>}
+impl PartialEq for PortraitCutEvidence{
+ fn eq(&self,other:&Self)->bool{self.path==other.path&&crate::native_original::same_identity(&self.metadata,&other.metadata)&&self.duration_bits==other.duration_bits&&self.source_frames==other.source_frames&&self.fps==other.fps&&self.bands==other.bands}
+}
+impl PortraitCutEvidence{
+ fn matches(&self,path:&Path,metadata:&std::fs::Metadata,duration:f64,source_frames:u32,fps:u32)->bool{
+  self.path==path&&crate::native_original::same_identity(&self.metadata,metadata)&&self.duration_bits==duration.to_bits()&&self.source_frames==source_frames&&self.fps==fps&&fps>0&&source_frames>0&&duration.is_finite()&&duration>0.
+   &&self.bands.iter().all(|&(a,b)|a<b&&b<=source_frames)&&self.bands.windows(2).all(|v|v[0].1<v[1].0)
+ }
+}
 #[derive(Clone,Debug,Default,PartialEq)]
-pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32,pub ending_trim_frames:u32,pub existing_cut_splits:usize,pub quality_trim_frames:u32,pub person_panels:Vec<Option<crate::subject_track::PersonPanelProof>>,pub diversity_replaced:usize,pub subject_first_applied:bool,pub subject_before:f64,pub subject_after:f64,pub detector:Option<crate::detection::Observations>,pub detector_class:Option<crate::detection::SubjectClass>,pub detector_applied:bool,pub detector_before:f64,pub detector_after:f64,pub detector_dense:Option<crate::detection::Observations>,pub dense_opener_refined:bool,pub detector_error:Option<&'static str>,pub detector_dense_error:Option<&'static str>,pub source_cut_bands:usize,pub source_cut_safe:bool,pub source_cut_warning:bool,pub verified_framing:Vec<Option<crate::subject_track::VerifiedShot>>,pub dense_replaced:usize,pub dense_retry_samples:usize,pub companion_pair_samples:usize,pub payoff_checked:bool,pub payoff_improved:bool,pub payoff_readable:bool,pub payoff_visual_probes:usize,pub payoff_visual_margin:Option<f64>,pub payoff_visual_supported:bool,pub payoff_visual_competing:bool,pub middle_visual_probes:usize,pub middle_replaced:usize,pub dense_fallback_samples:usize,pub dense_fallback_used:bool,pub hook_checked:bool,pub hook_improved:bool,pub hook_old:Option<crate::subject_track::HookEvidence>,pub hook_new:Option<crate::subject_track::HookEvidence>,pub hook_retry_samples:usize,pub detector_context_only:bool}
+pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32,pub ending_trim_frames:u32,pub existing_cut_splits:usize,pub quality_trim_frames:u32,pub person_panels:Vec<Option<crate::subject_track::PersonPanelProof>>,pub diversity_replaced:usize,pub subject_first_applied:bool,pub subject_before:f64,pub subject_after:f64,pub detector:Option<crate::detection::Observations>,pub detector_class:Option<crate::detection::SubjectClass>,pub detector_applied:bool,pub detector_before:f64,pub detector_after:f64,pub detector_dense:Option<crate::detection::Observations>,pub dense_opener_refined:bool,pub detector_error:Option<&'static str>,pub detector_dense_error:Option<&'static str>,pub source_cut_bands:usize,pub source_cut_safe:bool,pub source_cut_warning:bool,pub verified_framing:Vec<Option<crate::subject_track::VerifiedShot>>,pub dense_replaced:usize,pub dense_retry_samples:usize,pub companion_pair_samples:usize,pub payoff_checked:bool,pub payoff_improved:bool,pub payoff_readable:bool,pub payoff_visual_probes:usize,pub payoff_visual_margin:Option<f64>,pub payoff_visual_supported:bool,pub payoff_visual_competing:bool,pub middle_visual_probes:usize,pub middle_replaced:usize,pub dense_fallback_samples:usize,pub dense_fallback_used:bool,pub hook_checked:bool,pub hook_improved:bool,pub hook_old:Option<crate::subject_track::HookEvidence>,pub hook_new:Option<crate::subject_track::HookEvidence>,pub hook_retry_samples:usize,pub detector_context_only:bool,portrait_retry:Option<PortraitRetrySignal>,portrait_cut_evidence:Option<PortraitCutEvidence>}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct CadenceFidelityReport{
     pub preferred_shots:usize,pub canonical_shots:usize,pub selected_shots:usize,
@@ -1722,7 +2081,7 @@ fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
     };
     if baseline.len()<2{return (baseline,RhythmReport::default());}
     let before=rhythm_matches(&baseline,bonuses);
-    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0,ending_trim_frames:0,existing_cut_splits:0,quality_trim_frames:0,person_panels:vec![],diversity_replaced:0,subject_first_applied:false,subject_before:0.,subject_after:0.,detector:None,detector_class:None,detector_applied:false,detector_before:0.,detector_after:0.,detector_dense:None,dense_opener_refined:false,detector_error:None,detector_dense_error:None,source_cut_bands:0,source_cut_safe:false,source_cut_warning:false,verified_framing:vec![],dense_replaced:0,dense_retry_samples:0,companion_pair_samples:0,payoff_checked:false,payoff_improved:false,payoff_readable:false,payoff_visual_probes:0,payoff_visual_margin:None,payoff_visual_supported:false,payoff_visual_competing:false,middle_visual_probes:0,middle_replaced:0,dense_fallback_samples:0,dense_fallback_used:false,hook_checked:false,hook_improved:false,hook_old:None,hook_new:None,hook_retry_samples:0,detector_context_only:false};
+    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0,ending_trim_frames:0,existing_cut_splits:0,quality_trim_frames:0,person_panels:vec![],diversity_replaced:0,subject_first_applied:false,subject_before:0.,subject_after:0.,detector:None,detector_class:None,detector_applied:false,detector_before:0.,detector_after:0.,detector_dense:None,dense_opener_refined:false,detector_error:None,detector_dense_error:None,source_cut_bands:0,source_cut_safe:false,source_cut_warning:false,verified_framing:vec![],dense_replaced:0,dense_retry_samples:0,companion_pair_samples:0,payoff_checked:false,payoff_improved:false,payoff_readable:false,payoff_visual_probes:0,payoff_visual_margin:None,payoff_visual_supported:false,payoff_visual_competing:false,middle_visual_probes:0,middle_replaced:0,dense_fallback_samples:0,dense_fallback_used:false,hook_checked:false,hook_improved:false,hook_old:None,hook_new:None,hook_retry_samples:0,detector_context_only:false,portrait_retry:None,portrait_cut_evidence:None};
     // The canonical cadence may merge touching nominal windows. Searching
     // those nominal lengths could unmerge them, only to fail the real-shot
     // guard. Reoptimize the real canonical lengths, with no touching starts,
@@ -1760,9 +2119,65 @@ pub fn portrait_preserve_ending(brief:&str)->bool{
  let b=brief.to_ascii_lowercase();
  ["keep the final context","keep final context","wide ending","wide final shot","scenic reveal","landscape reveal","pull back","pull-back","zoom out","establishing ending"].iter().any(|p|b.contains(p))
 }
+
+fn portrait_old_contained_height(o:&crate::detection::Observations,s:&Shot,fps:u32,class:crate::detection::SubjectClass)->Option<f64>{
+ let lo=s.source_in_frames as f64/fps as f64;let hi=(s.source_in_frames+s.frames)as f64/fps as f64;
+ let f=o.frames.iter().filter(|f|f.time>=lo-1e-6&&f.time<hi).collect::<Vec<_>>();
+ if f.len()<4||f.first()?.time-lo>0.4||hi-f.last()?.time>0.45||f.windows(2).any(|w|w[1].time-w[0].time>0.55){return None}
+ // Max relevant box per observed frame, including zero for missing boxes.
+ // Failed coherent tracking cannot overstate the new subject-size gain.
+ let mut h=f.iter().map(|f|f.boxes.iter().filter(|b|b.class_id==class.id()).map(|b|b.rect().h()).fold(0.,f64::max)).collect::<Vec<_>>();h.sort_by(f64::total_cmp);
+ Some(h[h.len()/2]*(9./16./o.aspect()).min(1.))
+}
+fn portrait_retry_bounds(shots:&[Shot],i:usize,fps:u32)->Option<(u32,u32)>{
+ if i==0||i+1>=shots.len()||fps==0{return None}let gap=(fps/2).max(1);
+ let lo=shots[i-1].source_in_frames.checked_add(shots[i-1].frames)?.checked_add(gap)?;
+ let hi=shots[i+1].source_in_frames.checked_sub(shots[i].frames.checked_add(gap)?)?;
+ (lo<=hi).then_some((lo,hi))
+}
+fn portrait_retry_safe(original:&[Shot],current:&[Shot],i:usize,s:&Shot,signal:&PortraitRetrySignal,source:u32,target:u32,fps:u32,cuts:&[(u32,u32)])->bool{
+ let Some((lo,hi))=portrait_retry_bounds(original,i,fps)else{return false};let Some((now_lo,now_hi))=portrait_retry_bounds(current,i,fps)else{return false};
+ if s.frames!=original[i].frames||s.source_in_frames<lo.max(now_lo)||s.source_in_frames>hi.min(now_hi)||s.source_in_frames.abs_diff(original[i].source_in_frames)<(fps/4).max(1)||!source_window_clear(cuts,s.source_in_frames,s.frames){return false}
+ let q=|s:&Shot|window_score(&signal.quality,source,s.source_in_frames,s.frames);let oldq=q(&original[i]);let newq=q(s);if newq<0.40||newq+0.025<oldq{return false}
+ let raw=|s:&Shot|Shot{score:window_score(&signal.raw,source,s.source_in_frames,s.frames),..s.clone()};let base=original.iter().map(raw).collect::<Vec<_>>();let mut trial=current.iter().map(raw).collect::<Vec<_>>();trial[i]=raw(s);
+ if trial[i].score<0.22||trial[i].score+0.04<base[i].score||adjacent_same_source_scene(&trial,cuts)>adjacent_same_source_scene(&base,cuts){return false}
+ quality_rejection_with_tolerance(&base,&trial,&signal.quality,&signal.motion,&signal.protected,source,target,0.02).is_none()
+}
+fn portrait_middle_pool(shots:&[Shot],weak:&[(usize,f64)],coarse:&crate::detection::Observations,signal:&PortraitRetrySignal,source:u32,target:u32,fps:u32,cuts:&[(u32,u32)],companion:bool)->Vec<(usize,Shot)>{
+ if signal.raw.is_empty()||signal.quality.len()!=signal.raw.len()||signal.motion.len()+1!=signal.raw.len()||signal.cells.len()!=signal.raw.len()||weak.is_empty(){return vec![]}
+ let focus=crate::subject_track::focal_samples(coarse,9./16.);if focus.len()!=coarse.frames.len(){return vec![]}
+ let base_desc=shots.iter().map(|s|appearance(&signal.cells,source,s,fps)).collect::<Vec<_>>();let base_repeat=repeated_appearance(&base_desc);
+ let mut all=Vec::new();for &(i,_) in weak.iter().take(3){let Some((lo,hi))=portrait_retry_bounds(shots,i,fps)else{continue};let len=shots[i].frames;
+  let step=(fps/4).max((hi-lo)/64).max(1);let mut starts=(lo..=hi).step_by(step as usize).chain([hi]).collect::<Vec<_>>();
+  for &(a,b) in cuts{if (lo..=hi).contains(&b){starts.push(b)}if let Some(s)=a.checked_sub(len).filter(|s|(lo..=hi).contains(s)){starts.push(s)}}
+  starts.sort_unstable();starts.dedup();let mut ranked=Vec::new();
+  for start in starts{let s=Shot{source_in_frames:start,frames:len,score:window_score(&signal.raw,source,start,len)};
+   if !portrait_retry_safe(shots,shots,i,&s,signal,source,target,fps,cuts){continue}
+   let a=start as f64/fps as f64;let b=(start+len)as f64/fps as f64;
+   let observed=coarse.frames.iter().zip(&focus).filter(|(f,_)|f.time>=a&&f.time<b).collect::<Vec<_>>();if observed.is_empty(){continue}
+   let positive=observed.iter().filter_map(|(_,v)|v.as_ref()).filter(|v|v.rect.h()>=0.10&&(!companion||v.companion.is_some())).collect::<Vec<_>>();
+   if positive.is_empty()||positive.len()*3<observed.len()*2||(observed.len()==1&&positive[0].confidence<0.65){continue}
+   let height=positive.iter().map(|v|v.rect.h()).sum::<f64>()/positive.len()as f64;
+   let mut desc=base_desc.clone();desc[i]=appearance(&signal.cells,source,&s,fps);
+   let repetition=(repeated_appearance(&desc)-base_repeat).max(0.);
+   let rank=0.58*(height/0.30).min(1.)+0.25*positive.len()as f64/observed.len()as f64+0.17*s.score-0.04*repetition;
+   ranked.push((rank,s));
+  }
+  ranked.sort_by(|a,b|b.0.total_cmp(&a.0).then(a.1.source_in_frames.cmp(&b.1.source_in_frames)));
+  let mut selected=Vec::<Shot>::new();for (_,s) in ranked{if selected.iter().any(|p|p.source_in_frames.abs_diff(s.source_in_frames)<(fps/2).max(1)){continue}selected.push(s);if selected.len()==2{break}}
+  all.push((i,selected));
+ }
+ // One slot before second proposals. Bounded merged union <=18s for
+ // the existing dense runtime, not an assumed sample rate.
+ let mut out=Vec::new();for round in 0..2{for(i,choices)in &all{if let Some(s)=choices.get(round){let mut trial=out.clone();trial.push((*i,s.clone()));if merged_retry_ranges(&trial,fps).iter().map(|(a,b)|b-a).sum::<f64>()<=18.000001{out=trial;}}}}
+ out
+}
+
 pub struct PortraitHighlightProofs{
  pub cores:Vec<Option<crate::subject_track::VerifiedShot>>,
+ pub retry_samples:u32,pub retry_candidates:usize,pub retry_slots:Vec<usize>,
  pub samples:u32,pub box_samples:usize,pub companion:bool,
+ pub cut_scan_reused:bool,pub coarse_note:Option<&'static str>,
  pub note:&'static str,
  path:PathBuf,original:std::fs::Metadata,
 }
@@ -1788,7 +2203,7 @@ pub async fn analyze_highlights_portrait(root:&Path,asset:&Asset,fps:u32,request
  if plan.duration_frames!=requested.min(plan.source_frames)||rhythm.quality_trim_frames!=0{return Err("Portrait Highlights exact-duration audit failed; previous edit kept".into())}
  if portrait_keep_entire(brief)&&requested<plan.source_frames{return Err("The requested duration cannot retain the entire original; choose a longer duration. Previous edit kept.".into())}
  if portrait_keep_sequence(brief){plan.shots=vec![Shot{source_in_frames:0,frames:plan.duration_frames,score:0.}];}
- let mut proof=PortraitHighlightProofs{cores:vec![None;plan.shots.len()],samples:0,box_samples:0,companion:false,note:"No explicit supported subject-first portrait request; full source retained",path:path.clone(),original};
+ let mut proof=PortraitHighlightProofs{cores:vec![None;plan.shots.len()],retry_samples:0,retry_candidates:0,retry_slots:vec![],samples:0,box_samples:0,companion:false,cut_scan_reused:false,coarse_note:rhythm.detector_error,note:"No explicit supported subject-first portrait request; full source retained",path:path.clone(),original};
  proof.verify_identity(root,asset)?;
  if !allowed||plan.display_aspect<=9./16.+0.01{return Ok((plan,report,proof))}
  let verified=async{
@@ -1798,20 +2213,58 @@ pub async fn analyze_highlights_portrait(root:&Path,asset:&Asset,fps:u32,request
   let info=metadata(&path,cancel).await?;let aspect=display_aspect(&info)?;
   let duration=crate::proxy::video_duration(&info)?.min(asset.duration);
   if !duration.is_finite()||duration<0.5||duration>MAX_SOURCE_SECONDS||(aspect/plan.display_aspect-1.).abs()>0.001||(duration*fps as f64+1e-6).floor() as u32!=plan.source_frames{return Err("Original portrait source metadata changed; previous edit kept".into())}
-  let cuts=match source_discontinuities(&path,duration,plan.source_frames,fps,cancel).await{Ok(c)=>c,Err(e) if e==CANCELLED=>return Err(e),Err(_)=>return Ok(())};
+  proof.verify_identity(root,asset)?;
+  let cuts=if let Some(verified)=rhythm.portrait_cut_evidence.as_ref(){
+   let current=std::fs::symlink_metadata(&path).map_err(|_|"Original portrait source unavailable")?;
+   if !verified.matches(&path,&current,duration,plan.source_frames,fps){return Err("Original portrait cut evidence no longer matches source; previous edit kept".into())}
+   proof.cut_scan_reused=true;verified.bands.clone()
+  }else{match source_discontinuities(&path,duration,plan.source_frames,fps,cancel).await{
+   Ok(c)=>c,Err(e) if e==CANCELLED=>return Err(e),Err(_)=>{proof.note="Original abrupt source-change scan unavailable; full context retained";return Ok(())}
+  }};
+  proof.verify_identity(root,asset)?;
   let preserve_ending=portrait_preserve_ending(brief);
   // Bounded exact core subset: first at most six cut-safe cores of 0.8–7s.
   let cores=plan.shots.iter().enumerate().filter(|(i,s)|!(preserve_ending&&*i+1==plan.shots.len())&&s.frames>=fps*4/5&&s.frames<=fps*7&&source_window_clear(&cuts,s.source_in_frames,s.frames)).take(6).collect::<Vec<_>>();
-  if cores.is_empty(){return Ok(())}
+  if cores.is_empty(){proof.note="No exact cut-clear portrait core eligible for focal verification";return Ok(())}
   let ranges=cores.iter().map(|(_,s)|(s.source_in_frames as f64/fps as f64,(s.source_in_frames+s.frames) as f64/fps as f64)).collect::<Vec<_>>();
   let canonical=path.canonicalize().map_err(|_|"Original portrait source unavailable")?;
   let obs=match crate::detection::infer_ranges_with_companion(&canonical,duration,class,companion,&ranges,cancel).await?{Ok(o)=>o,Err(reason)=>{proof.note=reason;return Ok(())}};
   proof.samples=obs.sample_count;proof.box_samples=obs.frames.iter().filter(|f|f.boxes.iter().any(|b|b.class_id==class.id())).count();
   if obs.primary!=Some(class)||(obs.aspect()/aspect-1.).abs()>0.025{return Ok(())}
+  let mut weak=Vec::new();
   for(i,s)in cores{
    let lo=s.source_in_frames as f64/fps as f64;let d=s.frames as f64/fps as f64;
-   let Some(v)=crate::subject_track::verify_shot(&obs,9./16.,lo,d,fps,true).filter(|v|crate::scoped_fit::complete_track(v,companion.is_some()))else{continue};
+   let Some(v)=crate::subject_track::verify_shot(&obs,9./16.,lo,d,fps,true).filter(|v|crate::scoped_fit::complete_track(v,companion.is_some()))else{
+    if i>0&&i+1<plan.shots.len(){if let Some(h)=portrait_old_contained_height(&obs,s,fps,class){weak.push((i,h));}}
+    continue
+   };
    if scoped_text_veto(&path,&info,aspect,9./16.,lo,d,fps,&v,cancel).await?==Some(false){proof.cores[i]=Some(v);}
+   // OCR veto or uncertainty on valid geometry never triggers a replacement.
+  }
+  if crate::reference_hard_cut_requested(brief)&&!weak.is_empty()&&!rhythm.detector_context_only{
+   if let (Some(signal),Some(coarse))=(rhythm.portrait_retry.as_ref(),rhythm.detector.as_ref().filter(|o|o.primary==Some(class)&&(o.aspect()/aspect-1.).abs()<=0.025)){
+    weak.sort_by(|a,b|a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));weak.truncate(3);
+    let original=plan.shots.clone();
+    let pool=portrait_middle_pool(&original,&weak,coarse,signal,plan.source_frames,plan.duration_frames,fps,&cuts,companion.is_some());proof.retry_candidates=pool.len();
+    let ranges=merged_retry_ranges(&pool,fps);
+    if !ranges.is_empty(){if let Ok(retry)=crate::detection::infer_ranges_with_companion(&canonical,duration,class,companion,&ranges,cancel).await?{
+     proof.retry_samples=retry.sample_count;
+     if retry.primary==Some(class)&&(retry.aspect()/aspect-1.).abs()<=0.025{
+      let mut options=Vec::new();
+      for (i,s) in pool{let lo=s.source_in_frames as f64/fps as f64;let d=s.frames as f64/fps as f64;let old=weak.iter().find(|x|x.0==i).map(|x|x.1).unwrap_or(1.);
+       if let Some(v)=crate::subject_track::verify_shot(&retry,9./16.,lo,d,fps,true).filter(|v|crate::scoped_fit::complete_track(v,companion.is_some())&&v.median_height>=0.12&&v.opening_height>=0.10&&v.closing_height>=0.08&&v.median_height>=old+0.05&&v.median_height>=old*1.5){let gain=v.median_height-old;options.push((i,s,v,gain));}
+      }
+      options.sort_by(|a,b|b.3.total_cmp(&a.3).then(a.0.cmp(&b.0)).then(a.1.source_in_frames.cmp(&b.1.source_in_frames)));
+      for (i,s,v,_) in options{if proof.cores[i].is_some()||!portrait_retry_safe(&original,&plan.shots,i,&s,signal,plan.source_frames,plan.duration_frames,fps,&cuts){continue}
+       let lo=s.source_in_frames as f64/fps as f64;let d=s.frames as f64/fps as f64;
+       if scoped_text_veto(&path,&info,aspect,9./16.,lo,d,fps,&v,cancel).await?!=Some(false){continue}
+       let mut clip=crate::model::Clip::new("Media",0.,d,"");clip.asset_id=asset.id.clone();clip.source_in=lo;clip.motion="none".into();clip.effects.fit="contain".into();
+       if !crate::scoped_fit::apply_verified_crop(&mut clip,&asset.id,s.source_in_frames,s.frames,fps,false,companion.is_some(),Some(&v)){continue}
+       plan.shots[i]=s;proof.cores[i]=Some(v);proof.retry_slots.push(i);
+      }
+     }
+    }}
+   }
   }
   if proof.cores.iter().any(|v|v.is_some()){proof.note="At least one exact core passed sampled focal-track and bounded OCR clearance";}Ok(())
  }.await;
@@ -2079,7 +2532,6 @@ fn diversify_supported_windows(cells:&[[f64;64]],raw:&[f64],support:&[f64],quali
 // Low-resolution luma layout from already decoded original source frames.
 // Only explicit silent montage can exchange a low-novelty window for an
 // unused, similarly salient nearby source interval; this is not semantics.
-#[cfg(test)]
 fn visual_luma_cells(pixels:&[u8])->Vec<[f64;64]>{
     pixels.chunks_exact(PIXELS).map(|f|{
         let mut cells=[0.;64];
@@ -2463,8 +2915,18 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
                         // validation and remains unchanged.
                         let cut_requested=brief.is_some_and(crate::reference_hard_cut_requested);
                         let cuts=if cut_requested{
+                            if !allow_quality_trim {let before=std::fs::symlink_metadata(&path).map_err(|_|"Original footage unavailable before source cut scan")?;if !crate::native_original::same_identity(&initial,&before){return Err("Original footage changed before source cut scan; review again".into())}}
                             match source_discontinuities(&path,duration,source_frames,fps,cancel).await{
-                                Ok(cuts)=>cuts,
+                                Ok(cuts)=>{
+                                    // For this exact direct portrait analysis only, retain the already
+                                    // completed original scan after checking the same source identity.
+                                    if !allow_quality_trim {
+                                        let scan_meta=std::fs::symlink_metadata(&path).map_err(|_|"Original footage changed during source cut scan")?;
+                                        if !crate::native_original::same_identity(&initial,&scan_meta){return Err("Original footage changed during source cut scan; review again".into())}
+                                        rhythm_report.portrait_cut_evidence=Some(PortraitCutEvidence{path:path.clone(),metadata:scan_meta,duration_bits:duration.to_bits(),source_frames,fps,bands:cuts.clone()});
+                                    }
+                                    cuts
+                                },
                                 Err(e) if e==CANCELLED=>return Err(e),
                                 Err(_)=>{rhythm_report.source_cut_warning=true;vec![]},
                             }
@@ -2819,6 +3281,9 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
             }
         }
     }
+    if !allow_quality_trim {
+        rhythm_report.portrait_retry=Some(PortraitRetrySignal{raw:original_values,quality,motion,protected,cells:visual_luma_cells(&pixels)});
+    }
     stopped(cancel)?;
     Ok((FootagePlan{shots,source_frames,sample_count:values.len(),has_audio,duration_frames:target,display_aspect,landscape:display_aspect>1.},report,rhythm_report))
 }
@@ -2826,6 +3291,42 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
 #[cfg(test)]
 mod tests {
 
+
+    #[test]
+    fn portrait_cut_evidence_is_bound_to_exact_original_grid_and_valid_bands(){
+        let p=PathBuf::from("Cargo.toml");let meta=std::fs::symlink_metadata(&p).unwrap();let other=std::fs::symlink_metadata("README.md").unwrap();let c=PortraitCutEvidence{path:p.clone(),metadata:meta.clone(),duration_bits:50.007f64.to_bits(),source_frames:1500,fps:30,bands:vec![(230,235),(420,425)]};
+        assert!(c.matches(&p,&meta,50.007,1500,30));assert!(!c.matches(&p,&other,50.007,1500,30));assert!(!c.matches(&p,&meta,50.008,1500,30));assert!(!c.matches(&p,&meta,50.007,1499,30));assert!(!c.matches(&p,&meta,50.007,1500,25));assert!(!c.matches(Path::new("other.webm"),&meta,50.007,1500,30));
+        let mut bad=c.clone();bad.bands=vec![(1,1)];assert!(!bad.matches(&p,&meta,50.007,1500,30));bad.bands=vec![(5,10),(9,15)];assert!(!bad.matches(&p,&meta,50.007,1500,30));bad.bands=vec![(1499,1501)];assert!(!bad.matches(&p,&meta,50.007,1500,30));
+        let mut empty=c.clone();empty.bands.clear();assert!(empty.matches(&p,&meta,50.007,1500,30));
+    }
+    #[test]
+    fn portrait_middle_retry_keeps_original_neighbor_bounds_and_joint_gaps(){
+        use super::*;
+        let shots=[0,120,240,360,480].map(|s|Shot{source_in_frames:s,frames:60,score:0.7}).to_vec();
+        let source=600;let target=300;let fps=30;
+        let signal=PortraitRetrySignal{raw:vec![0.7;40],quality:vec![0.8;40],motion:vec![crate::shot_quality::MotionMetrics::default();39],protected:vec![],cells:vec![[0.5;64];40]};
+        assert_eq!(portrait_retry_bounds(&shots,1,fps),Some((75,165)));assert_eq!(portrait_retry_bounds(&shots,0,fps),None);assert_eq!(portrait_retry_bounds(&shots,4,fps),None);
+        let alt=|s|Shot{source_in_frames:s,frames:60,score:0.7};
+        assert!(portrait_retry_safe(&shots,&shots,1,&alt(150),&signal,source,target,fps,&[]));
+        assert!(!portrait_retry_safe(&shots,&shots,1,&alt(166),&signal,source,target,fps,&[]));
+        assert!(!portrait_retry_safe(&shots,&shots,1,&alt(150),&signal,source,target,fps,&[(160,161)]));
+        let mut current=shots.clone();current[1]=alt(165);
+        assert!(!portrait_retry_safe(&shots,&current,2,&alt(210),&signal,source,target,fps,&[]));
+        assert!(portrait_retry_safe(&shots,&current,2,&alt(270),&signal,source,target,fps,&[]));
+        let mut protected=signal.clone();protected.protected=vec![(120,180,1.)];
+        assert!(!portrait_retry_safe(&shots,&shots,1,&alt(150),&protected,source,target,fps,&[]));
+        let mut poor=signal.clone();poor.quality[10..14].fill(0.1);
+        assert!(!portrait_retry_safe(&shots,&shots,1,&alt(150),&poor,source,target,fps,&[]));
+        let coarse=crate::detection::Observations{model:"test".into(),sample_count:20,display_width:1920,display_height:1080,primary:Some(crate::detection::SubjectClass::Person),frames:(0..20).map(|i|crate::detection::FrameObservation{time:i as f64+0.25,boxes:vec![crate::detection::ObservationBox{class_id:0,label:"person".into(),score:0.8,x1:0.45,x2:0.55,y1:0.2,y2:0.5}]}).collect()};
+        let weak=[(1,0.02),(2,0.03),(3,0.04)];
+        let pool=portrait_middle_pool(&shots,&weak,&coarse,&signal,source,target,fps,&[],false);
+        assert!(!pool.is_empty());assert!(pool.len()<=6);
+        for(i,s)in &pool{assert!((1..4).contains(i));assert_eq!(s.frames,shots[*i].frames);assert!(portrait_retry_safe(&shots,&shots,*i,s,&signal,source,target,fps,&[]));assert!(pool.iter().filter(|(j,_)|j==i).count()<=2);}
+        assert!(merged_retry_ranges(&pool,fps).iter().map(|(a,b)|b-a).sum::<f64>()<=18.000001);
+        assert_eq!(portrait_middle_pool(&shots,&weak,&coarse,&signal,source,target,fps,&[],false),pool);
+        let mut empty=coarse.clone();for f in &mut empty.frames{f.boxes.clear();}
+        assert!(portrait_middle_pool(&shots,&weak,&empty,&signal,source,target,fps,&[],false).is_empty());
+    }
     #[test]
     fn portrait_subject_policy_honors_explicit_context(){
         assert!(super::portrait_subject_allowed("subject first climber hard cuts"));
@@ -2976,6 +3477,60 @@ mod tests {
 2 2
 255
 12345",2,2));
+    }
+    #[test]
+    fn batch_ocr_recognizer_budget_preserves_legacy_and_is_bounded(){
+        assert_eq!(ocr_recognizer_budget(false),Duration::from_secs(2));
+        assert_eq!(ocr_recognizer_budget(true),Duration::from_secs(4));
+    }
+    #[test]
+    fn batch_ocr_only_zero_start_square_pixel_unrotated_single_vp8(){
+        let base=serde_json::json!({"format":{"start_time":"0.000000","format_name":"matroska,webm"},"streams":[
+            {"codec_type":"video","codec_name":"vp8","pix_fmt":"yuv420p","start_time":"0.000000",
+                "width":1920,"height":1012,"sample_aspect_ratio":"1:1","disposition":{"attached_pic":0}}]});
+        let aspect=1920./1012.;
+        assert!(ocr_batch_allowed(&base,aspect));
+        let mut bad=base.clone();bad["streams"][0]["codec_name"]=serde_json::json!("h264");assert!(!ocr_batch_allowed(&bad,aspect));
+        bad=base.clone();bad["format"]["format_name"]=serde_json::json!("mov,mp4,m4a,3gp,3g2,mj2");assert!(!ocr_batch_allowed(&bad,aspect));
+        bad=base.clone();bad["streams"][0]["pix_fmt"]=serde_json::json!("yuv444p");assert!(!ocr_batch_allowed(&bad,aspect));
+        bad=base.clone();bad["streams"][0]["sample_aspect_ratio"]=serde_json::json!("4:3");assert!(!ocr_batch_allowed(&bad,aspect));
+        bad=base.clone();bad["streams"][0]["side_data_list"]=serde_json::json!([{"rotation":90}]);assert!(!ocr_batch_allowed(&bad,aspect));
+        bad=base.clone();bad["streams"][0]["start_time"]=serde_json::json!("0.0005");assert!(!ocr_batch_allowed(&bad,aspect));
+        bad=base.clone();bad["format"]["start_time"]=serde_json::json!("0.0005");assert!(!ocr_batch_allowed(&bad,aspect));
+        bad=base.clone();bad["streams"].as_array_mut().unwrap().push(serde_json::json!({"codec_type":"audio"}));assert!(!ocr_batch_allowed(&bad,aspect));
+        assert!(!ocr_batch_allowed(&base,9./16.));
+    }
+    #[test]
+    fn batch_ocr_requires_all_five_exact_distinct_timestamps_and_pgm_boundaries(){
+        let requested=[7.1,7.3,7.5,7.7,7.9];
+        let log=|ticks:[i64;5]|{
+            let mut s=String::from("[Parsed_showinfo_1 @ x] config in time_base: 1/1000, frame_rate: 25/1\n");
+            for (i,tick) in ticks.into_iter().enumerate(){
+                s.push_str(&format!("[Parsed_showinfo_1 @ x] n: {i} pts: {tick} pts_time:{} fmt:gray sar:1/1 s:960x720\n",tick as f64/1000.));
+            }s
+        };
+        let valid=log([7120,7320,7520,7720,7920]);
+        let check=|s:&str|ocr_batch_observed_pts(s.as_bytes(),&requested,7.,8.,960,720);
+        let got=check(&valid).unwrap();
+        assert!(got.iter().zip([7.12,7.32,7.52,7.72,7.92]).all(|(a,b)|(*a-b).abs()<1e-9));
+        assert!(check(&log([7120,7320,7320,7720,7920])).is_none());
+        assert!(check(&log([7120,7320,7500,7499,7920])).is_none());
+        assert!(check(&log([7140,7280,7520,7720,7920])).is_none()); // before requested
+        assert!(check(&log([7120,7320,7520,7720,8000])).is_none()); // exclusive shot end
+        assert!(check(&valid.replace("n: 4","n: 3")).is_none());
+        assert!(check(&valid.replace("fmt:gray","fmt:yuv420p")).is_none());
+        assert!(check(&valid.replace("sar:1/1","sar:2/1")).is_none());
+        assert!(check(&valid.replace("s:960x720","s:960x721")).is_none());
+        assert!(check(&valid.replace("pts_time:7.12","pts_time:7.13")).is_none());
+        assert!(check(&valid.lines().take(5).collect::<Vec<_>>().join("\n")).is_none());
+        assert!(check(&(valid.clone()+valid.lines().last().unwrap())).is_none());
+        let image=b"P5\n2 2\n255\nP5\nX".to_vec();
+        let batch=image.repeat(5);
+        assert_eq!(ocr_split_pgm_batch(batch.clone(),2,2),Some(vec![image;5]));
+        let mut malformed=batch.clone();malformed[batch.len()/5]=b'X';
+        assert!(ocr_split_pgm_batch(malformed,2,2).is_none());
+        assert!(ocr_split_pgm_batch(batch[..batch.len()-1].to_vec(),2,2).is_none());
+        assert!(ocr_split_pgm_batch([batch,vec![0]].concat(),2,2).is_none());
     }
     #[test]
     fn verified_ocr_white_overlay_preserves_exact_pgm_header_and_threshold(){
