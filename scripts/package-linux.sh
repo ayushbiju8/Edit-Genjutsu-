@@ -42,6 +42,7 @@ install -m 755 scripts/setup-local-clip.py "$stage/$name/scripts/setup-local-cli
 install -m 644 scripts/clip-assets.json scripts/clip-requirements.txt "$stage/$name/scripts/"
 install -m 755 scripts/local-nanodet-analysis.py "$stage/$name/scripts/local-nanodet-analysis.py"
 install -m 755 scripts/local-yolox-analysis.py scripts/setup-local-yolox.py "$stage/$name/scripts/"
+install -m 755 scripts/local-saliency-analysis.py "$stage/$name/scripts/"
 install -m 644 scripts/nanodet-assets.json "$stage/$name/scripts/"
 mkdir -p "$stage/$name/licenses"
 install -m 644 licenses/NANODET_APACHE-2.0.txt licenses/YOLOX_MODEL_NOTICE.md "$stage/$name/licenses/"

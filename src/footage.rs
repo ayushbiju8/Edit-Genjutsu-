@@ -186,6 +186,9 @@ async fn ocr_probe_frame(path:&Path,source_aspect:f64,requested:f64,lo:f64,hi:f6
 // A missing executable, unreadable script, malformed output or timeout is
 // explicitly unverified, not a statement that no text occurs in the shot.
 async fn scoped_text_veto(path:&Path,info:&Value,source_aspect:f64,target:f64,lo:f64,d:f64,fps:u32,verified:&crate::subject_track::VerifiedShot,cancel:&AtomicBool)->Result<Option<bool>,String>{
+    scoped_text_veto_with_aperture(path,info,source_aspect,lo,d,|t|verified.aperture_at_time(source_aspect,target,lo,d,fps,t),cancel).await
+}
+async fn scoped_text_veto_with_aperture(path:&Path,info:&Value,source_aspect:f64,lo:f64,d:f64,mut aperture:impl FnMut(f64)->Option<crate::detection::Box2>,cancel:&AtomicBool)->Result<Option<bool>,String>{
     stopped(cancel)?;
     if !Path::new("/usr/bin/tesseract").is_file(){return Ok(None)}
     let near_zero=|x:&Value|x.as_str().and_then(|v|v.parse::<f64>().ok()).is_some_and(|v|v.is_finite()&&v.abs()<=0.001);
@@ -201,7 +204,7 @@ async fn scoped_text_veto(path:&Path,info:&Value,source_aspect:f64,target:f64,lo
                 samples.push(frame);
             }
             let observed=crate::scoped_ocr::corroborated_boxes(&samples);
-            let veto=crate::scoped_ocr::would_cut_text(&observed,|t|verified.aperture_at_time(source_aspect,target,lo,d,fps,t)).ok_or("OCR aperture unverified")?;
+            let veto=crate::scoped_ocr::would_cut_text(&observed,&mut aperture).ok_or("OCR aperture unverified")?;
             if veto{return Ok::<bool,String>(true)}
         }
         Ok(false)
@@ -209,6 +212,56 @@ async fn scoped_text_veto(path:&Path,info:&Value,source_aspect:f64,target:f64,lo
     let checked=timeout(Duration::from_secs(15),job).await;
     stopped(cancel)?;
     match checked{Ok(Ok(v))=>Ok(Some(v)),_=>Ok(None)}
+}
+/// Narrow opt-in local macro/plant framing. Saliency alone never identifies
+/// a subject; each exact original interval must retain the observed mask and
+/// pass the existing local source-text veto. No model install or download.
+fn narrow_saliency_brief(brief:&str)->bool{
+    let tokens=brief.to_ascii_lowercase().split(|c:char|!c.is_alphanumeric()).filter(|s|!s.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    let query=format!(" {} ",tokens.join(" "));
+    let has=|p:&str|query.contains(&format!(" {p} "));
+    crate::visual::permits_automatic_fit(brief)&&crate::detection::class_for_brief(brief).is_none()&&!crate::semantic::scoped_broad_outdoor_request(brief)&&
+        ["macro","plant","plants","flower","flowers","seedling","seedlings","blossom","blossoms"].iter().any(|p|has(p))&&
+        !["landscape","wide","establishing","full context","keep entire","no crop","do not crop","people","person","human","portrait","adventure","climbing","surfing","cycling","rider","athlete","football","sport","sports","equipment","vehicle","motorcycle","bicycle","bike","bikes","machinery","plantation"].iter().any(|p|has(p))
+}
+pub async fn scoped_saliency_panel(root:&Path,asset:&Asset,start:u32,frames:u32,fps:u32,brief:&str,cancel:&AtomicBool)->Result<Option<crate::saliency_fit::SaliencyProof>,String>{
+    stopped(cancel)?;
+    if ["EG_SALIENCY_PYTHON","EG_SALIENCY_HELPER","EG_SALIENCY_MODEL"].iter().any(|k|std::env::var_os(k).is_none()){return Ok(None)}
+    if !narrow_saliency_brief(brief)||!matches!(fps,24|25|30)||frames<(fps*3).div_ceil(2)||frames>fps*6{return Ok(None)}
+    let path=source_path_for_mode(root,asset,true)?;
+    let initial=std::fs::symlink_metadata(&path).map_err(|_|"Original saliency source unavailable")?;
+    let info=match metadata(&path,cancel).await{
+        Ok(v)=>v,
+        Err(_)=>{
+            stopped(cancel)?;
+            let current=source_path_for_mode(root,asset,true)?;
+            if current!=path||!std::fs::symlink_metadata(&current).is_ok_and(|m|crate::native_original::same_identity(&initial,&m)){
+                return Err("Original saliency source changed during analysis; reimport it".into());
+            }
+            // Optional re-probe failure must not discard a valid baseline.
+            return Ok(None)
+        }
+    };
+    let Some(stream)=info["streams"].as_array().filter(|s|s.len()==1).and_then(|s|s.first()).filter(|v|v["codec_type"]=="video")else{return Ok(None)};
+    let Ok(aspect)=display_aspect(&info)else{return Ok(None)};
+    let Ok(duration)=crate::proxy::video_duration(&info)else{return Ok(None)};let duration=duration.min(asset.duration);
+    let lo=start as f64/fps as f64;let d=frames as f64/fps as f64;
+    if lo+d>duration+1e-6||!duration.is_finite()||duration>30.1||aspect<1.05{return Ok(None)}
+    let checked=async{
+        let Ok(bytes)=crate::saliency_runtime::infer(&path,start,frames,fps,cancel).await? else{return Ok::<_,String>(None)};
+        let Ok(e)=serde_json::from_slice::<crate::saliency_fit::SaliencySamples>(&bytes)else{return Ok(None)};
+        if stream["width"].as_u64()!=Some(e.width as u64)||stream["height"].as_u64()!=Some(e.height as u64){return Ok(None)}
+        let Some(proof)=crate::saliency_fit::verify_panel(&e,start,frames,fps,aspect)else{return Ok(None)};
+        let [l,t,r,b]=proof.aperture();let rect=crate::detection::Box2{l,t,r,b};
+        if scoped_text_veto_with_aperture(&path,&info,aspect,lo,d,|_|Some(rect),cancel).await?!=Some(false){return Ok(None)}
+        Ok(Some(proof))
+    }.await;
+    stopped(cancel)?;
+    let final_path=source_path_for_mode(root,asset,true)?;
+    if final_path!=path||!std::fs::symlink_metadata(&final_path).is_ok_and(|m|crate::native_original::same_identity(&initial,&m)){
+        return Err("Original saliency source changed during analysis; reimport it".into());
+    }
+    checked
 }
 async fn video_samples(path:&Path,duration:f64,cancel:&AtomicBool)->Result<Vec<u8>,String>{
     // Decode the actual first non-attached video stream once. Sampling is
@@ -2545,6 +2598,14 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saliency_scope_does_not_override_people_equipment_or_context(){
+        assert!(super::narrow_saliency_brief("Plant timelapse"));
+        assert!(super::narrow_saliency_brief("Macro flowers blooming"));
+        for brief in ["plant machinery", "flower with person", "outdoor adventure macro flower", "wide shot flowers", "plant no crop", "plantation", "bike flower", "landscape macro"]{
+            assert!(!super::narrow_saliency_brief(brief),"{brief}");
+        }
+    }
     #[test]
     fn quality_duration_choice_is_explicit_silent_and_hard_cut_only(){
         assert!(quality_duration_requested("Subject first, quality over duration, allow shorter, hard cuts, no sound"));

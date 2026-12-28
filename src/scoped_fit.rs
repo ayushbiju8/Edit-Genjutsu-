@@ -61,6 +61,22 @@ pub fn apply_verified_person_panel(c:&mut Clip,asset_id:&str,source_in_frames:u3
     if next.effects.validate().is_err(){return false}
     *c=next;true
 }
+/// Separate optional saliency proof; never turn a mask into a fabricated
+/// detector/person track. Exact neutral full-source clip only, and caller
+/// has independently verified source identity and no qualifying OCR veto.
+pub fn apply_saliency_panel(c:&mut Clip,asset_id:&str,source_in_frames:u32,len:u32,fps:u32,p:&crate::saliency_fit::SaliencyProof)->bool{
+    if !p.matches(source_in_frames,len,fps,p.source_aspect)||c.track!="Media"||c.asset_id!=asset_id||asset_id.is_empty()||
+        c.effects.fit!="contain"||c.effects.inset.is_some()||c.effects.active_picture.is_some()||c.effects.foreground_panel.is_some()||
+        !c.source_in.is_finite()||!c.duration.is_finite()||
+        c.effects.crop_focus_x.is_some()||c.effects.crop_focus_y.is_some()||c.effects.crop_zoom.is_some()||
+        c.x!=0.||c.y!=0.||c.scale!=1.||c.rotation!=0.||c.motion!="none"||
+        c.keyframes.iter().any(|k|k.property.is_crop()||matches!(k.property,Property::X|Property::Y|Property::Scale|Property::Rotation))||
+        (c.source_in-source_in_frames as f64/fps as f64).abs()>1e-6||(c.duration-len as f64/fps as f64).abs()>1e-6{return false}
+    let panel=match p.panel_aspect{0.8=>crate::effects::ForegroundPanel::FourFive,1.0=>crate::effects::ForegroundPanel::Square,_=>return false};
+    let (x,y)=p.center();let mut next=c.clone();next.effects.fit="cover".into();next.effects.ambient=false;next.effects.frame=false;
+    next.effects.crop_focus_x=Some(x);next.effects.crop_focus_y=Some(y);next.effects.crop_zoom=None;next.effects.foreground_panel=Some(panel);
+    if next.effects.validate().is_err(){return false}*c=next;true
+}
 #[cfg(test)]mod tests{
  use super::*;
  use crate::{detection::Box2,subject_track::FocalSample};
@@ -89,5 +105,19 @@ pub fn apply_verified_person_panel(c:&mut Clip,asset_id:&str,source_in_frames:u3
   bad=v.clone();bad.samples[0].time=1.9;assert!(!apply_verified_crop(&mut c,"original",60,30,30,false,false,Some(&bad)));assert_eq!(c,base);
   bad=v.clone();bad.crop=VerifiedCrop::Dynamic{points:vec![(0,0.4,0.5),(30,0.6,0.5)]};assert!(!apply_verified_crop(&mut c,"original",60,30,30,false,false,Some(&bad)));assert_eq!(c,base);
   c.scale=1.1;let before=c.clone();assert!(!apply_verified_crop(&mut c,"original",60,30,30,false,false,Some(&v)));assert_eq!(c,before);
+ }
+ #[test]fn saliency_panel_preserves_timing_and_rejects_conflicting_clip_state(){
+  let (mut base,_)=fixture();base.duration=2.;
+  let p=crate::saliency_fit::SaliencyProof{source_in_frames:60,frames:60,fps:30,source_aspect:1.4,panel_aspect:1.,focus_x:0.52,sample_count:9,min_soft_retention:0.99,min_low_retention:1.,min_raw_max:0.93,first_time:2.05,last_time:3.85,touches_vertical_edge:true};
+  let mut c=base.clone();assert!(apply_saliency_panel(&mut c,"original",60,60,30,&p));
+  assert_eq!(c.effects.foreground_panel,Some(crate::effects::ForegroundPanel::Square));assert_eq!(c.effects.crop_focus_x,Some(0.52));assert_eq!(c.effects.crop_focus_y,Some(0.5));
+  assert_eq!((c.start,c.source_in,c.duration,c.asset_id),(base.start,base.source_in,base.duration,base.asset_id.clone()));
+  assert_eq!(c.keyframes,base.keyframes);assert_eq!(c.effects.brightness,base.effects.brightness);assert_eq!(c.effects.layer,base.effects.layer);
+  let mut c=base.clone();assert!(!apply_saliency_panel(&mut c,"other",60,60,30,&p));assert_eq!(c,base);
+  assert!(!apply_saliency_panel(&mut c,"original",61,60,30,&p));assert_eq!(c,base);
+  assert!(!apply_saliency_panel(&mut c,"original",60,59,30,&p));assert_eq!(c,base);
+  let mut bad=p.clone();bad.min_soft_retention=0.97;assert!(!apply_saliency_panel(&mut c,"original",60,60,30,&bad));assert_eq!(c,base);
+  c.effects.crop_focus_x=Some(0.4);let prev=c.clone();assert!(!apply_saliency_panel(&mut c,"original",60,60,30,&p));assert_eq!(c,prev);
+  let mut nan=base.clone();nan.source_in=f64::NAN;assert!(!apply_saliency_panel(&mut nan,"original",60,60,30,&p));assert!(nan.source_in.is_nan());assert_eq!(nan.effects,base.effects);
  }
 }

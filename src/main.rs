@@ -27,6 +27,8 @@ mod semantic;
 mod skill_library;
 mod shot_quality;
 mod timelapse_window;
+mod saliency_fit;
+mod saliency_runtime;
 mod keyframes;
 mod mcp;
 mod model;
@@ -2946,6 +2948,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
     let mut video_intermediate=vec![None;visuals.len()];
     let mut video_force_contain=vec![false;visuals.len()];
     let mut video_closing_pair=vec![None;visuals.len()];
+    let mut video_saliency:Vec<Vec<Option<saliency_fit::SaliencyProof>>>=vec![vec![];visuals.len()];
     if video_montage{
         for (k,asset) in visuals.iter().enumerate(){
             job_event(a,"Cut","planning","Measuring bounded original footage windows locally; no inferred action claim").await;
@@ -2995,6 +2998,23 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                 footage::ScopedWindow::AnalysisUnavailable=>job_event(a,"QA","planning","Optional source window analysis unavailable; retained the validated original start").await,
             }}
             video_verified_fit[k]=analysed.framing;video_intermediate[k]=analysed.intermediate;video_force_contain[k]=analysed.force_contain;
+            // Explicit smart-fit, optional pinned local macro evidence; do
+            // not override a verified person/equipment path or text veto.
+            if smart&&!video_force_contain[k]&&!analysed.subject_selection_note{
+                if let Some(pair)=video_closing_pair[k].as_ref(){
+                    // Never supersede a selection-only equipment/person pair,
+                    // including an earlier paired OCR or semantic veto. Only
+                    // explicitly selected, measured time-lapse pairs qualify.
+                    if analysed.timelapse_pair{
+                        for seg in pair{
+                            let proof=if seg.framing.is_none()&&seg.intermediate.is_none(){footage::scoped_saliency_panel(&a.root,asset,seg.start,seg.frames,snapshot.fps,&g.brief,&a.cancel).await?}else{None};
+                            video_saliency[k].push(proof);
+                        }
+                    }
+                }else if video_verified_fit[k].is_none()&&video_intermediate[k].is_none(){
+                    video_saliency[k].push(footage::scoped_saliency_panel(&a.root,asset,video_source_in[k],spans[k].1,snapshot.fps,&g.brief,&a.cancel).await?);
+                }
+            }
         }
     }
     job_commit(
@@ -3068,7 +3088,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
         if let Some(pair)=video_closing_pair.get(k).and_then(Option::as_ref){
             let asset=visuals.get(k).ok_or("Missing final original video")?;
             let mut timeline=spans[k].0;
-            for seg in pair{
+            for (seg_idx,seg) in pair.iter().enumerate(){
                 let mut c=Clip::new("Media",timeline as f64/fps,seg.frames as f64/fps,"");
                 c.asset_id=asset.id.clone();c.style="media".into();c.color=s.creative.accent.clone();
                 c.source_in=seg.start as f64/fps;c.motion="none".into();c.effects=s.creative.effects.clone();
@@ -3076,7 +3096,12 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                 let can_frame=g.scoped_subject_fit&&local_fit_override.is_none()&&visual::permits_automatic_fit(&g.brief);
                 let fitted=can_frame&&seg.framing.as_ref().is_some_and(|(v,companion)|scoped_fit::apply_verified_crop(&mut c,&asset.id,seg.start,seg.frames,snapshot.fps,false,*companion,Some(v)));
                 let panel=!fitted&&can_frame&&seg.intermediate.as_ref().is_some_and(|p|scoped_fit::apply_intermediate_panel(&mut c,&asset.id,seg.start,seg.frames,snapshot.fps,p));
-                job_commit(a,"Assets",Command::Add{clip:c},&format!("Closing beat: original disjoint interval {:.2}s, {:.2}s; {}",seg.start as f64/fps,seg.frames as f64/fps,if fitted{"independently verified portrait crop"}else if panel{"independently verified intermediate foreground panel"}else{"full source retained"})).await?;
+                let saliency=video_saliency[k].get(seg_idx).and_then(Option::as_ref);
+                let salient=!fitted&&!panel&&can_frame&&saliency.is_some_and(|p|scoped_fit::apply_saliency_panel(&mut c,&asset.id,seg.start,seg.frames,snapshot.fps,p));
+                let note=if fitted{"independently verified portrait crop".into()}else if panel{"independently verified intermediate foreground panel".into()}else if salient{
+                    let p=saliency.unwrap();format!("sampled local saliency panel, {:.2}x foreground height, {} frames; {}identity and between-sample completeness unverified",p.height_gain(),p.sample_count,if p.touches_vertical_edge{"existing vertical source edge retained; "}else{""})
+                }else{"full source retained".into()};
+                job_commit(a,"Assets",Command::Add{clip:c},&format!("Closing beat: original disjoint interval {:.2}s, {:.2}s; {}",seg.start as f64/fps,seg.frames as f64/fps,note)).await?;
                 timeline+=seg.frames;
             }
             if timeline!=spans[k].0+spans[k].1{return Err("Closing interval frame budget mismatch".into());}
@@ -3144,6 +3169,8 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
             }else if video_intermediate[k].as_ref().is_some_and(|p|scoped_fit::apply_intermediate_panel(&mut c,&asset.id,video_source_in[k],spans[k].1,snapshot.fps,p)){
                 let p=video_intermediate[k].as_ref().unwrap();
                 fit_note=format!("; verified intermediate {:?} foreground, observed subject {:.2}x larger than contain, {} actual paired samples",c.effects.foreground_panel,p.on_screen_height/p.contain_height.max(1e-6),p.observed_pairs);
+            }else if video_saliency[k].first().and_then(Option::as_ref).is_some_and(|p|scoped_fit::apply_saliency_panel(&mut c,&asset.id,video_source_in[k],spans[k].1,snapshot.fps,p)){
+                let p=video_saliency[k][0].as_ref().unwrap();fit_note=format!("; sampled local saliency panel, {:.2}x foreground height, {} frames (identity and between-sample completeness unverified)",p.height_gain(),p.sample_count);
             }else{
                 fit_note.push_str("; smart framing kept the full foreground because a complete sampled crop was not verified");
             }
@@ -3328,11 +3355,17 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                         // contained macro beat uses only the center of a tall
                         // canvas. Preserve full picture, avoid covering an
                         // actual portrait crop, and abstain on ambiguous names.
-                        let contained=a.inner.lock().await.p.clips.iter().filter(|c|c.track=="Media").all(|c|c.effects.fit=="contain");
-                        if contained{
-                            let exact=visuals.iter().map(|v|v.source.as_ref().and_then(|s|timelapse_source_label(&s.title))).collect::<Option<Vec<_>>>();
-                            if let Some(exact)=exact{labels=exact.into_iter().enumerate().collect();}
-                        }
+                        let media=a.inner.lock().await.p.clips.iter().filter(|c|c.track=="Media").cloned().collect::<Vec<_>>();
+                        let contained=|k:usize|{
+                            let (begin,n)=spans[k];let lo=begin as f64/fps;let hi=(begin+n) as f64/fps;
+                            let mut overlap=media.iter().filter(|c|c.start<hi-1e-7&&c.start+c.duration>lo+1e-7);
+                            overlap.clone().next().is_some()&&overlap.all(|c|c.asset_id==visuals[k].id&&c.effects.fit=="contain")
+                        };
+                        labels=visuals.iter().enumerate().filter_map(|(k,v)|{
+                            if !contained(k){return None}
+                            Some((k,v.source.as_ref().and_then(|s|timelapse_source_label(&s.title))?))
+                        }).collect();
+                        if !labels.iter().any(|(k,_)|*k==0)&&contained(0){labels.insert(0,(0,plan.title.clone()));}
                     }
                     for (k,label) in labels{
                         let opener=((fps*if g.scoped_concise_edit{1.5}else{2.6}).round()as u32).min(spans[k].1).max(1);
