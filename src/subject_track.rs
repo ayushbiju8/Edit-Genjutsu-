@@ -397,6 +397,54 @@ pub fn verify_shot(o:&Observations,target:f64,source_in:f64,duration:f64,fps:u32
 /// A bounded intermediate foreground plate selected only from a complete
 /// sampled Person trajectory and positive observed equipment geometry.
 /// No assertion is made about an unseen companion or between-frame motion.
+/// Independent person-only foreground proof for explicitly shorter-quality
+/// reference edits. Equipment-specific crop proof remains unchanged.
+#[derive(Clone,Debug,PartialEq)]
+pub struct PersonPanelProof{pub source_in_frames:u32,pub frames:u32,pub fps:u32,pub source_aspect:f64,pub verified:VerifiedShot,pub dominant_samples:usize,pub on_screen_height:f64,pub contain_height:f64}
+/// Detect a clearly dominant sampled person trajectory rather than merely
+/// the largest instantaneous box. There is still no identity/action claim.
+pub fn dominant_person_track(o:&Observations,v:&VerifiedShot,source_in:f64,duration:f64,target:f64)->Option<usize>{
+    if o.primary!=Some(crate::detection::SubjectClass::Person)||!crate::scoped_fit::complete_track(v,false)||v.samples.iter().any(|s|s.companion.is_some())||v.samples.len()<6||!target.is_finite()||target<=0.{return None}
+    let frames=o.frames.iter().filter(|f|f.time>=source_in-1e-6&&f.time<source_in+duration).cloned().collect::<Vec<_>>();
+    if frames.len()!=v.total||v.samples.iter().zip(&frames).any(|(s,f)|(s.time-f.time).abs()>1e-6){return None}
+    let local=Observations{model:o.model.clone(),sample_count:frames.len()as u32,display_width:o.display_width,display_height:o.display_height,frames,primary:o.primary};
+    let median=|mut x:Vec<f64>|{x.sort_by(f64::total_cmp);x[x.len()/2]};
+    let height=median(v.samples.iter().map(|s|s.rect.h()).collect());
+    let conf=median(v.samples.iter().map(|s|s.confidence).collect());
+    if height<0.18||conf<0.65{return None}
+    // A persistent, comparably readable rival is an ambiguity veto even
+    // if our chosen track has a marginally higher detection score.
+    for t in associate_tracks(&local,target,true){
+        if t.samples.len()*5<v.total*4{continue}
+        let overlap=t.samples.iter().filter(|s|v.samples.iter().any(|a|(a.time-s.time).abs()<1e-6&&a.rect.iou(s.rect)>=0.60)).count();
+        if overlap*5>=t.samples.len()*4{continue}
+        let other_h=median(t.samples.iter().map(|s|s.rect.h()).collect());
+        let other_conf=median(t.samples.iter().map(|s|s.confidence).collect());
+        if other_h>=height*0.80&&other_conf+0.12>=conf{return None}
+    }
+    let dominant=v.samples.iter().zip(&local.frames).filter(|(s,f)|{
+        let other=f.boxes.iter().filter(|b|b.class_id==0&&b.score>=0.42&&b.rect().iou(s.rect)<0.60).map(|b|b.rect().h()).fold(0.,f64::max);
+        other<=s.rect.h()*0.88
+    }).count();
+    if dominant*5<v.total*4{return None}
+    let span=|xs:Vec<f64>|xs.iter().copied().fold(f64::NEG_INFINITY,f64::max)-xs.iter().copied().fold(f64::INFINITY,f64::min);
+    let movement=span(v.samples.iter().map(|s|s.rect.center().0).collect()).hypot(span(v.samples.iter().map(|s|s.rect.center().1).collect()));
+    let scale=span(v.samples.iter().map(|s|s.rect.h()).collect());
+    if movement<0.06&&scale<0.08{return None}
+    Some(dominant)
+}
+pub fn verify_person_panel(o:&Observations,source_in_frames:u32,frames:u32,fps:u32)->Option<PersonPanelProof>{
+    if fps==0||frames<fps*3/2||frames>fps*4||o.aspect()<1.10{return None}
+    let lo=source_in_frames as f64/fps as f64;let d=frames as f64/fps as f64;
+    let v=verify_shot(o,0.8,lo,d,fps,true)?;
+    if !crate::scoped_fit::complete_track(&v,false)||v.minimum+1e-9<0.95{return None}
+    let dominant=dominant_person_track(o,&v,lo,d,0.8)?;
+    let mut heights=v.samples.iter().map(|s|s.rect.h()).collect::<Vec<_>>();heights.sort_by(f64::total_cmp);
+    let contain=heights[heights.len()/2]*(9./16./o.aspect()).min(1.);
+    let on=v.median_height*(9./16./0.8);
+    if !contain.is_finite()||!on.is_finite()||on<0.18||on<contain*1.25||on-contain<0.025||v.closing_height*(9./16./0.8)<0.12{return None}
+    Some(PersonPanelProof{source_in_frames,frames,fps,source_aspect:o.aspect(),verified:v,dominant_samples:dominant,on_screen_height:on,contain_height:contain})
+}
 #[derive(Clone,Debug,PartialEq)]
 pub struct IntermediateCrop{pub aspect:f64,pub source_aspect:f64,pub source_in_frames:u32,pub frames:u32,pub fps:u32,pub verified:VerifiedShot,pub on_screen_height:f64,pub contain_height:f64,pub observed_pairs:usize}
 pub fn verify_intermediate(o:&Observations,source_in:f64,duration:f64,fps:u32)->Option<IntermediateCrop>{
@@ -538,6 +586,11 @@ pub fn crop_path(o:&Observations,target:f64,source_in:f64,duration:f64,fps:u32)-
           }
         }
         panels.sort_by(|a,b|b.1.cmp(&a.1).then(b.2.total_cmp(&a.2)));println!("candidate shorter 4:5 geometry {:?}",panels.iter().take(12).collect::<Vec<_>>());
+        let mut proven=vec![];
+        for (start,frames,_,_) in &panels{
+          if let Some(p)=verify_person_panel(&o,*start,*frames,30){proven.push((*start,*frames,p.dominant_samples,p.verified.total,p.on_screen_height,p.contain_height));}
+        }
+        println!("candidate shorter dominant person panels {:?}",proven.iter().take(12).collect::<Vec<_>>());
       }
     }
  }
@@ -554,6 +607,15 @@ pub fn crop_path(o:&Observations,target:f64,source_in:f64,duration:f64,fps:u32)-
     for(i,f)in o.frames.iter_mut().enumerate(){f.boxes[0].x1=0.43;f.boxes[0].x2=0.57;f.boxes[0].y1=0.20;f.boxes[0].y2=0.55;
         if paired.contains(&i){f.boxes.push(ObservationBox{class_id:1,label:"bicycle".into(),score:0.78,x1:0.5-width/2.,x2:0.5+width/2.,y1:0.43,y2:0.68});}
     }o
+ }
+ #[test]fn independent_person_panel_requires_dominance_and_complete_motion_track(){
+    let mut o=dense_fixture(&(0..10).map(|i|Some(0.38+i as f64*0.018)).collect::<Vec<_>>());
+    for f in &mut o.frames{f.boxes[0].y1=0.20;f.boxes[0].y2=0.60;}
+    let p=verify_person_panel(&o,0,60,30).unwrap();assert_eq!(p.dominant_samples,10);assert!(p.on_screen_height>p.contain_height*1.25);
+    let mut competitor=o.clone();for f in &mut competitor.frames{f.boxes.push(ObservationBox{class_id:0,label:"person".into(),score:0.82,x1:0.72,y1:0.20,x2:0.80,y2:0.60});}
+    assert!(verify_person_panel(&competitor,0,60,30).is_none());
+    let mut missing=o.clone();missing.frames[5].boxes.clear();assert!(verify_person_panel(&missing,0,60,30).is_none());
+    let mut static_o=o.clone();for f in &mut static_o.frames{f.boxes[0].x1=0.42;f.boxes[0].x2=0.50;}assert!(verify_person_panel(&static_o,0,60,30).is_none());
  }
  #[test]fn contained_positive_equipment_need_not_be_one_identified_track(){
     let mut o=panel_bike(0.25,&(0..10).collect::<Vec<_>>());

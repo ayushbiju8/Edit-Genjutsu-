@@ -48,6 +48,19 @@ pub fn apply_intermediate_panel(c:&mut Clip,asset_id:&str,source_in_frames:u32,l
     if next.effects.validate().is_err(){return false}
     *c=next;true
 }
+/// Person-only panel proof is distinct from the paired equipment gate
+/// above. Only quality-first Reference Edit constructs this proof.
+pub fn apply_verified_person_panel(c:&mut Clip,asset_id:&str,source_in_frames:u32,len:u32,fps:u32,p:&crate::subject_track::PersonPanelProof)->bool{
+    if p.source_in_frames!=source_in_frames||p.frames!=len||p.fps!=fps||!p.source_aspect.is_finite()||p.source_aspect<1.10
+        ||!complete_track(&p.verified,false)||p.verified.minimum+1e-9<0.95||p.dominant_samples>p.verified.total||p.dominant_samples*5<p.verified.total*4
+        ||p.verified.samples.iter().any(|s|s.companion.is_some())||!p.on_screen_height.is_finite()||!p.contain_height.is_finite()
+        ||p.on_screen_height<0.18||p.on_screen_height<p.contain_height*1.25||p.on_screen_height-p.contain_height<0.025{return false}
+    let mut next=c.clone();
+    if !apply_verified_crop(&mut next,asset_id,source_in_frames,len,fps,false,false,Some(&p.verified)){return false}
+    next.effects.foreground_panel=Some(crate::effects::ForegroundPanel::FourFive);next.effects.frame=false;
+    if next.effects.validate().is_err(){return false}
+    *c=next;true
+}
 #[cfg(test)]mod tests{
  use super::*;
  use crate::{detection::Box2,subject_track::FocalSample};

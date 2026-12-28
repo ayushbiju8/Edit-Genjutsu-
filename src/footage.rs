@@ -1312,7 +1312,7 @@ pub async fn analyze_with_style(root:&Path,asset:&Asset,fps:u32,requested_frames
 /// Counts compare against the unchanged native cadence result; these are
 /// measured proximity hints, not beat detection or a guarantee of musicality.
 #[derive(Clone,Debug,Default,PartialEq)]
-pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32,pub ending_trim_frames:u32,pub existing_cut_splits:usize,pub diversity_replaced:usize,pub subject_first_applied:bool,pub subject_before:f64,pub subject_after:f64,pub detector:Option<crate::detection::Observations>,pub detector_class:Option<crate::detection::SubjectClass>,pub detector_applied:bool,pub detector_before:f64,pub detector_after:f64,pub detector_dense:Option<crate::detection::Observations>,pub dense_opener_refined:bool,pub detector_error:Option<&'static str>,pub detector_dense_error:Option<&'static str>,pub source_cut_bands:usize,pub source_cut_safe:bool,pub source_cut_warning:bool,pub verified_framing:Vec<Option<crate::subject_track::VerifiedShot>>,pub dense_replaced:usize,pub dense_retry_samples:usize,pub companion_pair_samples:usize,pub payoff_checked:bool,pub payoff_improved:bool,pub payoff_readable:bool,pub payoff_visual_probes:usize,pub payoff_visual_margin:Option<f64>,pub payoff_visual_supported:bool,pub payoff_visual_competing:bool,pub middle_visual_probes:usize,pub middle_replaced:usize,pub dense_fallback_samples:usize,pub dense_fallback_used:bool,pub hook_checked:bool,pub hook_improved:bool,pub hook_old:Option<crate::subject_track::HookEvidence>,pub hook_new:Option<crate::subject_track::HookEvidence>,pub hook_retry_samples:usize,pub detector_context_only:bool}
+pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32,pub ending_trim_frames:u32,pub existing_cut_splits:usize,pub quality_trim_frames:u32,pub person_panels:Vec<Option<crate::subject_track::PersonPanelProof>>,pub diversity_replaced:usize,pub subject_first_applied:bool,pub subject_before:f64,pub subject_after:f64,pub detector:Option<crate::detection::Observations>,pub detector_class:Option<crate::detection::SubjectClass>,pub detector_applied:bool,pub detector_before:f64,pub detector_after:f64,pub detector_dense:Option<crate::detection::Observations>,pub dense_opener_refined:bool,pub detector_error:Option<&'static str>,pub detector_dense_error:Option<&'static str>,pub source_cut_bands:usize,pub source_cut_safe:bool,pub source_cut_warning:bool,pub verified_framing:Vec<Option<crate::subject_track::VerifiedShot>>,pub dense_replaced:usize,pub dense_retry_samples:usize,pub companion_pair_samples:usize,pub payoff_checked:bool,pub payoff_improved:bool,pub payoff_readable:bool,pub payoff_visual_probes:usize,pub payoff_visual_margin:Option<f64>,pub payoff_visual_supported:bool,pub payoff_visual_competing:bool,pub middle_visual_probes:usize,pub middle_replaced:usize,pub dense_fallback_samples:usize,pub dense_fallback_used:bool,pub hook_checked:bool,pub hook_improved:bool,pub hook_old:Option<crate::subject_track::HookEvidence>,pub hook_new:Option<crate::subject_track::HookEvidence>,pub hook_retry_samples:usize,pub detector_context_only:bool}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct CadenceFidelityReport{
     pub preferred_shots:usize,pub canonical_shots:usize,pub selected_shots:usize,
@@ -1489,7 +1489,7 @@ fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
     };
     if baseline.len()<2{return (baseline,RhythmReport::default());}
     let before=rhythm_matches(&baseline,bonuses);
-    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0,ending_trim_frames:0,existing_cut_splits:0,diversity_replaced:0,subject_first_applied:false,subject_before:0.,subject_after:0.,detector:None,detector_class:None,detector_applied:false,detector_before:0.,detector_after:0.,detector_dense:None,dense_opener_refined:false,detector_error:None,detector_dense_error:None,source_cut_bands:0,source_cut_safe:false,source_cut_warning:false,verified_framing:vec![],dense_replaced:0,dense_retry_samples:0,companion_pair_samples:0,payoff_checked:false,payoff_improved:false,payoff_readable:false,payoff_visual_probes:0,payoff_visual_margin:None,payoff_visual_supported:false,payoff_visual_competing:false,middle_visual_probes:0,middle_replaced:0,dense_fallback_samples:0,dense_fallback_used:false,hook_checked:false,hook_improved:false,hook_old:None,hook_new:None,hook_retry_samples:0,detector_context_only:false};
+    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0,ending_trim_frames:0,existing_cut_splits:0,quality_trim_frames:0,person_panels:vec![],diversity_replaced:0,subject_first_applied:false,subject_before:0.,subject_after:0.,detector:None,detector_class:None,detector_applied:false,detector_before:0.,detector_after:0.,detector_dense:None,dense_opener_refined:false,detector_error:None,detector_dense_error:None,source_cut_bands:0,source_cut_safe:false,source_cut_warning:false,verified_framing:vec![],dense_replaced:0,dense_retry_samples:0,companion_pair_samples:0,payoff_checked:false,payoff_improved:false,payoff_readable:false,payoff_visual_probes:0,payoff_visual_margin:None,payoff_visual_supported:false,payoff_visual_competing:false,middle_visual_probes:0,middle_replaced:0,dense_fallback_samples:0,dense_fallback_used:false,hook_checked:false,hook_improved:false,hook_old:None,hook_new:None,hook_retry_samples:0,detector_context_only:false};
     // The canonical cadence may merge touching nominal windows. Searching
     // those nominal lengths could unmerge them, only to fail the real-shot
     // guard. Reoptimize the real canonical lengths, with no touching starts,
@@ -1521,6 +1521,42 @@ fn subject_first_requested(brief:&str)->bool{
     let b=brief.to_ascii_lowercase();
     ["subject first","subject-first","prioritize subject","prioritize the subject","prioritize athlete","prioritize the athlete","athlete first","athlete-first","prioritize the player","story first","story-first","prioritize story","action first","action-first"].iter().any(|p|b.contains(p))
         && !["no cuts","uncut","keep entire","full footage"].iter().any(|p|b.contains(p))
+}
+fn quality_duration_requested(brief:&str)->bool{
+    let normalized=format!(" {} ",brief.to_ascii_lowercase().split(|c:char|!c.is_alphanumeric()).filter(|s|!s.is_empty()).collect::<Vec<_>>().join(" "));
+    let has=|x:&str|normalized.contains(&format!(" {x} "));
+    ["quality over duration","allow shorter","allow a shorter edit"].iter().any(|x|has(x))
+        &&has("hard cuts")&&!crate::shortform::sound_enabled(brief)&&subject_first_requested(brief)
+        &&!["no shortening","no shorter","do not shorten","don t shorten","do not allow shorter","don t allow shorter","never shorten","exact duration","exact requested duration","keep duration","keep exact duration","keep the duration","keep original duration","keep entire","full footage","uncut","no cuts","no hard cuts","avoid hard cuts","without hard cuts","cross dissolve","dissolves","soft transitions"].iter().any(|x|has(x))
+}
+#[derive(Clone)]
+enum QualityCore{Portrait(crate::subject_track::VerifiedShot),Panel(crate::subject_track::PersonPanelProof)}
+impl QualityCore{fn verified(&self)->&crate::subject_track::VerifiedShot{match self{Self::Portrait(v)=>v,Self::Panel(p)=>&p.verified}}}
+fn quality_final_candidates(o:&crate::detection::Observations,old:&Shot,source:u32,fps:u32,values:&[f64],quality:&[f64],protected:&[(u32,u32,f64)],earlier:u32,target:u32)->Vec<(Shot,QualityCore,f64)>{
+    if fps==0||old.frames<fps*3/2||earlier+old.frames!=target||o.primary!=Some(crate::detection::SubjectClass::Person){return vec![]}
+    let min=fps*3/2;let max=(fps*3).min(old.frames);let step=(fps/5).max(1);let end=old.source_in_frames+old.frames;
+    let mut out=Vec::new();
+    for n in (min..=max).step_by(step as usize).chain(std::iter::once(max)){
+        if earlier+n<(fps*15/2).max(target.div_ceil(2))||earlier+n+fps/2>target{continue}
+        for start in (old.source_in_frames..=end-n).step_by(step as usize).chain(std::iter::once(end-n)){
+            if protected.iter().any(|&(a,b,_)|b>old.source_in_frames&&(a<start||b>start+n)){continue}
+            let q=window_score(quality,source,start,n);if q<0.40{continue}
+            let lo=start as f64/fps as f64;let d=n as f64/fps as f64;
+            let portrait=crate::subject_track::verify_shot(o,9./16.,lo,d,fps,true)
+                .filter(|v|crate::scoped_fit::complete_track(v,false)&&v.median_height>=0.18&&v.closing_height>=0.12
+                    &&crate::subject_track::dominant_person_track(o,v,lo,d,9./16.).is_some()).map(QualityCore::Portrait);
+            let core=portrait.or_else(||crate::subject_track::verify_person_panel(o,start,n,fps).map(QualityCore::Panel));
+            if let Some(core)=core{
+                let height=match &core{QualityCore::Portrait(v)=>v.median_height,QualityCore::Panel(p)=>p.on_screen_height};
+                let p=if matches!(&core,QualityCore::Panel(_)){0.035}else{0.};
+                let score=0.45*n as f64/(fps*3)as f64+0.35*height.min(1.)+0.20*window_score(values,source,start,n)-p;
+                out.push((Shot{source_in_frames:start,frames:n,score:window_score(values,source,start,n)},core,score));
+            }
+        }
+    }
+    out.sort_by(|a,b|b.2.total_cmp(&a.2).then(a.0.source_in_frames.cmp(&b.0.source_in_frames)));
+    out.dedup_by(|a,b|a.0.source_in_frames==b.0.source_in_frames&&a.0.frames==b.0.frames);
+    out.truncate(3);out
 }
 fn average_cue(shots:&[Shot],cue:&[f64],source:u32,target:u32)->f64{
     shots.iter().map(|s|window_score(cue,source,s.source_in_frames,s.frames)*s.frames as f64).sum::<f64>()/target.max(1)as f64
@@ -2031,7 +2067,7 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
     }
     let source_frames=(duration*fps as f64+1e-6).floor() as u32;
     if source_frames==0{return Err("Original video is shorter than one project frame".into());}
-    let target=requested_frames.min(source_frames);
+    let mut target=requested_frames.min(source_frames);
     let has_audio=info["streams"].as_array().is_some_and(|s|s.iter().any(|v|v["codec_type"]=="audio"));
     let pixels=video_samples(&path,duration,cancel).await?;
     let audio=if has_audio{
@@ -2440,12 +2476,73 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
             }
         }
     }
+    // Quality over duration is a separate explicit silent hard-cut
+    // option. Preserve every earlier verified core, and shorten only the
+    // final unverified source interval if an independently dominant person
+    // aperture can replace it. The default exact-duration path never trims.
+    if !has_audio&&smart_fit&&target==requested_frames&&cadence.is_some_and(|c|c.hook_priority)&&brief.is_some_and(quality_duration_requested)
+        &&rhythm_report.existing_cut_splits>0&&shots.len()>=2&&rhythm_report.verified_framing.len()==shots.len()
+        &&rhythm_report.verified_framing.last().is_some_and(|v|v.is_none())
+        &&rhythm_report.verified_framing[..shots.len()-1].iter().all(|v|v.as_ref().is_some_and(|v|crate::scoped_fit::complete_track(v,false)))
+        &&rhythm_report.detector_class==Some(crate::detection::SubjectClass::Person)
+        &&brief.and_then(crate::detection::companion_for_brief).is_none()&&detector_aspect.is_some_and(|a|(a-9./16.).abs()<1e-8){
+        if let Some(obs)=rhythm_report.detector_dense.as_ref(){
+            let last=shots.len()-1;let earlier=shots[..last].iter().map(|s|s.frames).sum::<u32>();
+            for (candidate,core,_) in quality_final_candidates(obs,&shots[last],source_frames,fps,&values,&quality,&protected,earlier,target){
+                let lo=candidate.source_in_frames as f64/fps as f64;let d=candidate.frames as f64/fps as f64;
+                let aperture=if matches!(&core,QualityCore::Panel(_)){0.8}else{9./16.};
+                if scoped_text_veto(&path,&info,display_aspect,aperture,lo,d,fps,core.verified(),cancel).await?==Some(true){continue}
+                // Validate exact neutral clip mutation before accepting any
+                // change of requested frame budget. Actual compose rechecks.
+                let mut probe=crate::model::Clip::new("Media",earlier as f64/fps as f64,d,"");
+                probe.asset_id=asset.id.clone();probe.source_in=lo;probe.motion="none".into();probe.effects.fit="contain".into();probe.effects.ambient=true;
+                let accepted=match &core{
+                    QualityCore::Portrait(v)=>crate::scoped_fit::apply_verified_crop(&mut probe,&asset.id,candidate.source_in_frames,candidate.frames,fps,false,false,Some(v)),
+                    QualityCore::Panel(p)=>crate::scoped_fit::apply_verified_person_panel(&mut probe,&asset.id,candidate.source_in_frames,candidate.frames,fps,p),
+                };
+                if !accepted{continue}
+                let next=earlier+candidate.frames;let trimmed=target-next;
+                shots[last]=candidate;rhythm_report.person_panels=vec![None;shots.len()];
+                match core{QualityCore::Portrait(v)=>rhythm_report.verified_framing[last]=Some(v),QualityCore::Panel(p)=>rhythm_report.person_panels[last]=Some(p)}
+                rhythm_report.quality_trim_frames=trimmed;target=next;break;
+            }
+        }
+    }
     stopped(cancel)?;
     Ok((FootagePlan{shots,source_frames,sample_count:values.len(),has_audio,duration_frames:target,display_aspect,landscape:display_aspect>1.},report,rhythm_report))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quality_duration_choice_is_explicit_silent_and_hard_cut_only(){
+        assert!(quality_duration_requested("Subject first, quality over duration, allow shorter, hard cuts, no sound"));
+        assert!(quality_duration_requested("Prioritize the athlete; allow a shorter edit, hard cuts, silence no audio"));
+        assert!(!quality_duration_requested("Subject first, hard cuts, no sound"));
+        assert!(!quality_duration_requested("Quality over duration, subject first, hard cuts"));
+        assert!(!quality_duration_requested("Subject first, quality over duration, hard cuts, no sound, exact duration"));
+        assert!(!quality_duration_requested("Subject first, allow shorter, hard cuts, no sound, keep the duration"));
+        assert!(!quality_duration_requested("Subject first, allow shorter, hard cuts, no sound, soft transitions"));
+        assert!(!quality_duration_requested("Subject first, do not allow shorter, hard cuts, no sound"));
+        assert!(!quality_duration_requested("Subject first, allow shorter, no hard cuts, no sound"));
+    }
+    #[test]
+    #[ignore="requires local actual YOLOX observations from independently licensed sports source"]
+    fn quality_candidate_keeps_verified_earlier_core_and_only_selects_inside_final(){
+        let raw=std::env::var("EG_SPORT_OBSERVATIONS").expect("authorized local observed JSON");
+        let mut obs:crate::detection::Observations=serde_json::from_slice(&std::fs::read(raw).unwrap()).unwrap();
+        assert_eq!(obs.model,"opencv-yolox-s-2022nov-fp32-v1");obs.primary=Some(crate::detection::SubjectClass::Person);
+        let old=Shot{source_in_frames:189,frames:261,score:0.5};
+        let vals=vec![0.8;39];let q=vec![0.8;39];let options=quality_final_candidates(&obs,&old,577,30,&vals,&q,&[],189,450);
+        assert!(!options.is_empty());
+        for (candidate,core,_) in &options{
+            assert!(candidate.source_in_frames>=189&&candidate.source_in_frames+candidate.frames<=450&&candidate.frames>=45);
+            assert!(189+candidate.frames>=225&&189+candidate.frames<450);
+            assert!(crate::scoped_fit::complete_track(core.verified(),false));
+            println!("actual quality candidate {}+{}; panel {}",candidate.source_in_frames,candidate.frames,matches!(core,QualityCore::Panel(_)));
+        }
+        assert!(quality_final_candidates(&obs,&old,577,30,&vals,&q,&[(189,450,0.9)],189,450).is_empty());
+    }
     #[test]
     fn source_boundary_split_preserves_every_index_and_requires_substantial_cores(){
         let s=vec![Shot{source_in_frames:3,frames:60,score:0.5},Shot{source_in_frames:90,frames:60,score:0.5}];
