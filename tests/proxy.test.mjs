@@ -131,3 +131,50 @@ test('cancellation interrupts an active strict seek before any recovery',async()
   assert.ok(performance.now()-start<600,'pending decode cancellation should not wait for its deadline');
  }finally{clearTimeout(timer)}
 });
+
+class LoadFixture extends EventTarget{
+ constructor(mode='load'){super();this.mode=mode;this.naturalWidth=1920;this.naturalHeight=1012;this._src='';this.currentSrc='';this.complete=false;this.removed=0;this.listeners=new Set()}
+ addEventListener(name,f,opt){this.listeners.add(name);super.addEventListener(name,f,opt)}
+ removeEventListener(name,f,opt){this.listeners.delete(name);super.removeEventListener(name,f,opt)}
+ set src(value){
+  this._src=value;if(!value)return;
+  this.currentSrc=this.mode==='wrongSrc'?'blob:stale':value;
+  if(this.mode==='reject'){this.dispatchEvent(new Event('error'));return}
+  if(this.mode==='timeout')return;
+  this.complete=true;if(this.mode==='completeOnly')return;
+  if(this.mode==='wrong')this.naturalWidth=1919;
+  if(this.mode==='broken')this.complete=false;
+  this.dispatchEvent(new Event('load'));
+ }
+ get src(){return this._src}
+ decode(){throw Error('A second decoder must never be used')}
+ removeAttribute(k){assert.equal(k,'src');this.removed++;this._src='';this.currentSrc=''}
+}
+test('verified native HTMLImage has positive load and retains URL through draw',async()=>{
+ const {decodeNativeOriginalImage,releaseNativeOriginalImage}=await import('../web/proxy.mjs');
+ const blob=new Blob([new Uint8Array(40)],{type:'image/png'}),controller=new AbortController();
+ let created=0,revoked=0;const image=new LoadFixture();
+ const urls={createObjectURL(v){assert.equal(v,blob);created++;return 'blob:one'},revokeObjectURL(u){assert.equal(u,'blob:one');revoked++}};
+ const loaded=await decodeNativeOriginalImage(blob,1920,1012,controller.signal,{makeImage:()=>image,urls});
+ assert.equal(loaded,image);assert.ok(loaded.nativeOriginalVideo);assert.equal(loaded.src,'blob:one');assert.equal(revoked,0);assert.equal(loaded.listeners.size,0);
+ try{assert.equal(loaded.src,'blob:one');throw Error('synthetic draw error')}catch(e){assert.equal(e.message,'synthetic draw error')}finally{releaseNativeOriginalImage(loaded)}
+ releaseNativeOriginalImage(loaded);releaseNativeOriginalImage({});assert.equal(created,1);assert.equal(revoked,1);assert.equal(image.removed,1);assert.equal(loaded.src,'');
+});
+test('native HTMLImage load rejects missing positive event, error, wrong identity, dimensions and abort',async()=>{
+ const {decodeNativeOriginalImage,releaseNativeOriginalImage}=await import('../web/proxy.mjs');
+ const blob=new Blob([new Uint8Array(40)],{type:'image/png'});
+ for(const mode of ['abort','timeout','completeOnly','reject','wrong','wrongSrc','broken']){
+  const ac=new AbortController();let made=0,revoked=0;
+  const image=new LoadFixture(mode==='abort'?'timeout':mode);
+  const urls={createObjectURL(){made++;return 'blob:one'},revokeObjectURL(){revoked++}};
+  const call=decodeNativeOriginalImage(blob,1920,1012,ac.signal,{makeImage:()=>image,urls,deadlineMs:mode==='timeout'||mode==='completeOnly'?8:1000});
+  if(mode==='abort')ac.abort();
+  const expected=mode==='abort'?/aborted/:mode==='timeout'||mode==='completeOnly'?/timed out/:mode==='reject'?/load failed/:mode==='wrong'?/dimensions mismatch/:/identity mismatch/;
+  await assert.rejects(call,expected);
+  // Late completion cannot resurrect a released lease or resolve a timed-out request.
+  image.dispatchEvent(new Event('load'));await Promise.resolve();releaseNativeOriginalImage(image);
+  assert.equal(image.src,'');assert.equal(made,1);assert.equal(image.removed,1);assert.equal(revoked,1);assert.equal(image.listeners.size,0);assert.equal(image.nativeOriginalVideo,undefined);
+ }
+ const ac=new AbortController();ac.abort();
+ await assert.rejects(decodeNativeOriginalImage(blob,1920,1012,ac.signal,{makeImage(){throw Error('must not create')},urls:{}}),/aborted/);
+});

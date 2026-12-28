@@ -355,7 +355,8 @@ fn split_pngs(data:Vec<u8>,count:usize,info:&NativeInfo)->Result<Vec<Bytes>,Stri
             let len=u32_at(&b,pos).ok_or("Truncated native PNG")? as usize;
             let kind=b.get(pos+4..pos+8).ok_or("Truncated native PNG chunk")?;
             let end=pos.checked_add(12).and_then(|p|p.checked_add(len)).filter(|e|*e<=b.len()&&*e-start<=MAX_FRAME_BYTES).ok_or("Native PNG exceeds frame bounds")?;
-            if kind==b"IDAT"{idat=true}
+            if u32_at(&b,end-4)!=Some(crc32fast::hash(&b[pos+4..end-4])){return Err("Native PNG chunk CRC mismatch".into())}
+            if kind==b"IDAT"&&len>0{idat=true}
             if kind==b"IEND"{if len!=0||!idat{return Err("Invalid native PNG end".into())}pos=end;break}
             pos=end;
         }
@@ -642,6 +643,21 @@ mod tests{
     use super::*;
     use crate::model::{Asset,Clip,Project};
     fn info()->NativeInfo{NativeInfo{width:320,height:180,duration:1.}}
+    #[test]
+    fn native_png_rejects_crc_and_incomplete_frames(){
+        let mut b=b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk=|kind:&[u8;4],data:&[u8]|{
+            b.extend_from_slice(&(data.len()as u32).to_be_bytes());let at=b.len();b.extend_from_slice(kind);b.extend_from_slice(data);
+            let crc=crc32fast::hash(&b[at..]);b.extend_from_slice(&crc.to_be_bytes());
+        };
+        let mut ihdr=Vec::new();ihdr.extend_from_slice(&1u32.to_be_bytes());ihdr.extend_from_slice(&1u32.to_be_bytes());ihdr.extend_from_slice(&[8,2,0,0,0]);
+        chunk(b"IHDR",&ihdr);chunk(b"IDAT",&[0x78,0x9c,0x63,0x10,0x32,0x09,0x03,0x00,0x00,0xF8,0x00,0x9D]);chunk(b"IEND",&[]);
+        let info=NativeInfo{width:1,height:1,duration:1.};
+        assert!(split_pngs(b.clone(),1,&info).is_ok());
+        let mut corrupt=b.clone();corrupt[45]^=1;assert!(split_pngs(corrupt,1,&info).is_err());
+        let mut truncated=b.clone();truncated.pop();assert!(split_pngs(truncated,1,&info).is_err());
+        let mut extra=b.clone();extra.push(0);assert!(split_pngs(extra,1,&info).is_err());
+    }
     fn log_at(pts:i64,n:usize)->String{
         format!("[Parsed_showinfo_1 @ 0xabc] n: {n} pts: {pts} pts_time:0.04 duration:40 duration_time:0.04 fmt:yuv420p cl:unspecified sar:1/1 s:320x180 i:P iskey:0 type:P checksum:1234\n")
     }

@@ -34,6 +34,18 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual(m.parse_ranges('[[0,2],[4,5]]',10),[(0.,2.),(4.,5.)])
         for bad in ['[]','[[0,2],[1,3]]','[[0,true]]','[[0,11]]','[[0,0]]','[[0,NaN]]']:
             with self.assertRaises(ValueError):m.parse_ranges(bad,10)
+    def test_foreground_exact_regions(self):
+        import json
+        r=[[1+i*.2,.4,.4,.5,.6] for i in range(5)]
+        self.assertEqual(len(m.parse_foreground_regions(json.dumps(r),10)),5)
+        for bad in [r[:4],r*4,[*r[:4],[1.8,.5,.4,.4,.6]],[*r[:4],[1.8,.4,.4,True,.6]],[*r[:4],[1.8,.4,.4,float("nan"),.6]],[r[0],r[0],*r[2:]]]:
+            with self.assertRaises(ValueError):m.parse_foreground_regions(json.dumps(bad),10)
+        log=b"[Parsed_showinfo_1 @ x] config in time_base: 1/1000, frame_rate: 30/1\n"
+        for i,row in enumerate(r):
+            log+=f"[Parsed_showinfo_1 @ x] n: {i} pts: {round(row[0]*1000)} pts_time:{row[0]}".encode()+b"\n"
+        self.assertEqual(m.parse_exact_times(log,10,[row[0] for row in r]),[1,1.2,1.4,1.6,1.8])
+        for bad_log in [log.replace(b"pts: 1200",b"pts: 1100"),log.replace(b"pts_time:1.2",b"pts_time:1.3"),log+b"[Parsed_showinfo_1 @ x] n: 6 pts: 2000 pts_time:2\n"]:
+            with self.assertRaises(ValueError):m.parse_exact_times(bad_log,10,[row[0] for row in r])
     def test_file_guards(self):
         with tempfile.TemporaryDirectory() as td:
             f=pathlib.Path(td)/'bad.onnx';f.write_bytes(b'bad')

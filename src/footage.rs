@@ -2474,6 +2474,86 @@ fn portrait_middle_pool(shots:&[Shot],weak:&[(usize,f64)],coarse:&crate::detecti
  out
 }
 
+// Explicit native pacing choice: keep a positively established weak wide
+// ending as a shorter full-source context, and spend the exact transferred
+// duration on one independently verified NEW original interval. No new
+// crop or duplicate of the final source, and no previous proof is rebound.
+#[derive(Clone,Debug,PartialEq)]
+struct PortraitClosingPace{before:usize,shot:Shot,trim:u32}
+fn portrait_closing_pace_requested(brief:&str)->bool{
+ let b=brief.to_lowercase().replace(['’','‘'],"'");
+ // Normalize phrasing only for this opt-in gate; contradictory directions
+ // must abstain, even if the positive phrase appears later.
+ let normalized=format!(" {} ",b.split(|c:char|!c.is_alphanumeric()).filter(|s|!s.is_empty()).collect::<Vec<_>>().join(" "));
+ let phrase=|p:&str|normalized.contains(&format!(" {p} "));
+ portrait_subject_allowed(&b)&&subject_first_requested(&b)&&portrait_preserve_ending(&b)&&crate::reference_hard_cut_requested(&b)
+ &&["keep the final context","keep final context"].iter().any(|p|phrase(p))
+ &&crate::detection::class_for_brief(brief)==Some(crate::detection::SubjectClass::Person)&&crate::detection::companion_for_brief(brief).is_none()
+ &&!["keep final duration","keep the final duration","keep ending duration","keep the ending duration","hold the ending","hold final","long ending","long final shot","no shortening","do not shorten","don't shorten","keep the full ending","keep full ending","no additional cuts","no more cuts","do not add cuts","don't add cuts","no extra cuts","no hard cuts","no hard cutting","avoid hard cuts","without hard cuts","soft transitions","cross dissolves","only wide","just wide","wide shot only","keep the final context intact","keep final context intact","preserve final length","preserve the final length","preserve ending length","preserve the ending length","hold final shot","hold the final shot"].iter().any(|p|b.contains(p))
+ &&!["do not keep final context","do not keep the final context","don t keep final context","don t keep the final context","no need to keep final context","no need to keep the final context","keep final context exactly","keep the final context exactly","keep original ending","keep the original ending","preserve original ending","preserve the original ending","keep final shot","keep the final shot","keep last shot","keep the last shot","keep last shot unchanged","final shot unchanged","ending unchanged","preserve last shot","preserve the last shot","do not change final shot","do not change the final shot","don t change final shot","don t change the final shot","do not change the ending","don t change the ending","never shorten","no extra scene changes","no scene changes","single shot","continuous shot","no cut","not hard cuts","do not use hard cuts","don t use hard cuts","without hard cutting","avoid hard cutting","not subject first","no subject first","do not add a cut","don t add a cut"].iter().any(|p|phrase(p))
+}
+fn portrait_ending_weak(s:&Shot,fps:u32,o:&crate::detection::Observations,class:crate::detection::SubjectClass)->bool{
+ if o.primary!=Some(class)||fps==0||!o.aspect().is_finite(){return false}
+ let lo=s.source_in_frames as f64/fps as f64;let d=s.frames as f64/fps as f64;
+ // Coherent actual dense subject track, not missing detection, establishes
+ // that the full-width contained landscape makes the subject very small.
+ if !crate::subject_track::verify_shot(o,o.aspect(),lo,d,fps,false).is_some_and(|v|crate::scoped_fit::complete_track(&v,false)){return false}
+ portrait_old_contained_height(o,s,fps,class).is_some_and(|h|h.is_finite()&&h<=0.075&&h>0.)
+}
+fn closing_reserved_clear(reserved:&[(u32,u32)],start:u32,len:u32,source:u32)->bool{
+ let Some(end)=start.checked_add(len)else{return false};
+ end<=source&&reserved.iter().all(|&(a,b)|a<b&&b<=source&&(end<=a||start>=b))
+}
+fn portrait_closing_pace_plan(original:&[Shot],p:&PortraitClosingPace,signal:&PortraitRetrySignal,source:u32,target:u32,fps:u32,cuts:&[(u32,u32)],reserved:&[(u32,u32)])->Option<Vec<Shot>>{
+ if !(3..=11).contains(&original.len())||!matches!(fps,24|25|30)||source==0||p.before==0||p.before>=original.len()-1||p.trim!=p.shot.frames||p.trim<(fps*12).div_ceil(10)||p.trim>fps*14/10
+  ||signal.raw.is_empty()||signal.quality.len()!=signal.raw.len()||signal.motion.len()+1!=signal.raw.len()||signal.cells.len()!=signal.raw.len()
+  ||signal.raw.iter().chain(&signal.quality).any(|x|!x.is_finite()||!(0.0..=1.).contains(x))
+  ||signal.cells.iter().flatten().any(|x|!x.is_finite()||!(0.0..=1.000001).contains(x))
+  ||cuts.iter().any(|&(a,b)|a>=b||b>source)||signal.protected.iter().any(|&(a,b,c)|a>=b||b>source||!c.is_finite()||!(0.0..=1.).contains(&c))
+  ||original.iter().any(|s|s.frames==0||!s.score.is_finite()||s.source_in_frames.checked_add(s.frames).is_none_or(|end|end>source))
+  ||original.windows(2).any(|w|w[0].source_in_frames+w[0].frames>w[1].source_in_frames)
+  ||original.iter().map(|s|s.frames as u64).sum::<u64>()!=target as u64{return None}
+ let old=original.last()?;let tail_len=old.frames.checked_sub(p.trim)?;if tail_len<(fps*12).div_ceil(10)||!source_window_clear(cuts,old.source_in_frames,old.frames){return None}
+ let tail_start=old.source_in_frames.checked_add(p.trim)?;let gap=(fps/2).max(1);let prev=&original[p.before-1];let next=&original[p.before];let start=p.shot.source_in_frames;let end=start.checked_add(p.trim)?;
+ if start<prev.source_in_frames.checked_add(prev.frames)?.checked_add(gap)?||end.checked_add(gap)?>next.source_in_frames||end>old.source_in_frames||!source_window_clear(cuts,start,p.trim)||!source_window_clear(cuts,tail_start,tail_len)
+  ||!closing_reserved_clear(reserved,start,p.trim,source){return None}
+ if signal.protected.iter().any(|&(lo,hi,c)|c>=0.60&&lo<tail_start&&hi>old.source_in_frames){return None}
+ let q=|a,n|window_score(&signal.quality,source,a,n);let raw=|a,n|window_score(&signal.raw,source,a,n);
+ if q(start,p.trim)<0.40||q(start,p.trim)+0.025<q(old.source_in_frames,p.trim)||raw(start,p.trim)<0.22||raw(start,p.trim)+0.04<raw(old.source_in_frames,p.trim)||q(tail_start,tail_len)+0.025<q(old.source_in_frames,old.frames){return None}
+ let d=appearance(&signal.cells,source,&p.shot,fps);let l=appearance(&signal.cells,source,prev,fps);let r=appearance(&signal.cells,source,next,fps);
+ let cut_between=|a:u32,b:u32|cuts.iter().any(|&(lo,hi)|lo<b&&hi>a);
+ if luma_distance(&d.mean,&l.mean)<0.035||luma_distance(&d.mean,&r.mean)<0.035
+  ||(!cut_between(prev.source_in_frames+prev.frames,start)&&luma_distance(&l.exit,&d.entry)<0.035)
+  ||(!cut_between(end,next.source_in_frames)&&luma_distance(&d.exit,&r.entry)<0.035){return None}
+ let mut trial=original.to_vec();let k=trial.len()-1;trial[k]=Shot{source_in_frames:tail_start,frames:tail_len,score:raw(tail_start,tail_len)};trial.insert(p.before,Shot{source_in_frames:start,frames:p.trim,score:raw(start,p.trim)});
+ if trial.iter().map(|s|s.frames as u64).sum::<u64>()!=target as u64||trial.windows(2).any(|w|w[0].source_in_frames+w[0].frames>w[1].source_in_frames)||trial.last()?.source_in_frames+trial.last()?.frames!=old.source_in_frames+old.frames||trial.iter().any(|s|s.source_in_frames+s.frames>source){return None}
+ // Normalized repetition avoids rejecting a new real cut merely because
+ // the edit contains another interval; each new boundary must still pass.
+ let penalty=|shots:&[Shot]|{let desc=shots.iter().map(|s|appearance(&signal.cells,source,s,fps)).collect::<Vec<_>>();let n=desc.len()as f64;let max=2.8*(n-1.)+0.4*(n*(n-1.)/2.-(n-1.));repeated_appearance(&desc)/max.max(1.)};
+ if penalty(&trial)>penalty(original)+0.025{return None}
+ let normalized=|s:&Shot|Shot{score:raw(s.source_in_frames,s.frames),..s.clone()};let base=original.iter().map(normalized).collect::<Vec<_>>();let check=trial.iter().map(normalized).collect::<Vec<_>>();
+ if quality_rejection_with_tolerance(&base,&check,&signal.quality,&signal.motion,&signal.protected,source,target,0.02).is_some(){return None}Some(trial)
+}
+fn portrait_closing_pace_pool(original:&[Shot],coarse:&crate::detection::Observations,ending:&crate::detection::Observations,signal:&PortraitRetrySignal,source:u32,target:u32,fps:u32,cuts:&[(u32,u32)],reserved:&[(u32,u32)])->Vec<PortraitClosingPace>{
+ let Some(last)=original.last()else{return vec![]};if !(3..=11).contains(&original.len())||!matches!(fps,24|25|30)||coarse.primary!=Some(crate::detection::SubjectClass::Person)||!portrait_ending_weak(last,fps,ending,crate::detection::SubjectClass::Person){return vec![]}
+ let min=(fps*12).div_ceil(10);let cap=(fps*14/10).min(last.frames.saturating_sub(min));if cap<min{return vec![]}
+ let focus=crate::subject_track::focal_samples(coarse,9./16.);if focus.len()!=coarse.frames.len(){return vec![]}let gap=(fps/2).max(1);let mut ranked=Vec::new();let mut lengths=vec![cap,min];lengths.dedup();
+ for len in lengths{for i in 1..original.len()-1{let Some(lo)=original[i-1].source_in_frames.checked_add(original[i-1].frames).and_then(|x|x.checked_add(gap))else{continue};let Some(hi)=original[i].source_in_frames.checked_sub(len+gap)else{continue};if hi<lo{continue}
+  let step=(fps/4).max((hi-lo)/48).max(1);let mut starts=(lo..=hi).step_by(step as usize).chain([hi]).collect::<Vec<_>>();
+  for (f,v)in coarse.frames.iter().zip(&focus){if v.is_none(){continue}let t=(f.time*fps as f64).round()as u32;for s in [t,t.saturating_sub(len/2),t.saturating_sub(len.saturating_sub(1))]{if (lo..=hi).contains(&s){starts.push(s)}}}
+  for &(a,b)in cuts{if (lo..=hi).contains(&b){starts.push(b)}if let Some(s)=a.checked_sub(len).filter(|s|(lo..=hi).contains(s)){starts.push(s)}}starts.sort_unstable();starts.dedup();
+  for start in starts{let p=PortraitClosingPace{before:i,shot:Shot{source_in_frames:start,frames:len,score:window_score(&signal.raw,source,start,len)},trim:len};if portrait_closing_pace_plan(original,&p,signal,source,target,fps,cuts,reserved).is_none(){continue}
+   let a=start as f64/fps as f64;let b=(start+len)as f64/fps as f64;let obs=coarse.frames.iter().zip(&focus).filter(|(f,_)|f.time>=a&&f.time<b).collect::<Vec<_>>();if obs.is_empty(){continue}
+   let pos=obs.iter().filter_map(|(_,v)|v.as_ref()).filter(|v|v.rect.h()>=0.12).collect::<Vec<_>>();if pos.is_empty()||pos.len()*3<obs.len()*2||(obs.len()==1&&pos[0].confidence<0.65){continue}
+   let h=pos.iter().map(|v|v.rect.h()).sum::<f64>()/pos.len()as f64;let d=appearance(&signal.cells,source,&p.shot,fps);let novelty=[appearance(&signal.cells,source,&original[i-1],fps),appearance(&signal.cells,source,&original[i],fps)].iter().map(|n|luma_distance(&d.mean,&n.mean)).fold(1.,f64::min);
+   let rank=0.52*(h/0.30).min(1.)+0.23*pos.len()as f64/obs.len()as f64+0.15*(novelty/0.15).min(1.)+0.10*p.shot.score;ranked.push((rank,p));
+  }
+ }}ranked.sort_by(|a,b|b.0.total_cmp(&a.0).then(b.1.trim.cmp(&a.1.trim)).then(a.1.shot.source_in_frames.cmp(&b.1.shot.source_in_frames)).then(a.1.before.cmp(&b.1.before)));
+ // Candidates must be disjoint, so the next exact check never searches
+ // around an OCR failure within an already examined source window.
+ let mut out=Vec::<PortraitClosingPace>::new();for (_,p)in ranked{if out.iter().any(|x|p.shot.source_in_frames<x.shot.source_in_frames+x.trim&&p.shot.source_in_frames+p.trim>x.shot.source_in_frames){continue}out.push(p);if out.len()==2{break}}out
+}
+
 // Independent positive spatial corroboration, never blending boxes or
 // inventing an absent optional observation. A persistent rival abstains.
 fn portrait_optional_spatial_corroboration(samples:&[crate::subject_track::FocalSample],original:&crate::detection::Observations)->bool{
@@ -2524,11 +2604,84 @@ fn portrait_reveal_candidate(s:&Shot,fps:u32,original:&crate::detection::Observa
  None
 }
 
+// Full context ending may move to a later unselected scene only when the
+// explicitly requested paired-subject edit asks for clear action. Static
+// foreground evidence is selection-only, never a crop or activity claim.
+fn portrait_foreground_payoff_requested(brief:&str)->bool{
+ let b=brief.to_lowercase().replace(['’','‘'],"'");
+ portrait_subject_allowed(brief)&&subject_first_requested(brief)&&crate::reference_hard_cut_requested(brief)
+ &&crate::detection::companion_for_brief(brief).is_some()
+ &&["keep the final context","keep final context"].iter().any(|p|b.contains(p))
+ &&["show ","action","payoff","highlight","trick"].iter().any(|p|b.contains(p))
+ &&!["keep original ending","keep the original ending","keep the last shot","keep last shot","last shot unchanged","ending unchanged","final shot unchanged","preserve original ending","preserve the original ending","preserve final source","keep exact ending","keep final context intact","keep the final context intact","do not change the ending","don't change the ending","do not replace","don't replace","no changes to the ending","same ending","hold the ending","original final shot","keep final duration","keep ending duration","no more cuts","no additional cuts","no hard cuts","no hard cutting","without hard cuts","avoid hard cuts","avoid hard cutting","do not use hard cuts","don't use hard cuts","not hard cuts","soft transitions","cross dissolves","do not keep final context","do not keep the final context","don't keep final context","don't keep the final context","no need to keep the final context","scenic reveal","landscape reveal","no motion","keep final context exactly","keep the final context exactly","keep final shot","keep the final shot","preserve last shot","preserve the last shot","do not change the final shot","don't change the final shot","no scene changes","single shot","continuous shot","do not show","don't show"].iter().any(|p|b.contains(p))
+}
+async fn original_foreground_frames(path:&Path,duration:f64,cancel:&AtomicBool)->Result<Option<(Vec<u8>,Vec<f64>)>,String>{
+ use crate::foreground::{CAP,N,pts};
+ if !(2.0..=60.).contains(&duration){return Ok(None)}
+ let mut c=Command::new("ffmpeg");
+ c.args(["-hide_banner","-loglevel","info","-nostdin","-threads","2","-protocol_whitelist","file,pipe","-format_whitelist",FORMATS,"-i"]).arg(path);
+ // select existing actual source frames using actual PTS; no fps filter,
+ // interpolation, duplication, or guessed sampling clock.
+ c.args(["-map","0:V:0","-an","-sn","-dn","-filter_threads","1","-t",&format!("{duration:.6}"),"-vf","setpts=PTS-STARTPTS,select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.199)',scale=160:90:flags=area,setsar=1,format=gray,showinfo","-frames:v",&CAP.to_string(),"-fps_mode","passthrough","-pix_fmt","gray","-threads:v","1","-f","rawvideo","pipe:1"]);
+ let (bytes,stderr)=match bounded_ocr_child(&mut c,None,CAP*N,512*1024,Duration::from_secs(30),cancel).await{Ok(v)=>v,Err(e)if e==CANCELLED=>return Err(e),Err(_)=>return Ok(None)};
+ if bytes.len()%N!=0{return Ok(None)}
+ let Some(t)=pts(&stderr,bytes.len()/N,duration)else{return Ok(None)};Ok(Some((bytes,t)))
+}
+fn portrait_foreground_candidate(original:&[Shot],phases:&[crate::foreground::Phase],signal:&PortraitRetrySignal,source:u32,target:u32,fps:u32,cuts:&[(u32,u32)],reserved:&[(u32,u32)])->Option<(Shot,crate::foreground::Evidence,f64)>{
+ if original.len()<3||original.len()>12||!matches!(fps,24|25|30)||source==0||signal.raw.is_empty()||signal.quality.len()!=signal.raw.len()||signal.motion.len()+1!=signal.raw.len()||signal.cells.len()!=signal.raw.len()
+ ||original.iter().any(|s|s.frames==0||s.source_in_frames.checked_add(s.frames).is_none_or(|n|n>source))||original.iter().map(|s|s.frames as u64).sum::<u64>()!=target as u64||original.windows(2).any(|p|p[0].source_in_frames+p[0].frames>p[1].source_in_frames){return None}
+ let old=original.last()?;let end=old.source_in_frames.checked_add(old.frames)?;
+ if old.frames<fps*2||old.frames>fps*5||!source_window_clear(cuts,old.source_in_frames,old.frames)||signal.protected.iter().any(|&(lo,hi,c)|c>=0.60&&lo<end&&hi>old.source_in_frames){return None}
+ let lo=old.source_in_frames as f64/fps as f64;let hi=end as f64/fps as f64;
+ let measured=phases.iter().find_map(|p|crate::foreground::evidence(p,lo,hi))?;
+ if measured.score>0.4{return None}
+ let lower=end.checked_add((fps/2).max(1))?;let upper=source.checked_sub(old.frames)?;if lower>upper{return None}
+ let raw=|s:&Shot|Shot{score:window_score(&signal.raw,source,s.source_in_frames,s.frames),..s.clone()};let base=original.iter().map(raw).collect::<Vec<_>>();
+ let old_raw=base.last()?.score;let old_q=window_score(&signal.quality,source,old.source_in_frames,old.frames);
+ // Enumerate bounded exact-frame candidates only *after* the previously
+ // chosen source endpoint, separated by an observed abrupt change.
+ let step=(fps/6).max(1);let mut starts=(lower..=upper).step_by(step as usize).chain([upper]).collect::<Vec<_>>();for &(_,b)in cuts{if (lower..=upper).contains(&b){starts.push(b)}}starts.sort_unstable();starts.dedup();
+ let mut best:Option<(Shot,crate::foreground::Evidence,f64)>=None;let old_cells=appearance(&signal.cells,source,old,fps);
+ for start in starts{
+  let n=old.frames;let finish=start+n;
+  if !cuts.iter().any(|&(a,b)|a>=end&&b<=start)||!source_window_clear(cuts,start,n)||!closing_reserved_clear(reserved,start,n,source){continue}
+  let a=start as f64/fps as f64;let b=finish as f64/fps as f64;
+  let Some(e)=phases.iter().find_map(|p|crate::foreground::evidence(p,a,b))else{continue};
+  if e.score<0.65||e.score<measured.score+0.25{continue}
+  let s=Shot{source_in_frames:start,frames:n,score:window_score(&signal.raw,source,start,n)};
+  let q=window_score(&signal.quality,source,start,n);if q<0.40||q+0.025<old_q||s.score<0.22||s.score+0.04<old_raw{continue}
+  let cells=appearance(&signal.cells,source,&s,fps);if luma_distance(&cells.mean,&old_cells.mean)<0.035{continue}
+  let mut trial=base.clone();*trial.last_mut()?=s.clone();
+  if adjacent_same_source_scene(&trial,cuts)>adjacent_same_source_scene(&base,cuts)||quality_rejection_with_tolerance(&base,&trial,&signal.quality,&signal.motion,&signal.protected,source,target,0.02).is_some(){continue}
+  if best.as_ref().is_none_or(|(prior,v,_)|e.score>v.score+1e-9||(e.score-v.score).abs()<1e-9&&s.score>prior.score){best=Some((s,e,measured.score))}
+ }
+ best
+}
+fn foreground_spatial_anchors(frames:&[crate::detection::FrameObservation],e:&crate::foreground::Evidence,s:&Shot,fps:u32)->usize{
+ if fps==0{return 0}
+ let lo=s.source_in_frames as f64/fps as f64;let hi=(s.source_in_frames+s.frames)as f64/fps as f64;
+ let mut confirmed=Vec::<(usize,f64,f64)>::new();
+ for f in frames.iter().filter(|f|f.time>=lo&&f.time<hi){
+  let Some((i,r))=e.regions.iter().enumerate().min_by(|(_,a),(_,b)|(a.time-f.time).abs().total_cmp(&(b.time-f.time).abs()))else{continue};
+  if (r.time-f.time).abs()>0.100001||confirmed.iter().any(|(j,_,_)|*j==i){continue}
+  let region=crate::detection::Box2{l:r.l,t:r.t,r:r.r,b:r.b};
+  if let Some(p)=f.boxes.iter().filter(|p|p.class_id==0&&p.score>=0.42).filter(|p|{
+   let rect=p.rect();let(x,y)=rect.center();x>=region.l&&x<=region.r&&y>=region.t&&y<=region.b&&rect.visible_in(region)>=0.50&&region.visible_in(rect)>=0.20
+  }).max_by(|a,b|a.score.total_cmp(&b.score)){confirmed.push((i,f.time,p.score))}
+ }
+ // At least two separate measured positive hypotheses, one reasonably
+ // confident; no cross-model, cross-frame equipment pair, or inferred event.
+ if confirmed.len()>=2&&confirmed.iter().any(|(_,_,c)|*c>=0.50)&&confirmed.last().unwrap().1-confirmed.first().unwrap().1>=0.50{confirmed.len()}else{0}
+}
+
 pub struct PortraitHighlightProofs{
  pub cores:Vec<Option<crate::subject_track::VerifiedShot>>,
+ pub contain_readability:Vec<crate::portrait_readability::ContainMeasurement>,
  pub retry_samples:u32,pub retry_candidates:usize,pub retry_slots:Vec<usize>,
  pub samples:u32,pub box_samples:usize,pub companion:bool,
  pub reveal:Option<(usize,u32)>,pub reveal_samples:u32,
+ pub closing_pace:Option<(usize,u32)>,pub closing_pace_samples:u32,pub closing_pace_proposals:usize,pub closing_ending_samples:u32,
+ pub foreground_samples:usize,pub foreground_proposed:bool,pub foreground_anchors:usize,pub foreground_roi_samples:usize,pub foreground_adopted:Option<(u32,u32)>,
  pub optional_samples:u32,pub optional_slots:Vec<usize>,pub optional_note:Option<&'static str>,
  pub cut_scan_reused:bool,pub coarse_note:Option<&'static str>,
  pub note:&'static str,
@@ -2543,7 +2696,7 @@ impl PortraitHighlightProofs{
 /// Explicit portrait Highlights uses no reference measurements. Exact duration
 /// and chronological original cores are preserved. Fresh local dense samples
 /// authorize only matching cut-clear cores with positive OCR clearance.
-pub async fn analyze_highlights_portrait(root:&Path,asset:&Asset,fps:u32,requested:u32,brief:&str,cancel:&AtomicBool)->Result<(FootagePlan,crate::semantic::Report,PortraitHighlightProofs),String>{
+pub async fn analyze_highlights_portrait(root:&Path,asset:&Asset,fps:u32,requested:u32,brief:&str,allow_closing_pace:bool,cancel:&AtomicBool)->Result<(FootagePlan,crate::semantic::Report,PortraitHighlightProofs),String>{
  let path=source_path(root,asset)?;let original=std::fs::symlink_metadata(&path).map_err(|_|"Original footage unavailable")?;
  let allowed=portrait_subject_allowed(brief);
  let cadence=allowed.then_some(ReferenceCadence{target_seconds:2.65,confidence:0.,tempo_fractions:[0.;4],fast_abrupt_target:None,hook_priority:true});
@@ -2556,7 +2709,7 @@ pub async fn analyze_highlights_portrait(root:&Path,asset:&Asset,fps:u32,request
  if plan.duration_frames!=requested.min(plan.source_frames)||rhythm.quality_trim_frames!=0{return Err("Portrait Highlights exact-duration audit failed; previous edit kept".into())}
  if portrait_keep_entire(brief)&&requested<plan.source_frames{return Err("The requested duration cannot retain the entire original; choose a longer duration. Previous edit kept.".into())}
  if portrait_keep_sequence(brief){plan.shots=vec![Shot{source_in_frames:0,frames:plan.duration_frames,score:0.}];}
- let mut proof=PortraitHighlightProofs{cores:vec![None;plan.shots.len()],retry_samples:0,retry_candidates:0,retry_slots:vec![],samples:0,box_samples:0,companion:false,reveal:None,reveal_samples:0,optional_samples:0,optional_slots:vec![],optional_note:None,cut_scan_reused:false,coarse_note:rhythm.detector_error,note:"No explicit supported subject-first portrait request; full source retained",path:path.clone(),original};
+ let mut proof=PortraitHighlightProofs{cores:vec![None;plan.shots.len()],contain_readability:vec![],retry_samples:0,retry_candidates:0,retry_slots:vec![],samples:0,box_samples:0,companion:false,reveal:None,reveal_samples:0,closing_pace:None,closing_pace_samples:0,closing_pace_proposals:0,closing_ending_samples:0,foreground_samples:0,foreground_proposed:false,foreground_anchors:0,foreground_roi_samples:0,foreground_adopted:None,optional_samples:0,optional_slots:vec![],optional_note:None,cut_scan_reused:false,coarse_note:rhythm.detector_error,note:"No explicit supported subject-first portrait request; full source retained",path:path.clone(),original};
  proof.verify_identity(root,asset)?;
  if !allowed||plan.display_aspect<=9./16.+0.01{return Ok((plan,report,proof))}
  let verified=async{
@@ -2576,6 +2729,9 @@ pub async fn analyze_highlights_portrait(root:&Path,asset:&Asset,fps:u32,request
   }};
   proof.verify_identity(root,asset)?;
   let preserve_ending=portrait_preserve_ending(brief);
+  // Reserve the original pre-alternate selected source windows and any
+  // later uncertain/rejected text intervals from a new pacing insertion.
+  let mut reserved_pace=plan.shots.iter().map(|s|(s.source_in_frames,s.source_in_frames+s.frames)).collect::<Vec<_>>();
   // Bounded exact core subset: first at most six cut-safe cores of 0.8–7s.
   let cores=plan.shots.iter().enumerate().filter(|(i,s)|!(preserve_ending&&*i+1==plan.shots.len())&&s.frames>=fps*4/5&&s.frames<=fps*7&&source_window_clear(&cuts,s.source_in_frames,s.frames)).take(6).collect::<Vec<_>>();
   if cores.is_empty(){proof.note="No exact cut-clear portrait core eligible for focal verification";return Ok(())}
@@ -2586,6 +2742,7 @@ pub async fn analyze_highlights_portrait(root:&Path,asset:&Asset,fps:u32,request
   if obs.primary!=Some(class)||(obs.aspect()/aspect-1.).abs()>0.025{return Ok(())}
   let mut weak=Vec::new();
   for(i,s)in cores{
+   if let Some(m)=crate::portrait_readability::measure_contain(&asset.id,s,fps,aspect,class,&obs){proof.contain_readability.push(m);}
    let lo=s.source_in_frames as f64/fps as f64;let d=s.frames as f64/fps as f64;
    let Some(v)=crate::subject_track::verify_shot(&obs,9./16.,lo,d,fps,true).filter(|v|crate::scoped_fit::complete_track(v,companion.is_some()))else{
     if i>0&&i+1<plan.shots.len(){if let Some(h)=portrait_old_contained_height(&obs,s,fps,class){weak.push((i,h));}}
@@ -2643,7 +2800,7 @@ pub async fn analyze_highlights_portrait(root:&Path,asset:&Asset,fps:u32,request
       options.sort_by(|a,b|b.3.total_cmp(&a.3).then(a.0.cmp(&b.0)).then(a.1.source_in_frames.cmp(&b.1.source_in_frames)));
       for (i,s,v,_) in options{if proof.cores[i].is_some()||!portrait_retry_safe(&original,&plan.shots,i,&s,signal,plan.source_frames,plan.duration_frames,fps,&cuts){continue}
        let lo=s.source_in_frames as f64/fps as f64;let d=s.frames as f64/fps as f64;
-       if scoped_text_veto(&path,&info,aspect,9./16.,lo,d,fps,&v,cancel).await?!=Some(false){alternate_text_blocked.push(i);continue}
+       if scoped_text_veto(&path,&info,aspect,9./16.,lo,d,fps,&v,cancel).await?!=Some(false){alternate_text_blocked.push(i);reserved_pace.push((s.source_in_frames,s.source_in_frames+s.frames));continue}
        let mut clip=crate::model::Clip::new("Media",0.,d,"");clip.asset_id=asset.id.clone();clip.source_in=lo;clip.motion="none".into();clip.effects.fit="contain".into();
        if !crate::scoped_fit::apply_verified_crop(&mut clip,&asset.id,s.source_in_frames,s.frames,fps,false,companion.is_some(),Some(&v)){continue}
        plan.shots[i]=s;proof.cores[i]=Some(v);proof.retry_slots.push(i);
@@ -2672,6 +2829,108 @@ pub async fn analyze_highlights_portrait(root:&Path,asset:&Asset,fps:u32,request
           for k in proof.retry_slots.iter_mut().chain(proof.optional_slots.iter_mut()){if *k>i{*k+=1}}
           proof.reveal=Some((i,prefix));
           if plan.shots.iter().map(|s|s.frames).sum::<u32>()!=plan.duration_frames||proof.cores.len()!=plan.shots.len(){return Err("Portrait reveal exact frame audit failed; previous edit kept".into())}
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+  if allow_closing_pace&&portrait_closing_pace_requested(brief)&&!plan.has_audio&&!rhythm.detector_context_only&&proof.cores.last().is_some_and(|v|v.is_none())&&(3..=11).contains(&plan.shots.len()){
+   if let (Some(signal),Some(coarse),Some(last))=(rhythm.portrait_retry.as_ref(),rhythm.detector.as_ref().filter(|o|o.primary==Some(class)&&(o.aspect()/aspect-1.).abs()<=0.025),plan.shots.last().filter(|s|s.frames>=2*(fps*12).div_ceil(10)&&source_window_clear(&cuts,s.source_in_frames,s.frames))){
+    // Measure the weakness of the existing whole-source final interval
+    // independently. This observation authorizes no crop, OCR override
+    // or reuse of that source interval in the proposed added shot.
+    let lo=last.source_in_frames as f64/fps as f64;let d=last.frames as f64/fps as f64;proof.verify_identity(root,asset)?;
+    if let Ok(ending)=crate::detection::infer_ranges_with_companion(&canonical,duration,class,None,&[(lo,lo+d)],cancel).await?{
+     proof.closing_ending_samples=ending.sample_count;
+     if ending.primary==Some(class)&&(ending.aspect()/aspect-1.).abs()<=0.025{
+      let original=plan.shots.clone();let pool=portrait_closing_pace_pool(&original,coarse,&ending,signal,plan.source_frames,plan.duration_frames,fps,&cuts,&reserved_pace);
+      proof.closing_pace_proposals=pool.len();
+      let flat=pool.iter().map(|p|(p.before,p.shot.clone())).collect::<Vec<_>>();let ranges=merged_retry_ranges(&flat,fps);
+      if !ranges.is_empty(){proof.verify_identity(root,asset)?;
+       if let Ok(fresh)=crate::detection::infer_ranges_with_companion(&canonical,duration,class,None,&ranges,cancel).await?{
+        proof.closing_pace_samples=fresh.sample_count;
+        if fresh.primary==Some(class)&&(fresh.aspect()/aspect-1.).abs()<=0.025{
+         let mut options=pool.into_iter().filter_map(|p|{let a=p.shot.source_in_frames as f64/fps as f64;let n=p.shot.frames as f64/fps as f64;let v=crate::subject_track::verify_shot(&fresh,9./16.,a,n,fps,true).filter(|v|crate::scoped_fit::complete_track(v,false)&&v.median_height>=0.15&&v.opening_height>=0.10&&v.closing_height>=0.10)?;Some((p,v))}).collect::<Vec<_>>();
+         options.sort_by(|a,b|b.1.median_height.total_cmp(&a.1.median_height).then(a.0.shot.source_in_frames.cmp(&b.0.shot.source_in_frames)));
+         for (p,v)in options{
+          let Some(trial)=portrait_closing_pace_plan(&original,&p,signal,plan.source_frames,plan.duration_frames,fps,&cuts,&reserved_pace)else{continue};
+          let lo=p.shot.source_in_frames as f64/fps as f64;let d=p.shot.frames as f64/fps as f64;
+          // One exact text attempt on the chosen unused interval. No
+          // searching around text uncertainty to force a new cut.
+          if scoped_text_veto(&path,&info,aspect,9./16.,lo,d,fps,&v,cancel).await?!=Some(false){break}
+          let mut clip=crate::model::Clip::new("Media",0.,d,"");clip.asset_id=asset.id.clone();clip.source_in=lo;clip.motion="none".into();clip.effects.fit="contain".into();
+          if !crate::scoped_fit::apply_verified_crop(&mut clip,&asset.id,p.shot.source_in_frames,p.shot.frames,fps,false,false,Some(&v)){break}
+          proof.verify_identity(root,asset)?;let i=p.before;plan.shots=trial;proof.cores.insert(i,Some(v));
+          for k in proof.retry_slots.iter_mut().chain(proof.optional_slots.iter_mut()){if *k>=i{*k+=1}}if let Some((k,_))=proof.reveal.as_mut(){if *k>=i{*k+=1}}
+          proof.closing_pace=Some((i,p.trim));if proof.cores.len()!=plan.shots.len()||plan.shots.iter().map(|s|s.frames).sum::<u32>()!=plan.duration_frames{return Err("Portrait closing pace frame audit failed; previous edit kept".into())}break
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+  // This distinct path is available only for paired-subject context edits,
+  // after all focal/crop decisions. Keep the original wide geometry and the
+  // exact count/lengths. Never use it to rescue an OCR-rejected crop.
+  if allow_closing_pace&&portrait_foreground_payoff_requested(brief)&&!plan.has_audio&&!rhythm.detector_context_only&&duration<=60.&&
+   (1.5..=2.0).contains(&aspect)&&proof.cores.last().is_some_and(|v|v.is_none())&&class==crate::detection::SubjectClass::Person{
+   if let (Some(signal),Some(last))=(rhythm.portrait_retry.as_ref(),plan.shots.last().cloned()){
+    let start=last.source_in_frames as f64/fps as f64;let d=last.frames as f64/fps as f64;
+    if last.source_in_frames+last.frames+fps/2<plan.source_frames&&source_window_clear(&cuts,last.source_in_frames,last.frames){
+     proof.verify_identity(root,asset)?;
+     if let Some((pixels,times))=original_foreground_frames(&canonical,duration,cancel).await?{
+      proof.foreground_samples=times.len();proof.verify_identity(root,asset)?;
+      if let Some(phases)=crate::foreground::phases(&pixels,&times,&cuts,plan.source_frames,fps,start,cancel){
+       stopped(cancel)?;
+       if let Some((new,e,old_score))=portrait_foreground_candidate(&plan.shots,&phases,signal,plan.source_frames,plan.duration_frames,fps,&cuts,&reserved_pace){
+        proof.foreground_proposed=true;
+        let a=new.source_in_frames as f64/fps as f64;let b=a+d;
+        eprintln!("Contained foreground candidate: measured old {:.3}, new {:.3}, {}/{} actual foreground samples",old_score,e.score,e.active,e.total);
+        // One independent exact-source detector scan for spatial anchoring;
+        // do not claim a paired track or permit reframing from this evidence.
+        if let Ok(fresh)=crate::detection::infer_ranges_with_companion(&canonical,duration,class,companion,&[(start,start+d),(a,b)],cancel).await?{
+         if fresh.primary==Some(class)&&(fresh.aspect()/aspect-1.).abs()<=0.025{
+          let existing=fresh.frames.iter().filter(|f|f.time>=start&&f.time<start+d).map(|f|f.time).collect::<Vec<_>>();
+          let mut gaps=existing.windows(2).map(|w|w[1]-w[0]).collect::<Vec<_>>();gaps.sort_by(f64::total_cmp);
+          let measured=existing.len()>=((d*3.).ceil()as usize).max(8)&&existing.first().is_some_and(|t|*t-start<=0.35)&&existing.last().is_some_and(|t|start+d-*t<=0.40)
+           &&gaps.iter().all(|g|*g>0.&&*g<=0.5)&&gaps.get(gaps.len()/2).is_some_and(|g|*g<=0.333334);
+          let old_paired=crate::subject_track::contained_equipment_evidence(&fresh,start,d,true).is_some();
+          // A zero foreground cue is an abstention, not proof of weak
+          // imagery. Require independently observed small subject size
+          // in the existing full-context composition as well.
+          let old_weak=portrait_old_contained_height(&fresh,&last,fps,class).is_some_and(|h|h>0.&&h<=0.075);
+          proof.foreground_anchors=foreground_spatial_anchors(&fresh.frames,&e,&new,fps);
+          // One predetermined exact original tile pass if full-display
+          // subject anchors were insufficient. The entire region sample
+          // list is derived from measured geometry, not detector output.
+          // Never combine full-display and tile observations or retry
+          // different tile geometries to force a positive result.
+          if measured&&old_weak&&!old_paired&&proof.foreground_anchors<2{
+           if let Some(companion)=companion{
+            let n=e.regions.len();let pick=if n>16{(0..16).map(|i|i*(n-1)/15).collect::<Vec<_>>()}else{(0..n).collect()};
+            let tiles=pick.into_iter().map(|i|{let r=e.regions[i];[r.time,r.l,r.t,r.r,r.b]}).collect::<Vec<_>>();
+            proof.verify_identity(root,asset)?;
+            if let Ok(local)=crate::detection::infer_foreground_regions(&canonical,duration,companion,&tiles,cancel).await?{
+             if (local.aspect()/aspect-1.).abs()<=0.025{
+              proof.foreground_roi_samples=local.frames.len();
+              // Replace, don't accumulate or combine spatial hypotheses.
+              proof.foreground_anchors=foreground_spatial_anchors(&local.frames,&e,&new,fps);
+             }
+            }
+           }
+          }
+          if measured&&old_weak&&!old_paired&&proof.foreground_anchors>=2{
+           proof.verify_identity(root,asset)?;
+           if let Some(m)=crate::portrait_readability::measure_contain(&asset.id,&new,fps,aspect,class,&fresh){proof.contain_readability.push(m);}
+           let i=plan.shots.len()-1;plan.shots[i]=new;
+           proof.foreground_adopted=Some((plan.shots[i].source_in_frames,plan.shots[i].frames));
+           if proof.cores.len()!=plan.shots.len()||proof.cores[i].is_some()||plan.shots.iter().map(|s|s.frames).sum::<u32>()!=plan.duration_frames{return Err("Contained foreground selection frame audit failed; previous edit kept".into())}
+          }
          }
         }
        }
@@ -3705,6 +3964,56 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
 #[cfg(test)]
 mod tests {
 
+
+    #[test]fn foreground_payoff_is_explicit_and_respects_user_intent(){
+     let b="Cinematic cycling short, subject first, purposeful hard cuts, show rider and bicycle clearly, keep the final context";
+     assert!(portrait_foreground_payoff_requested(b));
+     for veto in ["no hard cuts","avoid hard cuts","keep the original ending","keep final context intact","no additional cuts","do not replace final shot","no crop","no cuts","no motion","soft transitions","scenic reveal","birthday","do not keep the final context"]{assert!(!portrait_foreground_payoff_requested(&format!("{b}, {veto}")),"{veto}");}
+     assert!(!portrait_foreground_payoff_requested("Cinematic ice climbing short, subject first, purposeful hard cuts, show climber clearly, keep final context"));
+    }
+    #[test]fn foreground_payoff_preserves_exact_duration_protected_content_and_spatial_anchors(){
+     use crate::foreground::{W,N};
+     let (source,fps)=(300,30);let times=(0..50).map(|i|i as f64/5.).collect::<Vec<_>>();
+     let bg=(0..N).map(|i|(((i%W)*7+(i/W)*11)%139+75)as u8).collect::<Vec<_>>();
+     let mut bytes=Vec::new();for i in 0..50{let mut a=bg.clone();if i>=31{let x=30+(i-31)*4;for y in 40..60{for xx in x..x+16{a[y*W+xx]=10;}}}bytes.extend(a)}
+     let cuts=[(179,181)];let phases=crate::foreground::phases(&bytes,&times,&cuts,source,fps,3.,&AtomicBool::new(false)).unwrap();
+     let s=|a,b|Shot{source_in_frames:a,frames:b,score:0.7};let old=vec![s(0,36),s(51,36),s(90,78)];let target=150;
+     let mut signal=PortraitRetrySignal{raw:vec![0.7;50],quality:vec![0.8;50],motion:vec![crate::shot_quality::MotionMetrics::default();49],protected:vec![],cells:(0..50).map(|i|[if i<30{0.2}else{0.8};64]).collect()};
+     let reserved=old.iter().map(|s|(s.source_in_frames,s.source_in_frames+s.frames)).collect::<Vec<_>>();
+     let (new,e,old_score)=portrait_foreground_candidate(&old,&phases,&signal,source,target,fps,&cuts,&reserved).expect("measured later distinct motion");
+     assert_eq!(new.frames,78);assert!(new.source_in_frames>=181);assert!(new.source_in_frames+new.frames<=source);assert_eq!(old_score,0.);
+     let mut observed=crate::detection::Observations{model:"synthetic test only".into(),display_width:160,display_height:90,primary:Some(crate::detection::SubjectClass::Person),sample_count:0,frames:vec![]};
+     for r in [&e.regions[0],&e.regions[e.regions.len()-1]]{observed.frames.push(crate::detection::FrameObservation{time:r.time,boxes:vec![crate::detection::ObservationBox{class_id:0,label:"person".into(),score:0.7,x1:r.l,y1:r.t,x2:r.r,y2:r.b}]});}
+     assert_eq!(foreground_spatial_anchors(&observed.frames,&e,&new,fps),2);observed.frames[1].boxes.clear();assert_eq!(foreground_spatial_anchors(&observed.frames,&e,&new,fps),0);observed.frames.clear();assert_eq!(foreground_spatial_anchors(&observed.frames,&e,&new,fps),0);
+     signal.protected.push((90,168,0.9));assert!(portrait_foreground_candidate(&old,&phases,&signal,source,target,fps,&cuts,&reserved).is_none());signal.protected.clear();
+     signal.quality[30..].fill(0.1);assert!(portrait_foreground_candidate(&old,&phases,&signal,source,target,fps,&cuts,&reserved).is_none());
+    }
+    #[test]fn portrait_closing_pace_transfers_exact_frames_to_unused_distinct_earlier_interval(){
+     use crate::detection::{Observations,FrameObservation,ObservationBox,SubjectClass};
+     let s=|start,frames|Shot{source_in_frames:start,frames,score:0.7};let original=vec![s(0,60),s(150,60),s(300,60),s(450,84)];let(source,target,fps)=(600,264,30);
+     let mut cells=vec![[0.5;64];40];for c in &mut cells[5..8]{for (i,v)in c.iter_mut().enumerate(){*v=if i%8<4{0.2}else{0.8}}}
+     let signal=PortraitRetrySignal{raw:vec![0.7;40],quality:vec![0.8;40],motion:vec![crate::shot_quality::MotionMetrics::default();39],protected:vec![],cells};
+     let reserved=original.iter().map(|s|(s.source_in_frames,s.source_in_frames+s.frames)).collect::<Vec<_>>();
+     let p=PortraitClosingPace{before:1,shot:s(75,42),trim:42};
+     let plan=portrait_closing_pace_plan(&original,&p,&signal,source,target,fps,&[],&reserved).expect("distinct unused earlier source");assert_eq!(plan.iter().map(|s|(s.source_in_frames,s.frames)).collect::<Vec<_>>(),vec![(0,60),(75,42),(150,60),(300,60),(492,42)]);assert_eq!(plan.iter().map(|s|s.frames).sum::<u32>(),target);assert_eq!(plan.last().unwrap().source_in_frames+plan.last().unwrap().frames,534);assert_eq!(&plan[2..4],&original[1..3]);
+     let reject=|sig:&PortraitRetrySignal,cuts:&[(u32,u32)],blocked:&[(u32,u32)]|portrait_closing_pace_plan(&original,&p,sig,source,target,fps,cuts,blocked).is_none();
+     let mut bad=signal.clone();bad.protected=vec![(450,470,1.)];assert!(reject(&bad,&[],&reserved));let mut poor=signal.clone();poor.quality[5..8].fill(0.1);assert!(reject(&poor,&[],&reserved));let mut repeat=signal.clone();repeat.cells.fill([0.5;64]);assert!(reject(&repeat,&[],&reserved));assert!(reject(&signal,&[(90,91)],&reserved));assert!(reject(&signal,&[(500,501)],&reserved));assert!(portrait_closing_pace_plan(&original,&PortraitClosingPace{shot:s(40,42),..p.clone()},&signal,source,target,fps,&[],&reserved).is_none());assert!(portrait_closing_pace_plan(&original,&PortraitClosingPace{before:3,shot:s(465,42),trim:42},&signal,source,target,fps,&[],&reserved).is_none());
+     let mut blocked=reserved.clone();blocked.push((80,90));assert!(reject(&signal,&[],&blocked));let mut malformed=signal.clone();malformed.protected=vec![(470,450,1.)];assert!(reject(&malformed,&[],&reserved));assert!(reject(&signal,&[(91,90)],&reserved));
+     let bx=|h|ObservationBox{class_id:0,label:"person".into(),score:0.8,x1:0.45,x2:0.55,y1:0.2,y2:0.2+h};let coarse=Observations{model:"test".into(),sample_count:20,display_width:1920,display_height:1080,primary:Some(SubjectClass::Person),frames:(0..20).map(|i|FrameObservation{time:i as f64+0.25,boxes:if i==3{vec![bx(0.3)]}else{vec![]}}).collect()};
+     let ending=Observations{model:"test".into(),sample_count:14,display_width:1920,display_height:1080,primary:Some(SubjectClass::Person),frames:(0..14).map(|i|FrameObservation{time:15.+i as f64*0.2,boxes:vec![bx(0.12)]}).collect()};
+     let pool=portrait_closing_pace_pool(&original,&coarse,&ending,&signal,source,target,fps,&[],&reserved);assert!(!pool.is_empty());assert!(pool.len()<=2);assert_eq!(pool,portrait_closing_pace_pool(&original,&coarse,&ending,&signal,source,target,fps,&[],&reserved));assert!(pool.iter().all(|p|portrait_closing_pace_plan(&original,p,&signal,source,target,fps,&[],&reserved).is_some()));let mut blind=ending.clone();for f in &mut blind.frames{f.boxes.clear();}assert!(portrait_closing_pace_pool(&original,&coarse,&blind,&signal,source,target,fps,&[],&reserved).is_empty());
+    }
+    #[test]fn portrait_closing_pace_is_explicit_and_respects_requested_ending(){
+     let b="Ice climbing, subject first, purposeful hard cuts, keep the final context";
+     assert!(portrait_closing_pace_requested(b));
+     for veto in ["no hard cuts","avoid hard cuts","hold the ending","keep final duration","no shortening","no crop","no cuts","keep entire","soft transitions","no additional cuts","don’t shorten","do not add cuts","don’t add cuts","keep the final context intact","preserve final length","no hard cutting"]{assert!(!portrait_closing_pace_requested(&format!("{b}, {veto}")));}
+     for veto in ["do not keep the final context","DON’T keep final context","no need to keep final context","keep the final context exactly","keep original ending","do not change the final shot","keep final shot unchanged","no extra scene changes","single shot","no cut","keep the last shot","preserve original ending","never shorten","not hard cuts","don’t use hard cuts","not subject-first","do not add a cut"]{
+         assert!(!portrait_closing_pace_requested(&format!("{b}, {veto}")),"{veto}");
+         assert!(!portrait_closing_pace_requested(&format!("{veto}; {b}")),"{veto}");
+     }
+     assert!(!portrait_closing_pace_requested("subject first mountain biking hard cuts keep the final context"));
+     assert!(!portrait_closing_pace_requested("subject first ice climbing hard cuts"));assert!(!portrait_closing_pace_requested("ice climbing hard cuts keep the final context"));
+    }
 
     #[test]
     fn portrait_reveal_only_splits_measured_missing_prefix_and_complete_suffix(){

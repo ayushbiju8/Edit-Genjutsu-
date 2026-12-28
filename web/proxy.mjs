@@ -366,3 +366,45 @@ export async function seekVideo(video,t,timing=null,isCancelled=()=>false){
   try{if(typeof video.requestVideoFrameCallback==='function')frameHandle=video.requestVideoFrameCallback(onFrame);video.currentTime=target;queueMicrotask(ready)}catch(e){cleanup();reject(e)}
  });
 }
+
+// Native source PNGs are already identity/PTS/HTTP verified by the export
+// caller. Keep the HTMLImage pixel path (ImageBitmap sampling can differ),
+// and explicitly own its URL until the synchronous composition draw ends.
+const nativeImageLeases=new WeakMap();
+export function releaseNativeOriginalImage(image){
+ const lease=image&&nativeImageLeases.get(image);if(!lease)return;
+ nativeImageLeases.delete(image);
+ try{image.removeAttribute('src')}finally{lease.urls.revokeObjectURL(lease.url)}
+}
+export async function decodeNativeOriginalImage(blob,width,height,signal,{makeImage=()=>new Image(),urls=URL,deadlineMs=10000}={}){
+ if(!blob||blob.type!=='image/png'||blob.size<32||blob.size>32*1024*1024||!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||width<=0||height<=0||width*height>8294400)throw Error('Native original image metadata or byte bounds mismatch');
+ if(signal?.aborted)throw Error('Native original frame image decode aborted');
+ const image=makeImage(),url=urls.createObjectURL(blob);nativeImageLeases.set(image,{url,urls});
+ let timer,stop,loaded,failed,accepted=false;
+ const verify=()=>{
+  if(signal?.aborted)throw Error('Native original frame image decode aborted');
+  if(image.complete!==true||image.currentSrc!==url||image.src!==url)throw Error('Native original image load identity mismatch');
+  if(image.naturalWidth!==width||image.naturalHeight!==height)throw Error('Native original image dimensions mismatch');
+ };
+ try{
+  // One positive resource-load event on the same HTMLImageElement used
+  // synchronously by drawSource. Do not enqueue a second decode promise
+  // or accept complete/dimensions alone (a broken image can be complete).
+  await new Promise((resolve,reject)=>{
+   loaded=()=>{try{verify();resolve()}catch(e){reject(e)}};
+   failed=()=>reject(Error('Native original frame image load failed'));
+   stop=()=>reject(Error('Native original frame image decode aborted'));
+   image.addEventListener('load',loaded,{once:true});image.addEventListener('error',failed,{once:true});
+   signal?.addEventListener('abort',stop,{once:true});
+   if(signal?.aborted){stop();return}
+   timer=setTimeout(()=>reject(Error('Native original frame image load timed out')),deadlineMs);
+   image.src=url;
+  });
+  verify();
+  image.nativeOriginalVideo=true;accepted=true;return image;
+ }finally{
+  clearTimeout(timer);if(stop)signal?.removeEventListener('abort',stop);
+  if(loaded)image.removeEventListener('load',loaded);if(failed)image.removeEventListener('error',failed);
+  if(!accepted)releaseNativeOriginalImage(image);
+ }
+}

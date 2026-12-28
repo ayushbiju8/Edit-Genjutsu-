@@ -102,23 +102,23 @@ async fn cancelled(cancel:&AtomicBool){while !cancel.load(Ordering::Relaxed){sle
 /// No user text or keys delivered to the helper. Only explicit trusted
 /// configuration, the selected original source, and a fixed class label.
 pub async fn infer(path:&Path,duration:f64,class:SubjectClass,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
-    infer_impl(path,duration,class,None,None,false,false,cancel).await
+    infer_impl(path,duration,class,None,None,false,false,None,cancel).await
 }
 pub async fn infer_with_companion(path:&Path,duration:f64,class:SubjectClass,companion:Option<SubjectClass>,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
-    infer_impl(path,duration,class,companion,None,false,false,cancel).await
+    infer_impl(path,duration,class,companion,None,false,false,None,cancel).await
 }
 pub async fn infer_ranges(path:&Path,duration:f64,class:SubjectClass,ranges:&[(f64,f64)],cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
     infer_ranges_with_companion(path,duration,class,None,ranges,cancel).await
 }
 pub async fn infer_ranges_with_companion(path:&Path,duration:f64,class:SubjectClass,companion:Option<SubjectClass>,ranges:&[(f64,f64)],cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
     if ranges.is_empty()||ranges.len()>24||ranges.iter().any(|&(a,b)|!a.is_finite()||!b.is_finite()||a<0.||b<=a||b>duration+1e-6)||ranges.windows(2).any(|p|p[0].1>p[1].0+1e-6)||ranges.iter().map(|p|p.1-p.0).sum::<f64>()>60.00001{return Ok(Err("invalid detector source intervals"))}
-    infer_impl(path,duration,class,companion,Some(ranges),false,false,cancel).await
+    infer_impl(path,duration,class,companion,Some(ranges),false,false,None,cancel).await
 }
 /// Optional trusted model; never automatically downloads or replaces the
 /// existing NanoDet route. Only short exact person recovery intervals.
 pub async fn infer_yolox_ranges(path:&Path,duration:f64,ranges:&[(f64,f64)],cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
     if !duration.is_finite()||duration<=0.||duration>30.||ranges.is_empty()||ranges.len()>6||ranges.iter().any(|&(a,b)|!a.is_finite()||!b.is_finite()||a<0.||b<=a||b>duration+1e-6)||ranges.windows(2).any(|p|p[0].1>p[1].0+1e-6)||ranges.iter().map(|p|p.1-p.0).sum::<f64>()>30.00001{return Ok(Err("invalid optional recovery intervals"))}
-    infer_impl(path,duration,SubjectClass::Person,None,Some(ranges),true,false,cancel).await
+    infer_impl(path,duration,SubjectClass::Person,None,Some(ranges),true,false,None,cancel).await
 }
 fn portrait_recovery_ranges_ok(duration:f64,ranges:&[(f64,f64)])->bool{
     duration.is_finite()&&duration>0.&&duration<=60.&&!ranges.is_empty()&&ranges.len()<=3
@@ -129,9 +129,41 @@ fn portrait_recovery_ranges_ok(duration:f64,ranges:&[(f64,f64)])->bool{
 /// short-reference optional detector retains its original scope.
 pub async fn infer_yolox_portrait_ranges(path:&Path,duration:f64,ranges:&[(f64,f64)],cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
     if !portrait_recovery_ranges_ok(duration,ranges){return Ok(Err("invalid optional portrait recovery intervals"))}
-    infer_impl(path,duration,SubjectClass::Person,None,Some(ranges),true,true,cancel).await
+    infer_impl(path,duration,SubjectClass::Person,None,Some(ranges),true,true,None,cancel).await
 }
-async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,companion:Option<SubjectClass>,ranges:Option<&[(f64,f64)]>,yolox:bool,portrait_recovery:bool,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
+fn foreground_regions_ok(duration:f64,regions:&[[f64;5]])->bool{
+ duration.is_finite()&&(2.0..=60.).contains(&duration)&&(5..=16).contains(&regions.len())
+ &&regions.iter().all(|&[t,l,y,r,b]|[t,l,y,r,b].iter().all(|v|v.is_finite())&&t>=0.&&t<duration&&l>=0.&&r<=1.&&y>=0.&&b<=1.&&(0.015..=0.500001).contains(&(r-l))&&(0.06..=0.750001).contains(&(b-y)))
+ &&regions.windows(2).all(|w|(0.169999..=0.500001).contains(&(w[1][0]-w[0][0])))
+ &&(0.799999..=5.000001).contains(&(regions.last().unwrap()[0]-regions[0][0]))
+}
+// Dedicated selection evidence, deliberately not an Observations value
+// accepted by the existing crop/track geometry APIs.
+fn foreground_tile_boxes_ok(o:&Observations,regions:&[[f64;5]])->bool{
+ if o.frames.len()!=regions.len()||!(1.5..=2.0).contains(&o.aspect())||o.display_width==0||o.display_height==0{return false}
+ let scale=(832./o.display_width.max(o.display_height)as f64).min(1.);
+ let w=(o.display_width as f64*scale).round().max(1.);let h=(o.display_height as f64*scale).round().max(1.);
+ let eps=2./w.min(h);
+ for(f,&[t,l,y,r,b])in o.frames.iter().zip(regions){
+  if (f.time-t).abs()>1e-6{return false}
+  let extent=(w*0.20).round().max((((r-l)*w).max((b-y)*h)*1.6).ceil().min(w.min(h)));
+  let x=(((l+r)*w/2.-extent/2.).round()).clamp(0.,w-extent);let q=(((y+b)*h/2.-extent/2.).round()).clamp(0.,h-extent);
+  let tile=Box2{l:x/w,t:q/h,r:(x+extent)/w,b:(q+extent)/h};
+  if l<tile.l-eps||y<tile.t-eps||r>tile.r+eps||b>tile.b+eps||f.boxes.iter().any(|p|p.class_id!=0||p.score<0.42||p.x1<tile.l-eps||p.y1<tile.t-eps||p.x2>tile.r+eps||p.y2>tile.b+eps){return false}
+ }
+ true
+}
+pub struct ForegroundTileObservations{pub frames:Vec<FrameObservation>,pub display_width:u32,pub display_height:u32}
+impl ForegroundTileObservations{pub fn aspect(&self)->f64{self.display_width as f64/self.display_height.max(1)as f64}}
+pub async fn infer_foreground_regions(path:&Path,duration:f64,companion:SubjectClass,regions:&[[f64;5]],cancel:&AtomicBool)->Result<Result<ForegroundTileObservations,&'static str>,String>{
+ if !foreground_regions_ok(duration,regions)||!matches!(companion,SubjectClass::Bicycle|SubjectClass::Surfboard){return Ok(Err("invalid foreground observation tiles"))}
+ let result=infer_impl(path,duration,SubjectClass::Person,Some(companion),None,false,false,Some(regions),cancel).await?;
+ Ok(result.and_then(|o|{
+  if !foreground_tile_boxes_ok(&o,regions){return Err("invalid selection-only tile observations")}
+  Ok(ForegroundTileObservations{frames:o.frames,display_width:o.display_width,display_height:o.display_height})
+ }))
+}
+async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,companion:Option<SubjectClass>,ranges:Option<&[(f64,f64)]>,yolox:bool,portrait_recovery:bool,foreground:Option<&[[f64;5]]>,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
     if cancel.load(Ordering::Relaxed){return Err(CANCELLED.into())}
     let (helper_var,model_var,model_bytes,expected_model)=if yolox{("EG_YOLOX_HELPER","EG_YOLOX_MODEL",YOLOX_BYTES,YOLOX_MODEL)}else{("EG_DETECTOR_HELPER","EG_DETECTOR_MODEL",MODEL_BYTES,MODEL)};
     let config=(std::env::var_os("EG_DETECTOR_PYTHON"),std::env::var_os(helper_var),std::env::var_os(model_var));
@@ -144,16 +176,42 @@ async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,companion:Option<
     if companion.is_some()&&(class!=SubjectClass::Person||!matches!(companion,Some(SubjectClass::Surfboard|SubjectClass::Bicycle))){return Ok(Err("invalid companion detector classes"))}
     let mut allowed=vec![class];if let Some(c)=companion{allowed.push(c);}
     let labels=allowed.iter().map(|c|c.label()).collect::<Vec<_>>().join(",");
-    let samples=if ranges.is_some(){96}else{if duration<=60.{((duration/1.6).ceil()as u32).clamp(8,32)}else{((duration/2.).ceil()as u32).clamp(16,48)}};
+    let samples=if foreground.is_some(){16}else if ranges.is_some(){96}else{if duration<=60.{((duration/1.6).ceil()as u32).clamp(8,32)}else{((duration/2.).ceil()as u32).clamp(16,48)}};
     let mut cmd=Command::new(py);
     cmd.args(["-I","-B"]).arg(helper).arg("--video").arg(path).arg("--model").arg(model)
         .arg("--duration").arg(format!("{duration:.6}")).arg("--max-samples").arg(samples.to_string())
         .arg("--classes").arg(labels).arg("--tiled");
     if let Some(ranges)=ranges{cmd.arg("--ranges").arg(serde_json::to_string(ranges).map_err(|_|"Invalid detector ranges")?);}
+    if let Some(regions)=foreground{if ranges.is_some()||yolox||portrait_recovery||companion.is_none(){return Ok(Err("invalid foreground detector route"))}cmd.arg("--foreground-regions").arg(serde_json::to_string(regions).map_err(|_|"Invalid detector tiles")?);}
     if portrait_recovery {if !yolox{return Ok(Err("invalid detector recovery route"))}cmd.arg("--portrait-recovery");}
     cmd.env_clear();
     for key in ["PATH","LD_LIBRARY_PATH","LANG","LC_ALL","SystemRoot"]{if let Some(x)=std::env::var_os(key){cmd.env(key,x);}}
     cmd.env("ORT_DISABLE_TELEMETRY","1").env("OMP_NUM_THREADS","2").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    if let Some(regions)=foreground{
+        // The exact tile helper owns a dedicated process group; FFmpeg
+        // descendants are terminated and the leader reaped on timeout/cancel
+        // or output-limit breach. Ordinary detector paths are unchanged.
+        #[cfg(unix)] cmd.process_group(0);
+        let mut child=match cmd.spawn(){Ok(v)=>v,Err(_)=>return Ok(Err("foreground detector could not start"))};
+        let result={
+          let task=async{
+            let out=child.stdout.take().ok_or("missing foreground output")?;
+            let mut bytes=Vec::new();out.take((MAX_OUTPUT+1)as u64).read_to_end(&mut bytes).await.map_err(|_|"foreground output unreadable")?;
+            if bytes.len()>MAX_OUTPUT{return Err("foreground output exceeded limit")}
+            if !child.wait().await.map_err(|_|"foreground inference incomplete")?.success(){return Err("foreground helper did not finish")}
+            let o=Observations::decode_model(&bytes,duration,&allowed,expected_model).map_err(|_|"invalid foreground observations")?;
+            if !foreground_tile_boxes_ok(&o,regions){return Err("foreground observations do not match exact tiles")}
+            Ok(o)
+          };
+          tokio::select!{biased;_=cancelled(cancel)=>Err(CANCELLED.into()),v=timeout(Duration::from_secs(112),task)=>Ok(v.unwrap_or(Err("foreground detector exceeded time limit")))}
+        };
+        if let Some(id)=child.id(){
+            #[cfg(unix)]{if let Ok(pid)=i32::try_from(id){if pid>1{unsafe{libc::kill(-pid,libc::SIGKILL);}}}}
+            let _=child.start_kill();
+            if !matches!(timeout(Duration::from_secs(3),child.wait()).await,Ok(Ok(_))){return Err("Foreground detector cancellation could not be reaped".into())}
+        }
+        return result
+    }
     let task=async{
         let mut child=cmd.spawn().map_err(|_|"detector helper could not start")?;
         let out=child.stdout.take().ok_or("missing detector output")?;
@@ -167,6 +225,13 @@ async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,companion:Option<
     tokio::select!{biased;_=cancelled(cancel)=>Err(CANCELLED.into()),v=timeout(Duration::from_secs(112),task)=>Ok(v.unwrap_or(Err("local detector exceeded time limit")))}
 }
 #[cfg(test)]mod tests{
+ #[test]fn foreground_regions_are_bounded_and_exact(){
+  let mut r=(0..5).map(|i|[1.+i as f64*0.20,0.4,0.4,0.5,0.6]).collect::<Vec<_>>();
+  assert!(foreground_regions_ok(10.,&r));assert!(!foreground_regions_ok(61.,&r));
+  let mut o=Observations{model:MODEL.into(),sample_count:5,display_width:1280,display_height:720,primary:Some(SubjectClass::Person),frames:r.iter().map(|x|FrameObservation{time:x[0],boxes:vec![ObservationBox{class_id:0,label:"person".into(),score:0.6,x1:0.42,y1:0.42,x2:0.48,y2:0.58}]}).collect()};
+  assert!(foreground_tile_boxes_ok(&o,&r));o.frames[1].time+=0.001;assert!(!foreground_tile_boxes_ok(&o,&r));o.frames[1].time=r[1][0];o.frames[1].boxes[0].x1=0.1;assert!(!foreground_tile_boxes_ok(&o,&r));
+  r[1][0]=r[0][0];assert!(!foreground_regions_ok(10.,&r));r[1][0]=1.2;r[1][3]=f64::NAN;assert!(!foreground_regions_ok(10.,&r));
+ }
  #[test]fn optional_portrait_recovery_is_exact_bounded_and_disjoint(){
   assert!(portrait_recovery_ranges_ok(50.007,&[(18.,20.6),(44.1,46.7)]));
   assert!(!portrait_recovery_ranges_ok(61.,&[(2.,4.)]));assert!(!portrait_recovery_ranges_ok(50.,&[(2.,2.7)]));

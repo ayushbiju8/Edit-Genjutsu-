@@ -149,6 +149,22 @@ def parse_times(log,duration,expected):
         raise ValueError("Incomplete local timestamp evidence")
     return pts
 
+def parse_exact_times(log,duration,requested):
+    config=re.findall(rb"Parsed_showinfo[^\n]*config in time_base: (\d+)/(\d+),",log)
+    if len(config)!=1:raise ValueError("Missing original timestamp timebase")
+    num,den=map(int,config[0])
+    if not 1<=num<=1000000000 or not 1<=den<=1000000000:raise ValueError("Invalid original timestamp timebase")
+    records=re.findall(rb"Parsed_showinfo[^\n]*\bn:\s*(\d+)\s+pts:\s*(-?\d+)\s+pts_time:([^\s]+)",log)
+    if len(records)!=len(requested):raise ValueError("Incomplete exact original timestamp evidence")
+    pts=[];last=-1
+    for i,((index,tick,shown),want) in enumerate(zip(records,requested)):
+        index,tick,shown=int(index),int(tick),float(shown)
+        t=tick*num/den
+        if index!=i or tick<=last or not math.isfinite(shown) or abs(shown-t)>0.001 or not 0<=t<duration or abs(t-want)>1e-7:
+            raise ValueError("Exact original timestamp mismatch")
+        last=tick;pts.append(t)
+    return pts
+
 def read_frame(pipe,selector,n,deadline):
     out=bytearray()
     while len(out)<n:
@@ -180,8 +196,33 @@ def parse_ranges(raw,duration):
         raise ValueError("Detector interval budget exceeds 60 seconds")
     return ranges
 
-def decoded_frames(path,duration,cap,w,h,deadline,consume,ranges=None):
-    if ranges:
+def parse_foreground_regions(raw,duration):
+    if raw is None:return None
+    if len(raw)>4096:raise ValueError("Foreground observation request exceeded bound")
+    result=json.loads(raw)
+    if not isinstance(result,list) or not 5<=len(result)<=16:
+        raise ValueError("Invalid foreground observations")
+    out=[]
+    for item in result:
+        if not isinstance(item,list) or len(item)!=5 or any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) for v in item):
+            raise ValueError("Invalid foreground observation")
+        t,l,y,r,b=map(float,item)
+        if not 0<=t<duration or (out and not .17-1e-6<=t-out[-1][0]<=.5+1e-6) or not (0<=l<r<=1 and 0<=y<b<=1 and .015<=r-l<=.5+1e-6 and .06<=b-y<=.75+1e-6):
+            raise ValueError("Invalid foreground geometry or timestamp")
+        out.append((t,l,y,r,b))
+    if not .8-1e-6<=out[-1][0]-out[0][0]<=5.0+1e-6:
+        raise ValueError("Invalid foreground observation duration")
+    return out
+
+def decoded_frames(path,duration,cap,w,h,deadline,consume,ranges=None,exact=None):
+    if exact is not None:
+        if ranges is not None or not 5<=len(exact)<=min(16,cap):
+            raise ValueError("Invalid exact source observation request")
+        wanted=output_cap=len(exact)
+        # Each target is an independently observed actual original PTS.
+        # The first frame at each threshold must verify exactly below.
+        expr="+".join(f"eq(selected_n,{i})*gte(t,{max(0.,t-1e-7):.9f})" for i,t in enumerate(exact))
+    elif ranges:
         total=sum(b-a for a,b in ranges)
         wanted=min(cap,max(1,math.ceil(total*5.)))
         step=max(0.18,total/wanted)
@@ -212,7 +253,7 @@ def decoded_frames(path,duration,cap,w,h,deadline,consume,ranges=None):
                     raw=read_frame(child.stdout,sel,w*h*3,deadline)
                     if raw is None:
                         break
-                    records.append(consume(raw))
+                    records.append(bytes(raw) if exact is not None else consume(raw))
                 if read_frame(child.stdout,sel,1,deadline) is not None:
                     raise ValueError("Unexpected extra raw video output")
             if child.wait(timeout=remaining(deadline)):
@@ -223,7 +264,7 @@ def decoded_frames(path,duration,cap,w,h,deadline,consume,ranges=None):
             log=err.read(512*1024+1)
             if len(log)>512*1024:
                 raise ValueError("Local timestamp log exceeded bound")
-            times=parse_times(log,duration,len(records))
+            times=parse_exact_times(log,duration,exact) if exact is not None else parse_times(log,duration,len(records))
             if ranges and any(not any(a-1e-6<=t<b+1e-6 for a,b in ranges) for t in times):
                 raise ValueError("Detector sample escaped requested source intervals")
         finally:
@@ -231,6 +272,9 @@ def decoded_frames(path,duration,cap,w,h,deadline,consume,ranges=None):
                 child.kill()
                 child.wait()
             child.stdout.close()
+    # Exact original ROI inference is deferred until every timestamp and
+    # the bounded complete byte sequence have been independently checked.
+    if exact is not None:records=[consume(raw) for raw in records]
     return [{"time":round(t,6),"boxes":box} for t,box in zip(times,records)]
 
 def resize_rgb(np,image,w,h):
@@ -363,9 +407,29 @@ def analyze(a):
     verified=verified_model(a.model)
     deadline=time.monotonic()+TOTAL_SECONDS
     dw,dh=probe(path,a.duration,deadline);w,h=sized(dw,dh,DECODE_SIDE if a.tiled else SIDE)
-    model=Detector(verified,classes,a.tiled)
-    ranges=parse_ranges(a.ranges,a.duration)
-    frames=decoded_frames(path,a.duration,a.max_samples,w,h,deadline,lambda raw:model.frame(raw,w,h,deadline),ranges)
+    regions=parse_foreground_regions(a.foreground_regions,a.duration)
+    if regions is not None:
+        # Selection-only independent detector tile on exact original
+        # observed geometry, never a rendered crop or a mixed track.
+        if a.ranges is not None or classes not in ((0,1),(0,37)) or a.duration>60. or not a.tiled or a.max_samples!=16 or not 1.5<=dw/dh<=2.0:
+            raise ValueError("Invalid foreground selection route")
+        model=Detector(verified,classes,False)
+        i=0
+        def tile(raw):
+            nonlocal i
+            if i>=len(regions):raise ValueError("Unexpected original observation")
+            _,l,y,r,b=regions[i];i+=1
+            cx,cy=(l+r)*w/2,(y+b)*h/2
+            extent=max(round(w*.20),min(w,h,math.ceil(max((r-l)*w,(b-y)*h)*1.6)))
+            x=max(0,min(w-extent,round(cx-extent/2)));q=max(0,min(h-extent,round(cy-extent/2)))
+            img=model.np.frombuffer(raw,model.np.uint8).reshape(h,w,3)
+            hits=model.detect(img[q:q+extent,x:x+extent],(x,q,extent,extent),(w,h),deadline,TILE_CONF)
+            return [{"class_id":cls,"label":CLASSES[cls],"score":round(score,6),"x1":round(rect[0],6),"y1":round(rect[1],6),"x2":round(rect[2],6),"y2":round(rect[3],6)} for cls,score,rect in hits if cls==0]
+        frames=decoded_frames(path,a.duration,a.max_samples,w,h,deadline,tile,exact=[r[0] for r in regions])
+    else:
+        model=Detector(verified,classes,a.tiled)
+        ranges=parse_ranges(a.ranges,a.duration)
+        frames=decoded_frames(path,a.duration,a.max_samples,w,h,deadline,lambda raw:model.frame(raw,w,h,deadline),ranges)
     check_unchanged(path,before)
     return {"model":MODEL,"sample_count":len(frames),"display_width":dw,"display_height":dh,"frames":frames}
 
@@ -377,6 +441,7 @@ def main():
     p.add_argument("--classes",default="person,bicycle,car,motorcycle")
     p.add_argument("--tiled",action="store_true",help="Enable bounded conditional spatial tiling")
     p.add_argument("--ranges",help="Bounded JSON list of selected disjoint source intervals (seconds)")
+    p.add_argument("--foreground-regions",help="Internal bounded exact original timestamps and normalized selection-only detector tiles")
     try:
         result=analyze(p.parse_args())
     except ImportError:

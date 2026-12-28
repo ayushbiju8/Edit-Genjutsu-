@@ -20,7 +20,7 @@ import {transitionAt,drawSceneTransition,drawCompositeTransition,isCompositeTran
 import {initVisualControls,syncVisualControls,visualInspectionBusy} from "./visual.mjs";
 import {initYoutubeReference,syncYoutubeReference} from "./youtube.mjs";
 import {initSources,syncSources,sourceBusy,syncSourceExport,scopedSubjectFitPayload,scopedSoundDesignPayload,scopedConciseEditPayload,conciseDurationIssue,scopedCoherentEditPayload,coherentBriefIssue,coherentDurationIssue,scopedSourceArcPayload,sourceArcBriefIssue} from "./sources.mjs";
-import {initProxyControls,syncProxyControls,proxyBusy,loadVisualAsset,seekVideo,loadStrictVideoFrame,releaseVisualCache,seekTarget,expectedVideoFrame} from "./proxy.mjs";
+import {initProxyControls,syncProxyControls,proxyBusy,loadVisualAsset,seekVideo,loadStrictVideoFrame,releaseVisualCache,seekTarget,expectedVideoFrame,decodeNativeOriginalImage,releaseNativeOriginalImage} from "./proxy.mjs";
 import {initAudioControls, refreshAudioControls, audioRoles, audioCaptionMode, trackForAsset, attachWaveform, syncAudioFades, readAudioFades, audioGainAt} from "./audio.mjs";
 import {drawSource,mediaLayers,fadeKeys,installMediaEffectsInspector,syncMediaEffectsInspector,readMediaEffects,reconcileCropKeyframes,clearStaleContextDetail} from "./effects.mjs";
 import {TimelineNavigator,clipFrames,snapFrames,dragClipFrames} from "./timeline.mjs";
@@ -429,19 +429,17 @@ async function loadNativeOriginalFrame(asset,clip,t,p){
  if(exportCancelled)throw Error('Export cancelled');
  const expected=expectedVideoFrame(timing,seekTarget(meta.duration,clip.source_in+t-clip.start));
  const ac=new AbortController();nativeFrameAbort=ac;const fetchDeadline=setTimeout(()=>ac.abort(),35000);
- let image,objectUrl;
+ let image;
  try{
   const response=await fetch(`/api/export/${exportId}/original-frame`,{method:'POST',signal:ac.signal,headers:{'x-eg-token':token,'x-eg-project':projectId,'content-type':'application/json'},body:JSON.stringify({output_frame:nativeOutputFrame,composition_frame:Math.round(t*p.fps),clip_id:clip.id,expected_index:expected.index})});
   if(!response.ok){const j=await response.json().catch(()=>({}));throw Error(j.error||'Native original frame decode failed');}
   if(response.headers.get('content-type')!=='image/png'||response.headers.get('x-eg-source-index')!==String(expected.index)||response.headers.get('x-eg-source-width')!==String(meta.width)||response.headers.get('x-eg-source-height')!==String(meta.height)||response.headers.get('x-eg-source-pts')===null||Math.abs(Number(response.headers.get('x-eg-source-pts'))-expected.pts)>1e-7||!Number.isFinite(Number(response.headers.get('x-eg-source-pts'))))throw Error('Native original frame metadata mismatch');
   const blob=await response.blob();if(blob.size<32||blob.size>32*1024*1024)throw Error('Native original frame exceeds image bounds');
   if(exportCancelled)throw Error('Export cancelled');
-  image=new Image();image.nativeOriginalVideo=true;objectUrl=URL.createObjectURL(blob);image.src=objectUrl;
-  let timer;try{await Promise.race([image.decode(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Native original frame image decode timed out')),10000)})])}finally{clearTimeout(timer)}
-  if(exportCancelled)throw Error('Export cancelled');
-  if(image.naturalWidth!==meta.width||image.naturalHeight!==meta.height)throw Error('Native original image dimensions mismatch');
+  image=await decodeNativeOriginalImage(blob,meta.width,meta.height,ac.signal);
+  if(exportCancelled){releaseNativeOriginalImage(image);throw Error('Export cancelled');}
   return image;
- }finally{clearTimeout(fetchDeadline);if(objectUrl)URL.revokeObjectURL(objectUrl);if(nativeFrameAbort===ac)nativeFrameAbort=null}
+ }finally{clearTimeout(fetchDeadline);if(nativeFrameAbort===ac)nativeFrameAbort=null}
 }
 // All composition profiles use the same 1080×1920 coordinates in preview and export.
 const layouts={
@@ -476,7 +474,7 @@ async function renderComposition(canvas,p,t,strict=false){
  // Seek and paint each layer in order, so overlapping clips of the same
  // video source cannot accidentally use the last clip's seek position.
  for(const media of layers){
-  if(media.asset_id){try{const asset=p.assets.find(x=>x.id===media.asset_id);if(!asset)throw Error('Unknown source');let loaded;if(strict&&asset.kind==='video'){loaded=exportVideoTiming?.[asset.id]?.native_original?await loadNativeOriginalFrame(asset,media,t,p):await loadStrictVideoFrame(asset,media.source_in+t-media.start,exportVideoTiming?.[asset.id],strictVideoCache,()=>exportCancelled)}else{loaded=await loadAsset(asset,strict);if(asset.kind==='video')await seekVideo(loaded,media.source_in+t-media.start,null);}if(loaded){drawSource(ctx,loaded,media,t,p.fps,spec,accent,canvas.width);continue}valid=false}catch(e){if(strict)throw e;valid=false;console.warn(e.message)}}
+  if(media.asset_id){try{const asset=p.assets.find(x=>x.id===media.asset_id);if(!asset)throw Error('Unknown source');let loaded;if(strict&&asset.kind==='video'){loaded=exportVideoTiming?.[asset.id]?.native_original?await loadNativeOriginalFrame(asset,media,t,p):await loadStrictVideoFrame(asset,media.source_in+t-media.start,exportVideoTiming?.[asset.id],strictVideoCache,()=>exportCancelled)}else{loaded=await loadAsset(asset,strict);if(asset.kind==='video')await seekVideo(loaded,media.source_in+t-media.start,null);}if(loaded){try{drawSource(ctx,loaded,media,t,p.fps,spec,accent,canvas.width)}finally{releaseNativeOriginalImage(loaded)}continue}valid=false}catch(e){if(strict)throw e;valid=false;console.warn(e.message)}}
   if(spec.fullBleed)drawCinemaShape(ctx,media,t,p.fps,media.color||accent,scene,spec);else shape(ctx,media,t,media.color||accent,p.fps,spec);
  }
  if(!layers.length&&!scene&&!spec.fullBleed){shape(ctx,{style:'orbit',start:0,motion:'drift',scale:1},t,accent,p.fps,spec)}
