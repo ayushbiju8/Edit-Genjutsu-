@@ -171,7 +171,7 @@ pub fn choose_closing_pair(pixels:&[u8],quality:&[f64],source:u32,len:u32,fps:u3
 /// A sampled visual-state transformation in one original source. Segments
 /// are (source-in frames, length frames); no identity or life-cycle claim.
 #[derive(Clone,Debug,PartialEq)]
-pub struct TransformationProof{pub segments:Vec<(u32,u32)>,pub score:f64,pub quality:f64}
+pub struct TransformationProof{pub segments:Vec<(u32,u32)>,pub score:f64,pub quality:f64,pub terminal_difference:Option<f64>}
 /// Absolute, comparable localized visual evidence at the requested exact
 /// frame budget. The caller explicitly authorizes choosing one source.
 /// No duration reduction, new media, motion synthesis, overlap or retime.
@@ -188,7 +188,7 @@ pub fn best_transform(pixels:&[u8],quality:&[f64],source:u32,len:u32,fps:u32,cut
  };
  let mut continuous:Option<TransformationProof>=None;
  for (s,q,ids) in windows(len,96,5){let score=state_score_policy(pixels,&ids,true);if score<0.04{continue}
-  if continuous.as_ref().is_none_or(|p|score>p.score+1e-9){continuous=Some(TransformationProof{segments:vec![(s,len)],score,quality:q});}
+  if continuous.as_ref().is_none_or(|p|score>p.score+1e-9){continuous=Some(TransformationProof{segments:vec![(s,len)],score,quality:q,terminal_difference:None});}
  }
  if cuts.is_empty()||cuts.len()>16||len<fps*3||len>fps*7{return continuous}
  let min=(3*fps).div_ceil(2);let step=(fps/2).max(1);if min*2>len{return continuous}
@@ -197,10 +197,21 @@ pub fn best_transform(pixels:&[u8],quality:&[f64],source:u32,len:u32,fps:u32,cut
  for l in splits{let r=len-l;let a=windows(l,32,3);let b=windows(r,32,3);let mut proposals=Vec::new();
   for(i,(s,_,_))in a.iter().enumerate(){for(j,(t,_,_))in b.iter().enumerate(){let end=*s+l;if *t<end+fps/2||*t-end>fps*30||!cuts.iter().any(|&(lo,hi)|end<=lo&&hi<=*t){continue}proposals.push((i,j));}}
   let stride=proposals.len().div_ceil(256).max(1);
-  for (i,j) in proposals.into_iter().step_by(stride){let(s,qa,ids_a)=&a[i];let(t,qb,ids_b)=&b[j];let score=(pair_state_score(pixels,ids_a,ids_b)-0.02).max(0.);if score<0.04||continuous.as_ref().is_some_and(|p|score<p.score+0.04){continue}
-   let segments=vec![(*s,l),(*t,r)];let q=(*qa*l as f64+*qb*r as f64)/len as f64;
+  for (i,j) in proposals.into_iter().step_by(stride){let(s,qa,ids_a)=&a[i];let(t,qb,ids_b)=&b[j];let score=(pair_state_score(pixels,ids_a,ids_b)-0.02).max(0.);if score<0.04{continue}
+   let segments=vec![(*s,l),(*t,r)];let q=(*qa*l as f64+*qb*r as f64)/len as f64;let mut terminal_difference=None;
+   if let Some(p)=&continuous{
+    if score<p.score+0.04{
+     // Near-tie preference does not weaken the independent pair proof:
+     // require positive absolute/relative score gain AND stronger measured
+     // later terminal state, with no quality loss or reused terminal samples.
+     let (old_start,old_len)=p.segments[0];let old_end=old_start+old_len;
+     if score<p.score+0.025||score<p.score*1.10||q+0.025<p.quality||*t<old_end+fps/4{continue}
+     let prior=selected_samples(n,source,old_start,old_len);let terminal=terminal_difference_score(pixels,&prior,ids_b);
+     if terminal<0.10||terminal<p.score*0.35{continue}terminal_difference=Some(terminal);
+    }
+   }
    let earlier=|p:&TransformationProof|(segments[0].0,segments[1].0,segments[0].1)<(p.segments[0].0,p.segments[1].0,p.segments[0].1);
-   if pair.as_ref().is_none_or(|p|score>p.score+1e-9||(score-p.score).abs()<=1e-9&&earlier(p)){pair=Some(TransformationProof{segments,score,quality:q});}
+   if pair.as_ref().is_none_or(|p|score>p.score+1e-9||(score-p.score).abs()<=1e-9&&(terminal_difference.unwrap_or(0.)>p.terminal_difference.unwrap_or(0.)+1e-9||(terminal_difference.unwrap_or(0.)-p.terminal_difference.unwrap_or(0.)).abs()<=1e-9&&earlier(p))){pair=Some(TransformationProof{segments,score,quality:q,terminal_difference});}
   }
  }pair.or(continuous)
 }
@@ -223,5 +234,56 @@ pub fn best_transform(pixels:&[u8],quality:&[f64],source:u32,len:u32,fps:u32,cut
   let growth=packed(30,|i,x,y|if center(x,y){80+(i.saturating_sub(15).min(10)*14)as u8}else{80});let mut bad=q.clone();bad[12..].fill(0.55);assert!(best_transform(&growth,&bad,450,150,30,&[(180,195)],0).is_none());
   let tiny_phases=(30..450).step_by(30).map(|s|(s,s+2)).collect::<Vec<_>>();assert!(best_transform(&growth,&q,450,150,30,&tiny_phases,0).is_none());
   assert!(best_transform(&growth,&q,450,150,30,&[(200,180)],0).is_none());assert!(best_transform(&growth,&q,450,451,30,&[],0).is_none());
+ }
+}
+
+/// Independently compare a previously verified continuous terminal state
+/// with actual later closing samples. No claim of same identity/completion.
+fn terminal_difference_score(pixels:&[u8],prior:&[usize],closing:&[usize])->f64{
+ if prior.len()<2||closing.len()<3||closing.len()>62||prior.last()>=closing.first(){return 0.}
+ let ids=prior[prior.len()-2..].iter().chain(closing).copied().collect::<Vec<_>>();let n=ids.len();
+ let frame=|j:usize|&pixels[ids[j]*PIXELS..(ids[j]+1)*PIXELS];
+ let early=(0..PIXELS).map(|i|(frame(0)[i]as f64+frame(1)[i]as f64)/510.).collect::<Vec<_>>();
+ let late=(0..PIXELS).map(|i|(frame(n-2)[i]as f64+frame(n-1)[i]as f64)/510.).collect::<Vec<_>>();
+ let mut ring=Vec::with_capacity(PIXELS);let offsets=(0..n).map(|j|{ring.clear();ring.extend((0..PIXELS).filter(|&i|border(i)).map(|i|frame(j)[i]as f64/255.-early[i]));median(&mut ring)}).collect::<Vec<_>>();
+ let offset=(offsets[n-2]+offsets[n-1])*0.5;
+ let delta=(0..PIXELS).map(|i|late[i]-early[i]-offset).collect::<Vec<_>>();
+ let outer_n=(0..PIXELS).filter(|&i|border(i)).count();let outer=(0..PIXELS).filter(|&i|border(i)).map(|i|delta[i].abs()).sum::<f64>()/outer_n as f64;if outer>0.05{return 0.}
+ let mut patches=Vec::new();for size in [8usize,12,16]{for cy in (16..=48).step_by(4){for cx in (16..=48).step_by(4){
+  let mut p=Patch{cx,cy,size,score:0.};let count=indices(p).filter(|&i|delta[i].abs()>0.03).count();let d=indices(p).map(|i|delta[i].abs()).sum::<f64>()/(size*size)as f64;
+  if count<6||count*10<size*size||d<0.10||d<1.4*outer{continue}p.score=d*(1.-0.45*(outer/(d+0.001)).clamp(0.,1.));patches.push(p);
+ }}}
+ patches.sort_by(|a,b|b.score.total_cmp(&a.score).then(a.size.cmp(&b.size)).then(a.cy.cmp(&b.cy)).then(a.cx.cmp(&b.cx)));
+ for p in patches.into_iter().take(24){let norm=indices(p).map(|i|delta[i]*delta[i]).sum::<f64>();if norm<1e-8{continue}
+  let corr=|j:usize,i:usize|frame(j)[i]as f64/255.-early[i]-offsets[j];
+  let proj=(0..n).map(|j|indices(p).map(|i|corr(j,i)*delta[i]).sum::<f64>()/norm).collect::<Vec<_>>();
+  let local=indices(p).map(|i|delta[i].abs()).sum::<f64>()/(p.size*p.size)as f64;
+  let mut min_cross=1.0_f64;for j in [0,1]{for k in [n-2,n-1]{min_cross=min_cross.min(indices(p).map(|i|(corr(j,i)-corr(k,i)).abs()).sum::<f64>()/(p.size*p.size)as f64);}}
+  if proj[..2].iter().any(|v|v.abs()>0.25)||proj[n-2..].iter().any(|v|(v-1.).abs()>0.25)||min_cross<0.75*local{continue}
+  // Evidence must progress inside the later clip; a difference between
+  // disconnected static images or one transient flash isn't enough.
+  let(mut positive,mut back,mut jump)=(0usize,0.0_f64,0.0_f64);for w in proj[2..].windows(2){let d=w[1]-w[0];if d>0.07{positive+=1}back+=(-d).max(0.);jump=jump.max(d);}
+  if positive<2||proj[n-1]-proj[2]<0.15||back>0.40||jump>0.68{continue}if translation_veto(&early,&late){return 0.}return p.score;
+ }0.
+}
+#[cfg(test)]mod terminal_evidence_tests{
+ use super::*;
+ fn packed(n:usize,f:impl Fn(usize,usize,usize)->u8)->Vec<u8>{let mut a=Vec::with_capacity(n*PIXELS);for i in 0..n{for y in 0..SIDE{for x in 0..SIDE{a.push(f(i,x,y))}}}a}
+ fn center(x:usize,y:usize)->bool{(28..36).contains(&x)&&(28..36).contains(&y)}
+ #[test]fn terminal_positive_vs_equal_flash_exposure_translation(){
+  let ids=[0,1];let late=[2,3,4,5,6];
+  let positive=packed(7,|i,x,y|if center(x,y){[80,80,105,128,148,171,173][i]}else{80});assert!(terminal_difference_score(&positive,&ids,&late)>=0.10);
+  let equal=packed(7,|_,x,y|if center(x,y){160}else{80});assert_eq!(terminal_difference_score(&equal,&ids,&late),0.);
+  let flash=packed(7,|i,x,y|if i==6&&center(x,y){245}else{80});assert_eq!(terminal_difference_score(&flash,&ids,&late),0.);
+  let exposure=packed(7,|i,x,y|if center(x,y){100+(i*10)as u8}else{60+(i*10)as u8});assert_eq!(terminal_difference_score(&exposure,&ids,&late),0.);
+  let pan=packed(7,|i,x,y|{let shift=i.saturating_sub(1).min(4);if (28+shift..36+shift).contains(&x)&&(28..36).contains(&y){220}else{80}});assert_eq!(terminal_difference_score(&pan,&ids,&late),0.);
+  assert_eq!(terminal_difference_score(&positive,&[0,1,3],&late),0.);
+ }
+ #[test]fn coherent_near_tie_pair_has_independent_later_state(){
+  let a=packed(30,|i,x,y|{
+   if (24..32).contains(&x)&&(24..32).contains(&y){80+(i.min(9)*10)as u8}
+   else if (40..48).contains(&x)&&(32..40).contains(&y)&&i>=13{(125+((i-13)*12)).min(175)as u8}else{80}
+  });let q=vec![0.9;30];let p=best_transform(&a,&q,450,150,30,&[(180,195)],0).expect("supported positive transformation");
+  assert_eq!(p.segments.len(),2);assert_eq!(p.segments.iter().map(|s|s.1).sum::<u32>(),150);assert!(p.segments[0].0+p.segments[0].1+15<=p.segments[1].0);assert!(p.terminal_difference.is_some_and(|v|v>=0.10));assert!(p.score<0.354&&p.score>0.338);
  }
 }

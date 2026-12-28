@@ -2880,6 +2880,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
             }
         }
         let (k,n,proof)=winner.ok_or("No candidate supplied a verified coherent visual transformation; previous edit kept")?;
+        if let Some(terminal)=proof.terminal_difference{job_event(a,"QA","planning",&format!("A near-tie two-interval edit retains stronger independently measured later visual-state evidence {:.3}; no inferred completion or identity.",terminal)).await;}
         job_event(a,"QA","planning",&format!("Selected one of {} original candidates: {:.2}s, {} interval(s), localized state-change cue {:.3}; other sources kept in the project. No biological stage or identity inferred.",visuals.len(),n as f64/fps,proof.segments.len(),proof.score)).await;
         let identity=identities.into_iter().nth(k).ok_or("Missing coherent source identity")?;
         identity.verify_identity(&a.root,&visuals[k])?;

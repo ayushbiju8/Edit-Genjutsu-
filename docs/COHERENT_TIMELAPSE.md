@@ -35,3 +35,10 @@ The optional smart subject-safe fit can independently use its verified local
 saliency helper for eligible exact intervals; otherwise source context is
 retained. No model download or cloud API is necessary for transformation
 selection.
+
+An independently supported two-interval result can win a narrow score
+comparison only if it has greater measured state change and a later terminal
+state independently shows substantial persistent localized change. The base
+two-interval proof, measured discontinuity bounds and frame/quality guards
+remain required. The reported terminal cue is separate evidence, not a
+biological completion or continuous-identity claim.
