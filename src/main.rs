@@ -1,3 +1,4 @@
+#![cfg_attr(test, recursion_limit = "256")]
 mod audio;
 mod creative_qa;
 mod creative_repair;
@@ -39,6 +40,7 @@ mod sources;
 mod sports;
 mod sports_build;
 mod stock_video;
+mod commons_video;
 mod transcribe;
 mod transitions;
 mod typography;
@@ -2073,10 +2075,10 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
         job_event(a,"Cut","planning",&format!("Replaced {} repeated crop layouts with detector-supported distinct nearby source windows, preserving duration and source gaps",rhythm.diversity_replaced)).await;
     }
     if rhythm.existing_cut_splits>0{
-        job_event(a,"Cut","planning",&format!("Exposed {} corroborated existing original cut boundaries without changing any selected source frame or duration; sampled framing rechecked per exact core.",rhythm.existing_cut_splits)).await;
+        job_event(a,"Cut","planning",&format!("Exposed {} corroborated existing original cut boundaries before the final duration decision; the split itself did not change source frames, and sampled framing was rechecked per core.",rhythm.existing_cut_splits)).await;
     }
     if rhythm.ending_trim_frames>0{
-        job_event(a,"Cut","planning",&format!("Excluded {:.2}s at the measured static graphic ending while retaining the exact requested duration.",rhythm.ending_trim_frames as f64/fps as f64)).await;
+        job_event(a,"Cut","planning",&format!("Excluded {:.2}s of measured static end graphics from source eligibility before the final duration decision.",rhythm.ending_trim_frames as f64/fps as f64)).await;
     }
     if rhythm.opening_trim_frames>0{
         job_event(a,"Cut","planning",&format!("Omitted {:.2}s of a high-confidence static sparse raw opening card while retaining the selected duration.",rhythm.opening_trim_frames as f64/fps as f64)).await;

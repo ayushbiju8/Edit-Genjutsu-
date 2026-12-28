@@ -784,7 +784,7 @@ async fn revalidate(c: &Client, chosen: &[Candidate]) -> Result<(), String> {
     let current = commons_pages(c, &pageids).await?;
     rechecked(chosen, &current)
 }
-fn sha_matches(bytes: &[u8], expected: &str) -> bool {
+pub(crate) fn sha_matches(bytes: &[u8], expected: &str) -> bool {
     // MediaWiki stores SHA-1 in base36; current API typically exposes hex.
     // Match either representation of the exact returned content digest.
     let h = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, bytes);

@@ -1,4 +1,4 @@
-# Optional Pexels stock video
+# Licensed silent stock video
 
 Set your own free Pexels API key as `EG_PEXELS_KEY` in the local server environment before starting Edit Genjutsu. Do not commit it or paste it into the web UI. The key is supplied only to the fixed Pexels REST API. In **Media → Find web media**, choose **Pexels silent stock videos**. Search with a public topic, review source pages/credits, then select up to three results. Find + generate uses the same explicit topic and editable workflow.
 
@@ -18,3 +18,10 @@ Official references:
 Tests use original synthetic MP4 files and synthetic API response data. No live API key or third-party media download is needed. Live Pexels access remains unverified until a user configures their own key.
 
 On Linux with a system Tesseract 5 installation at `/usr/bin/tesseract` and English language data, smart stock-video framing can also run an optional, local **source-text veto**. At five fixed points in the exact selected interval, bounded OCR examines the original display-oriented frame (ordinary grayscale and one fixed high-luminance rendering). A corroborated high-confidence text line that the proposed crop/panel would clip retains the complete original foreground instead. It does not transcribe or remove source titles, send frames/text to a provider, change selected timing, alter manually chosen fit, or guarantee all-frame text preservation. OCR missing, unsupported, timed out, or inconclusive is reported as unverified; the existing subject-geometry policy remains. No new bundled dependency.
+
+
+## Keyless Wikimedia Commons originals
+
+Choose **Wikimedia Commons original silent videos (no API key)** in Find web media, then enter a short public topic. Only that topic is sent to the fixed Commons search API. The editor does not send project assets, file names, prompts containing private details, or any API key. Search is deliberately restrictive and bounded: at most five results, original VP8 WebM, 1–30 seconds, maximum 16 MiB and 1920×1080 pixel budget (either orientation). An eligible result needs explicit authoritative GetID3 single VP8 stream metadata with no audio fields or warnings, matching dimensions/duration/size, canonical original and source-page URLs, a published original SHA-1, explicit supported reusable license, creator credit and no declared restrictions. Metadata can be incomplete; the editor declines unsupported or incomplete items, and may find no result. A suitable result is not proof of copyright ownership or a guarantee that footage is compelling.
+
+Search & review displays original source and license links; only selected opaque IDs can be imported. Find + generate explicitly authorizes up to three suggested results in the current revision to be imported and used in an editable local montage. Both flows recheck the selected Commons page IDs together before media download, refuse changed metadata, require full original HTTP response/size/SHA-1, and probe and fully decode one regular video-only stream locally. Bytes are not transcoded. Preview/export remains subject to actual supported browser/native decoder formats. No Commons-to-Pexels fallback, no YouTube downloads, and no general URL download. Keep the source-credit sidecar and review source rights before posting. Rate limits and provider errors are shown without automatic retries.
