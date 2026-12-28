@@ -1531,16 +1531,16 @@ fn select_supported_rhythm(values:&[f64],source:u32,target:u32,fps:u32,protected
     result
 }
 pub async fn analyze(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,cancel:&AtomicBool)->Result<FootagePlan,String>{
-    analyze_inner(root,asset,fps,requested_frames,None,cancel,None,0.,None,false).await.map(|(plan,_,_)|plan)
+    analyze_inner(root,asset,fps,requested_frames,None,cancel,None,0.,None,false,true).await.map(|(plan,_,_)|plan)
 }
 pub async fn analyze_with_brief(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:&str,cancel:&AtomicBool)->Result<(FootagePlan,crate::semantic::Report),String>{
-    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,None,0.,None,false).await.map(|(plan,report,_)|(plan,report))
+    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,None,0.,None,false,true).await.map(|(plan,report,_)|(plan,report))
 }
 /// Reference-inspired cadence only; raw source salience/semantic and
 /// boundary quality analysis are reused. No reference media or exact
 /// shot boundaries enter this function.
 pub async fn analyze_with_style(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:&str,cancel:&AtomicBool,target_shot_seconds:f64,confidence:f64,tempo_fractions:[f64;4])->Result<(FootagePlan,crate::semantic::Report),String>{
-    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions,fast_abrupt_target:None,hook_priority:false}),0.,None,false).await.map(|(plan,report,_)|(plan,report))
+    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions,fast_abrupt_target:None,hook_priority:false}),0.,None,false,true).await.map(|(plan,report,_)|(plan,report))
 }
 /// Counts compare against the unchanged native cadence result; these are
 /// measured proximity hints, not beat detection or a guarantee of musicality.
@@ -1738,7 +1738,85 @@ fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
     }else{(baseline,report)}
 }
 pub async fn analyze_with_style_and_rhythm(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:&str,cancel:&AtomicBool,target_shot_seconds:f64,confidence:f64,tempo_fractions:[f64;4],rhythm_strength:f64,fast_abrupt_target:Option<f64>,hook_priority:bool,detector_aspect:Option<f64>,smart_fit:bool)->Result<(FootagePlan,crate::semantic::Report,RhythmReport),String>{
-    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions,fast_abrupt_target,hook_priority}),rhythm_strength,detector_aspect,smart_fit).await
+    analyze_inner(root,asset,fps,requested_frames,Some(brief),cancel,Some(ReferenceCadence{target_seconds:target_shot_seconds,confidence,tempo_fractions,fast_abrupt_target,hook_priority}),rhythm_strength,detector_aspect,smart_fit,true).await
+}
+
+
+pub fn portrait_keep_sequence(brief:&str)->bool{
+ let b=brief.to_ascii_lowercase(); ["uncut","no cuts","no cutting","do not cut","don't cut","without cuts","no trim","no trimming","do not trim","don't trim","one continuous shot","uninterrupted","full length","full-length","entire video","keep entire","full footage","keep all footage","keep the whole video","whole video","keep original sequence","keep the original sequence","preserve original sequence","preserve the original sequence"].iter().any(|p|b.contains(p))
+}
+fn portrait_keep_entire(brief:&str)->bool{
+ let b=brief.to_ascii_lowercase();
+ ["full length","full-length","entire video","keep entire","full footage","keep all footage","keep the whole video","whole video"].iter().any(|p|b.contains(p))
+}
+pub fn portrait_subject_allowed(brief:&str)->bool{
+ let b=brief.to_ascii_lowercase();!portrait_keep_sequence(brief)&&crate::visual::permits_automatic_fit(brief)&&!crate::reference_motion_disabled(brief)&&
+ !["full context","keep whole","keep entire","wide shot","wide view","no reframing","no reframe","birthday","no people","without people","no subject first","no subject-first","not subject first","not subject-first","do not prioritize the subject","don't prioritize the subject","do not prioritize subject","don't prioritize subject","no climber","without climber","no athlete","without athlete","no car","without car","no motorcycle","without motorcycle","no bicycle","without bicycle"].iter().any(|p|b.contains(p))
+ &&crate::detection::class_for_brief(brief).is_some_and(|c|c!=crate::detection::SubjectClass::Bovine)
+}
+/// A final contextual view is an explicit editorial instruction, not a
+/// lower-confidence crop. Never let the optional crop override it.
+pub fn portrait_preserve_ending(brief:&str)->bool{
+ let b=brief.to_ascii_lowercase();
+ ["keep the final context","keep final context","wide ending","wide final shot","scenic reveal","landscape reveal","pull back","pull-back","zoom out","establishing ending"].iter().any(|p|b.contains(p))
+}
+pub struct PortraitHighlightProofs{
+ pub cores:Vec<Option<crate::subject_track::VerifiedShot>>,
+ pub samples:u32,pub box_samples:usize,pub companion:bool,
+ pub note:&'static str,
+ path:PathBuf,original:std::fs::Metadata,
+}
+impl PortraitHighlightProofs{
+ pub fn verify_identity(&self,root:&Path,asset:&Asset)->Result<(),String>{
+  let path=source_path(root,asset)?;
+  if path!=self.path||!std::fs::symlink_metadata(&path).is_ok_and(|m|crate::native_original::same_identity(&self.original,&m)){return Err("Original footage changed during portrait analysis; previous edit kept".into())}Ok(())
+ }
+}
+/// Explicit portrait Highlights uses no reference measurements. Exact duration
+/// and chronological original cores are preserved. Fresh local dense samples
+/// authorize only matching cut-clear cores with positive OCR clearance.
+pub async fn analyze_highlights_portrait(root:&Path,asset:&Asset,fps:u32,requested:u32,brief:&str,cancel:&AtomicBool)->Result<(FootagePlan,crate::semantic::Report,PortraitHighlightProofs),String>{
+ let path=source_path(root,asset)?;let original=std::fs::symlink_metadata(&path).map_err(|_|"Original footage unavailable")?;
+ let allowed=portrait_subject_allowed(brief);
+ let cadence=allowed.then_some(ReferenceCadence{target_seconds:2.65,confidence:0.,tempo_fractions:[0.;4],fast_abrupt_target:None,hook_priority:true});
+ // The user's explicit portrait subject-safe option is an editorial
+ // subject-first preference for a supported literal topic, not a
+ // detected event or a reconstructed reference. Keep the original brief
+ // unchanged in the project; only local analysis receives this cue.
+ let editorial_brief=if allowed&&!subject_first_requested(brief){format!("{brief}. Subject first.")}else{brief.to_owned()};
+ let (mut plan,report,rhythm)=analyze_inner(root,asset,fps,requested,Some(&editorial_brief),cancel,cadence,0.,allowed.then_some(9./16.),allowed,false).await?;
+ if plan.duration_frames!=requested.min(plan.source_frames)||rhythm.quality_trim_frames!=0{return Err("Portrait Highlights exact-duration audit failed; previous edit kept".into())}
+ if portrait_keep_entire(brief)&&requested<plan.source_frames{return Err("The requested duration cannot retain the entire original; choose a longer duration. Previous edit kept.".into())}
+ if portrait_keep_sequence(brief){plan.shots=vec![Shot{source_in_frames:0,frames:plan.duration_frames,score:0.}];}
+ let mut proof=PortraitHighlightProofs{cores:vec![None;plan.shots.len()],samples:0,box_samples:0,companion:false,note:"No explicit supported subject-first portrait request; full source retained",path:path.clone(),original};
+ proof.verify_identity(root,asset)?;
+ if !allowed||plan.display_aspect<=9./16.+0.01{return Ok((plan,report,proof))}
+ let verified=async{
+  let Some(class)=crate::detection::class_for_brief(brief)else{return Ok::<_,String>(())};
+  let companion=crate::detection::companion_for_brief(brief);proof.companion=companion.is_some();
+  proof.note="Optional subject model, continuity or source OCR did not establish a safe portrait crop";
+  let info=metadata(&path,cancel).await?;let aspect=display_aspect(&info)?;
+  let duration=crate::proxy::video_duration(&info)?.min(asset.duration);
+  if !duration.is_finite()||duration<0.5||duration>MAX_SOURCE_SECONDS||(aspect/plan.display_aspect-1.).abs()>0.001||(duration*fps as f64+1e-6).floor() as u32!=plan.source_frames{return Err("Original portrait source metadata changed; previous edit kept".into())}
+  let cuts=match source_discontinuities(&path,duration,plan.source_frames,fps,cancel).await{Ok(c)=>c,Err(e) if e==CANCELLED=>return Err(e),Err(_)=>return Ok(())};
+  let preserve_ending=portrait_preserve_ending(brief);
+  // Bounded exact core subset: first at most six cut-safe cores of 0.8–7s.
+  let cores=plan.shots.iter().enumerate().filter(|(i,s)|!(preserve_ending&&*i+1==plan.shots.len())&&s.frames>=fps*4/5&&s.frames<=fps*7&&source_window_clear(&cuts,s.source_in_frames,s.frames)).take(6).collect::<Vec<_>>();
+  if cores.is_empty(){return Ok(())}
+  let ranges=cores.iter().map(|(_,s)|(s.source_in_frames as f64/fps as f64,(s.source_in_frames+s.frames) as f64/fps as f64)).collect::<Vec<_>>();
+  let canonical=path.canonicalize().map_err(|_|"Original portrait source unavailable")?;
+  let obs=match crate::detection::infer_ranges_with_companion(&canonical,duration,class,companion,&ranges,cancel).await?{Ok(o)=>o,Err(reason)=>{proof.note=reason;return Ok(())}};
+  proof.samples=obs.sample_count;proof.box_samples=obs.frames.iter().filter(|f|f.boxes.iter().any(|b|b.class_id==class.id())).count();
+  if obs.primary!=Some(class)||(obs.aspect()/aspect-1.).abs()>0.025{return Ok(())}
+  for(i,s)in cores{
+   let lo=s.source_in_frames as f64/fps as f64;let d=s.frames as f64/fps as f64;
+   let Some(v)=crate::subject_track::verify_shot(&obs,9./16.,lo,d,fps,true).filter(|v|crate::scoped_fit::complete_track(v,companion.is_some()))else{continue};
+   if scoped_text_veto(&path,&info,aspect,9./16.,lo,d,fps,&v,cancel).await?==Some(false){proof.cores[i]=Some(v);}
+  }
+  if proof.cores.iter().any(|v|v.is_some()){proof.note="At least one exact core passed sampled focal-track and bounded OCR clearance";}Ok(())
+ }.await;
+ proof.verify_identity(root,asset)?;stopped(cancel)?;verified?;
+ Ok((plan,report,proof))
 }
 
 async fn raw_subject_cues(path:&Path,duration:f64,cancel:&AtomicBool)->Result<Vec<f64>,String>{
@@ -2285,7 +2363,7 @@ fn fair_middle_pool(pool:Vec<(usize,Shot)>,fps:u32)->Vec<(usize,Shot)>{
         budget+=s.frames;true
     }).take(6).collect()
 }
-async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:Option<&str>,cancel:&AtomicBool,cadence:Option<ReferenceCadence>,rhythm_strength:f64,detector_aspect:Option<f64>,smart_fit:bool)->Result<(FootagePlan,crate::semantic::Report,RhythmReport),String>{
+async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brief:Option<&str>,cancel:&AtomicBool,cadence:Option<ReferenceCadence>,rhythm_strength:f64,detector_aspect:Option<f64>,smart_fit:bool,allow_quality_trim:bool)->Result<(FootagePlan,crate::semantic::Report,RhythmReport),String>{
     stopped(cancel)?;
     if ![24,25,30].contains(&fps)||requested_frames==0||requested_frames>120*fps{
         return Err("Choose a valid footage duration and project frame rate".into());
@@ -2713,7 +2791,7 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
     // option. Preserve every earlier verified core, and shorten only the
     // final unverified source interval if an independently dominant person
     // aperture can replace it. The default exact-duration path never trims.
-    if !has_audio&&smart_fit&&target==requested_frames&&cadence.is_some_and(|c|c.hook_priority)&&brief.is_some_and(quality_duration_requested)
+    if allow_quality_trim&&!has_audio&&smart_fit&&target==requested_frames&&cadence.is_some_and(|c|c.hook_priority)&&brief.is_some_and(quality_duration_requested)
         &&rhythm_report.existing_cut_splits>0&&shots.len()>=2&&rhythm_report.verified_framing.len()==shots.len()
         &&rhythm_report.verified_framing.last().is_some_and(|v|v.is_none())
         &&rhythm_report.verified_framing[..shots.len()-1].iter().all(|v|v.as_ref().is_some_and(|v|crate::scoped_fit::complete_track(v,false)))
@@ -2747,6 +2825,23 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn portrait_subject_policy_honors_explicit_context(){
+        assert!(super::portrait_subject_allowed("subject first climber hard cuts"));
+        assert!(super::portrait_subject_allowed("Ice climbing hard cuts"));
+        assert!(!super::portrait_subject_allowed("Ice climbing, do not prioritize the subject"));
+        assert!(super::portrait_keep_sequence("keep original sequence"));
+        for phrase in ["do not cut","don't cut","without cuts","no trim","one continuous shot","uninterrupted"]{assert!(super::portrait_keep_sequence(phrase));assert!(!super::portrait_subject_allowed(&format!("Ice climbing {phrase}")));}
+        assert!(super::portrait_keep_entire("keep the whole video"));
+        assert!(!super::portrait_keep_entire("no cuts"));
+        for brief in ["tiny wildlife in motion","subject first climber no crop","subject first climber full context","subject first bison","subject first birthday","subject first climber keep entire"]{
+            assert!(!super::portrait_subject_allowed(brief),"{brief}");
+        }
+        assert!(super::portrait_preserve_ending("subject first climber wide ending"));
+        assert!(super::portrait_preserve_ending("subject first climber keep the final context"));
+        assert!(!super::portrait_preserve_ending("subject first climber hard cuts"));
+    }
     #[test]
     fn coherent_source_identity_rejects_replaced_winner(){
         let root=std::env::temp_dir().join(format!("eg-coherent-{}",uuid::Uuid::new_v4().simple()));

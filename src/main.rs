@@ -704,6 +704,8 @@ struct Generate {
     #[serde(default)]
     footage_asset_id: Option<String>,
     #[serde(default)]
+    highlights_portrait: bool,
+    #[serde(default)]
     sports_dataset: Option<sports::SportsDataset>,
     #[serde(default)]
     sports_build_mode:sports_build::BuildMode,
@@ -792,6 +794,7 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
     if g.provider != "local" && g.local_design != typography::LocalDesign::Classic {
         return Err(err("Local design preset requires the local planner"));
     }
+    highlights_portrait_scope(&g).map_err(err)?;
     let skills = job_skills(&a.root, &g.provider, &g.skill_selections, g.share_skills).map_err(err)?;
     let data_plan = if g.local_design == typography::LocalDesign::DataStory {
         if g.provider != "local" || !g.data_story_confirmed || !skills.is_empty() || g.share_skills
@@ -1528,6 +1531,11 @@ fn imported_video(asset: &Asset) -> bool {
     asset.kind == "video" && asset.source.is_none() && asset.efhub_capture.is_none()
 }
 
+fn highlights_portrait_scope(g:&Generate)->Result<(),String>{
+    if g.highlights_portrait&&(g.provider!="local"||g.local_design!=typography::LocalDesign::Highlights||g.visual_asset_ids.is_some()){
+        return Err("Portrait Highlights requires the local Highlights theme and an imported original video".into());
+    }Ok(())
+}
 fn highlight_source(assets: &[Asset], g: &Generate) -> Result<Option<Asset>, String> {
     use typography::LocalDesign;
     let explicit = g.local_design == LocalDesign::Highlights || g.footage_asset_id.is_some();
@@ -1798,8 +1806,10 @@ fn compose_highlight_with_handles(
         return Err("The local footage analysis produced no valid edit of at least one second".into());
     }
     let title = highlight_title(&g.brief);
+    let landscape=plan.landscape&&!g.highlights_portrait;
+    let no_title=g.highlights_portrait&&reference_phrase(&g.brief,&["no title","no titles","no text","without title","without titles","without text"]);
     let mut next = snapshot.apply(Command::Reset {
-        title: title.into(), duration, brief: g.brief.clone(),
+        title: if g.highlights_portrait&&title=="Highlights"{"Portrait edit"}else{title}.into(), duration, brief: g.brief.clone(),
     })?;
     if let Some(audio) = source_audio {
         next = next.apply(Command::AddAsset { asset: audio.clone() })?;
@@ -1807,7 +1817,7 @@ fn compose_highlight_with_handles(
     let mut start_frames: u32 = 0;
     let mut previous_source_end: u32 = 0;
     let mut starts = Vec::with_capacity(plan.shots.len());
-    let eligible=highlight_dissolve_handles(plan,&g.brief,snapshot.fps);
+    let eligible=if g.highlights_portrait&&reference_hard_cut_requested(&g.brief){vec![0;plan.shots.len()]}else{highlight_dissolve_handles(plan,&g.brief,snapshot.fps)};
     // A reviewed mixture may only *remove* otherwise valid native handle
     // overlaps, never extend beyond the same source/shot safety bounds.
     let handles=if let Some(selected)=selected_handles{
@@ -1859,6 +1869,10 @@ fn compose_highlight_with_handles(
         media.effects.frame = false;
         media.effects.contrast = 1.025;
         media.effects.saturation = 1.035;
+        if g.highlights_portrait{
+            media.effects.contrast=1.;media.effects.saturation=1.;
+            media.effects.ambient=(plan.display_aspect/(9./16.)-1.).abs()>0.025&&!reference_phrase(&g.brief,&["no backdrop","no blur","no background","without backdrop","without blur"]);
+        }
         next.clips.extend([scene, media]);
         if let Some(audio) = source_audio {
             let mut voice = Clip::new("Voice", media_start, media_len, "Original video sound");
@@ -1876,24 +1890,27 @@ fn compose_highlight_with_handles(
     if start_frames != plan.duration_frames {
         return Err("Footage cuts do not cover the planned timeline exactly".into());
     }
-    let theme=BirthdayTheme::from_brief(&g.brief);
+    let mut theme=BirthdayTheme::from_brief(&g.brief);
+    if g.highlights_portrait&&reference_phrase(&g.brief,&["no text","without text"]){theme.stickers=false;}
     if theme.enabled{
         // Effects sit below the titles in the native Graphics layer order.
         next.clips.extend(birthday_theme_graphics(plan,theme,snapshot.fps));
-        let opener=((fps*2.15).round()as u32).min(plan.duration_frames/2).min(plan.shots[0].frames).max(1);
-        next.clips.push(birthday_title(0,opener,title,snapshot.fps,false,plan.landscape));
-        if plan.duration_frames>=(fps*4.).round()as u32{
-            let closer=((fps*1.85).round()as u32).min(plan.duration_frames/2).min(plan.shots.last().unwrap().frames).max(1);
-            next.clips.push(birthday_title(plan.duration_frames-closer,closer,"Wishing you a beautiful year",snapshot.fps,true,plan.landscape));
+        if !no_title{
+            let opener=((fps*2.15).round()as u32).min(plan.duration_frames/2).min(plan.shots[0].frames).max(1);
+            next.clips.push(birthday_title(0,opener,title,snapshot.fps,false,landscape));
+            if plan.duration_frames>=(fps*4.).round()as u32{
+                let closer=((fps*1.85).round()as u32).min(plan.duration_frames/2).min(plan.shots.last().unwrap().frames).max(1);
+                next.clips.push(birthday_title(plan.duration_frames-closer,closer,"Wishing you a beautiful year",snapshot.fps,true,landscape));
+            }
         }
-    }else{
+    }else if !no_title&&(!g.highlights_portrait||title=="Happy Birthday"){
         let opener_frames = (fps * 1.65).round() as u32;
         let opener = opener_frames.min(plan.duration_frames / 2).max(1);
-        next.clips.push(highlight_overlay(0., opener as f64 / fps, title, fps, false, plan.landscape));
+        next.clips.push(highlight_overlay(0., opener as f64 / fps, title, fps, false, landscape));
         if title == "Happy Birthday" && plan.duration_frames >= (fps * 4.) as u32 {
             let closer = (fps * 0.95).round() as u32;
             next.clips.push(highlight_overlay(
-                (plan.duration_frames - closer) as f64 / fps, closer as f64 / fps, title, fps, true, plan.landscape,
+                (plan.duration_frames - closer) as f64 / fps, closer as f64 / fps, title, fps, true, landscape,
             ));
         }
     }
@@ -1910,7 +1927,7 @@ fn compose_highlight_with_handles(
         }
         next.clips.extend(additional);
     }
-    if plan.landscape { (next.width, next.height) = (1920, 1080); }
+    if g.highlights_portrait{(next.width,next.height)=(1080,1920);}else if landscape{(next.width,next.height)=(1920,1080);}
     // One transaction, one revision/undo; no partially generated cut in history.
     next.revision = snapshot.revision.checked_add(1).ok_or("Project revision exhausted")?;
     next.validate()?;
@@ -2389,6 +2406,24 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     result
 }
 
+fn apply_highlight_portrait_crops(next:&mut Project,asset:&Asset,plan:&footage::FootagePlan,brief:&str,cores:&[Option<subject_track::VerifiedShot>],companion:bool)->Result<usize,String>{
+    if (next.width,next.height)!=(1080,1920)||cores.len()!=plan.shots.len(){return Err("Portrait crop proof geometry or core count mismatch".into())}
+    if !footage::portrait_subject_allowed(brief){return Ok(0)}
+    let fps=next.fps;let f=fps as f64;
+    let indices=next.clips.iter().enumerate().filter(|(_,c)|c.track=="Media").map(|(i,_)|i).collect::<Vec<_>>();
+    if indices.len()!=plan.shots.len(){return Err("Portrait media and source core count mismatch".into())}
+    let mut elapsed=0u32;let mut applied=0;
+    for(k,(&idx,shot))in indices.iter().zip(&plan.shots).enumerate(){
+        let start=elapsed as f64/f;elapsed=elapsed.checked_add(shot.frames).ok_or("Portrait frame overflow")?;
+        let end=elapsed as f64/f;let c=&next.clips[idx];
+        if footage::portrait_preserve_ending(brief)&&k+1==plan.shots.len(){continue}
+        // No proof transfers onto incoming or outgoing dissolve handles.
+        if (c.start-start).abs()>1e-6||(c.start+c.duration-end).abs()>1e-6||indices.get(k+1).is_some_and(|&j|next.clips[j].start<end-1e-6){continue}
+        if scoped_fit::apply_verified_crop(&mut next.clips[idx],&asset.id,shot.source_in_frames,shot.frames,fps,false,companion,cores[k].as_ref()){applied+=1;}
+    }
+    next.validate()?;Ok(applied)
+}
+
 async fn run_highlight_workers(a: &App, g: Generate, asset: Asset) -> Result<(), String> {
     let snapshot = a.inner.lock().await.p.clone();
     let fps = snapshot.fps;
@@ -2399,26 +2434,32 @@ async fn run_highlight_workers(a: &App, g: Generate, asset: Asset) -> Result<(),
         .iter().any(|phrase| brief.contains(phrase));
     // Duration is a ceiling for footage edits. Even if the general creation
     // preset exceeds this source, a request to edit it should select material.
-    let requested = if source_frames >= fps * 7 && !wants_full_source {
+    let requested = if !g.highlights_portrait&&source_frames >= fps * 7 && !wants_full_source {
         maximum.min(source_frames.saturating_mul(3).saturating_div(4).max(fps * 5))
     } else {
         maximum
     };
     job_event(a, "Assets", "editing", "Inspecting local video metadata and bounded frame samples").await;
-    let (mut plan, report) = footage::analyze_with_brief(&a.root, &asset, fps, requested, &g.brief, &a.cancel).await?;
+    let (mut plan,report,portrait)=if g.highlights_portrait{
+        let(p,r,proof)=footage::analyze_highlights_portrait(&a.root,&asset,fps,requested,&g.brief,&a.cancel).await?;(p,r,Some(proof))
+    }else{
+        let(p,r)=footage::analyze_with_brief(&a.root,&asset,fps,requested,&g.brief,&a.cancel).await?;(p,r,None)
+    };
     for message in report.messages() { job_event(a, "Assets", "editing", &message).await; }
-    if wants_full_source {
+    if let Some(p)=portrait.as_ref(){job_event(a,"Assets","editing",&format!("Portrait verification: {} actual sampled timestamps, {} with requested-class boxes; {}. No reference or action recognition.",p.samples,p.box_samples,p.note)).await;}
+    if wants_full_source&&!g.highlights_portrait {
         plan.shots = vec![footage::Shot {source_in_frames: 0, frames: plan.duration_frames, score: 0.}];
     }
     if plan.has_audio && asset.duration > 120. {
         return Err("Original audio extraction supports source videos up to 120 seconds. Select a shorter video; the previous edit is unchanged".into());
     }
-    let composition = if plan.landscape { "landscape" } else { "portrait" };
+    let composition = if plan.landscape&&!g.highlights_portrait { "landscape" } else { "portrait" };
     job_event(a, "Director", "editing", &format!("Source aspect {:.3}:1; using {composition} composition", plan.display_aspect)).await;
     job_event(a, "Assets", "done", &format!("Inspected {} frame samples; media stayed local", plan.sample_count)).await;
     job_event(a, "Cut", "editing", &format!("Building {} chronological source cuts", plan.shots.len())).await;
     // Validate editable video and typography before extracting or committing audio.
-    compose_highlight(&snapshot, &g, &asset, &plan, None)?;
+    let mut preflight=compose_highlight(&snapshot,&g,&asset,&plan,None)?;
+    if let Some(p)=portrait.as_ref(){apply_highlight_portrait_crops(&mut preflight,&asset,&plan,&g.brief,&p.cores,p.companion)?;p.verify_identity(&a.root,&asset)?;}
     let original = if plan.has_audio {
         job_event(a, "Sound", "editing", "Extracting the original video sound locally").await;
         Some(footage_audio::extract(&a.root, &asset, &a.cancel).await?
@@ -2427,7 +2468,8 @@ async fn run_highlight_workers(a: &App, g: Generate, asset: Asset) -> Result<(),
         None
     };
     let result = async {
-        let next = compose_highlight(&snapshot, &g, &asset, &plan, original.as_ref())?;
+        let mut next=compose_highlight(&snapshot,&g,&asset,&plan,original.as_ref())?;
+        let applied=if let Some(p)=portrait.as_ref(){p.verify_identity(&a.root,&asset)?;apply_highlight_portrait_crops(&mut next,&asset,&plan,&g.brief,&p.cores,p.companion)?}else{0};
         job_event(a, "QA", "validating", "Checking source bounds, frame coverage, dissolves and audio timing").await;
         let mut i = a.inner.lock().await;
         if a.cancel.load(Ordering::SeqCst) {
@@ -2436,6 +2478,7 @@ async fn run_highlight_workers(a: &App, g: Generate, asset: Asset) -> Result<(),
         if i.p.revision != snapshot.revision {
             return Err("Timeline changed during analysis; generate the footage edit again".into());
         }
+        if let Some(p)=portrait.as_ref(){p.verify_identity(&a.root,&asset)?;}
         let mut history = i.history.clone();
         history.push(i.p.clone());
         projects::bound(&mut history);
@@ -2454,14 +2497,16 @@ async fn run_highlight_workers(a: &App, g: Generate, asset: Asset) -> Result<(),
             };
             event(&mut i, worker, "committed", msg, Some(clip));
         }
-        event(&mut i, "Colour", "done", "Kept the full source in view with a subtle grade", None);
+        if g.highlights_portrait{
+            event(&mut i,"Colour","done",&format!("Original color retained; {} exact core(s) with sampled crop clearance, {} full-context core(s)",applied,plan.shots.len()-applied),None);
+        }else{event(&mut i, "Colour", "done", "Kept the full source in view with a subtle grade", None);}
         let themed=committed.iter().filter(|c|is_celebration_style(&c.style)).count();
         if themed>0 {
             event(&mut i,"Motion","done",&format!("Added {themed} brief-directed, editable celebration graphics and animated greetings"),None);
-        }else{
+        }else if !g.highlights_portrait||committed.iter().any(|c|c.track=="Graphics"){
             event(&mut i, "Motion", "done", "Native title timing added", None);
-        }
-        let dissolves=highlight_dissolve_handles(&plan,&g.brief,fps).into_iter().filter(|h|*h>0).count();
+        }else{event(&mut i,"Motion","done","No generic title over the picture",None);}
+        let dissolves=if g.highlights_portrait&&reference_hard_cut_requested(&g.brief){0}else{highlight_dissolve_handles(&plan,&g.brief,fps).into_iter().filter(|h|*h>0).count()};
         event(&mut i, "Cut", "done", "Chronological cuts cover the timeline with no filler", None);
         if dissolves>0 {
             event(&mut i,"Motion","done",&format!("Added {dissolves} editable moving-footage cross-dissolves using unused source handles"),None);
@@ -2494,6 +2539,43 @@ mod footage_workflow_tests {
     fn asset(id: &str, kind: &str) -> Asset {
         Asset { id:id.into(), name:format!("{kind} fixture"), kind:kind.into(),
             url:format!("/media/{id}.mp4"), duration:12., source:None, voiceover:None, efhub_capture:None }
+    }
+
+    #[test]
+    fn portrait_highlights_is_explicit_and_preserves_legacy(){
+        let mut g=request("subject first climber hard cuts");
+        assert!(!g.highlights_portrait);assert!(highlights_portrait_scope(&g).is_ok());
+        g.highlights_portrait=true;assert!(highlights_portrait_scope(&g).is_err());
+        g.local_design=typography::LocalDesign::Highlights;assert!(highlights_portrait_scope(&g).is_ok());
+        g.provider="freellm".into();assert!(highlights_portrait_scope(&g).is_err());
+        g.provider="local".into();g.visual_asset_ids=Some(vec![]);assert!(highlights_portrait_scope(&g).is_err());g.visual_asset_ids=None;
+        let raw=asset(&"a".repeat(32),"video");let mut snapshot=Project::default();snapshot.assets.push(raw.clone());
+        let plan=footage::FootagePlan{shots:vec![footage::Shot{source_in_frames:0,frames:60,score:0.8},footage::Shot{source_in_frames:90,frames:90,score:0.8}],source_frames:360,sample_count:24,has_audio:false,duration_frames:150,landscape:true,display_aspect:16./9.};
+        let portrait=compose_highlight(&snapshot,&g,&raw,&plan,None).unwrap();assert_eq!((portrait.width,portrait.height),(1080,1920));assert_eq!(portrait.duration,5.);
+        assert!(!portrait.clips.iter().any(|c|c.track=="Graphics"));
+        assert!(portrait.clips.iter().filter(|c|c.track=="Media").all(|c|c.asset_id==raw.id&&c.effects.fit=="contain"&&c.effects.ambient&&c.effects.contrast==1.&&c.effects.saturation==1.));
+        g.highlights_portrait=false;let old=compose_highlight(&snapshot,&g,&raw,&plan,None).unwrap();assert_eq!((old.width,old.height),(1920,1080));assert!(old.clips.iter().any(|c|c.track=="Graphics"&&c.text=="Highlights"));
+    }
+    #[test]
+    fn portrait_highlights_crops_only_exact_dissolve_free_proof(){
+        let mut g=request("subject first climber hard cuts");g.highlights_portrait=true;g.local_design=typography::LocalDesign::Highlights;
+        let raw=asset(&"a".repeat(32),"video");let mut snapshot=Project::default();snapshot.assets.push(raw.clone());
+        let plan=footage::FootagePlan{shots:vec![footage::Shot{source_in_frames:0,frames:60,score:0.8},footage::Shot{source_in_frames:90,frames:90,score:0.8}],source_frames:360,sample_count:24,has_audio:false,duration_frames:150,landscape:true,display_aspect:16./9.};
+        let samples=[0.1,0.5,1.0,1.7].map(|time|subject_track::FocalSample{time,rect:detection::Box2{l:0.4,t:0.2,r:0.6,b:0.8},confidence:0.8,score:0.8,companion:None}).to_vec();
+        let proof=subject_track::VerifiedShot{crop:subject_track::VerifiedCrop::Static{x:0.5,y:0.5},total:4,tracked:4,visible:4,minimum:0.95,mean_score:0.8,companion_visible:0,median_height:0.6,opening_height:0.6,closing_height:0.6,probe_times:[0.1,1.,1.7],samples,active_picture:None};let proofs=[Some(proof.clone()),None];
+        let mut p=compose_highlight(&snapshot,&g,&raw,&plan,None).unwrap();let before=p.clone();
+        assert_eq!(apply_highlight_portrait_crops(&mut p,&raw,&plan,&g.brief,&proofs,false).unwrap(),1);
+        let media=p.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
+        assert_eq!(media[0].effects.fit,"cover");assert_eq!(media[1].effects.fit,"contain");assert_eq!(media[0].source_in,0.);assert_eq!(media[0].duration,2.);assert_eq!(media[1].source_in,3.);assert_eq!(media[1].duration,3.);
+        for brief in ["subject first climber no crop","subject first climber no cuts"]{let mut p=before.clone();assert_eq!(apply_highlight_portrait_crops(&mut p,&raw,&plan,brief,&proofs,false).unwrap(),0);assert_eq!(p.clips,before.clips);}
+        let mut p=before.clone();assert_eq!(apply_highlight_portrait_crops(&mut p,&raw,&plan,&g.brief,&proofs,true).unwrap(),0);
+        let mut stale=proof.clone();stale.samples[0].time=3.1;assert_eq!(apply_highlight_portrait_crops(&mut p,&raw,&plan,&g.brief,&[Some(stale),None],false).unwrap(),0);
+        let mut last=proof.clone();for sample in &mut last.samples{sample.time+=3.;}for time in &mut last.probe_times{*time+=3.;}
+        let both=[Some(proof),Some(last)];let mut p=before.clone();
+        assert_eq!(apply_highlight_portrait_crops(&mut p,&raw,&plan,"subject first climber keep the final context",&both,false).unwrap(),1);
+        assert_eq!(p.clips.iter().filter(|c|c.track=="Media").last().unwrap().effects.fit,"contain");
+        g.brief="subject first climber smooth".into();let mut p=compose_highlight(&snapshot,&g,&raw,&plan,None).unwrap();
+        assert_eq!(apply_highlight_portrait_crops(&mut p,&raw,&plan,&g.brief,&proofs,false).unwrap(),0);
     }
     #[test]
     fn smart_fit_rejects_uncertain_or_context_only_aperture(){
