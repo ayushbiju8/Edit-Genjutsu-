@@ -79,6 +79,10 @@ pub struct SearchRequest {
     // Local ranking only; never forwarded to Pexels.
     #[serde(default)]
     target_duration: Option<f64>,
+    // Explicit manual lookup of known public Commons catalog IDs. The
+    // topic is local in this mode; it is never sent alongside the IDs.
+    #[serde(default)]
+    commons_page_ids: Option<Vec<u64>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -194,51 +198,157 @@ fn commons_candidate(c: CommonsVideoCandidate) -> Option<Candidate> {
         commons: Some(c),
     })
 }
-// Keep the review list in upstream order. Compare all subsets of at most
-// three bounded candidates, using estimated source coverage before visual
-// metadata fit. Duration and dimensions are unverified until import; no
-// assumption about subject content, license suitability or usable subclips.
-fn recommended_ids(candidates: &[Candidate], width: u32, height: u32, duration: f64) -> Vec<String> {
-    if candidates.is_empty() || width == 0 || height == 0 || !duration.is_finite() || duration <= 0. {
-        return vec![];
-    }
-    let aspect = width as f64 / height as f64;
-    let scores = candidates.iter().enumerate().map(|(i,c)| {
-        let ratio = c.width as f64 / c.height as f64 / aspect;
-        let fit = ratio.min(1. / ratio); // fraction of source retained by a cover crop
-        let rank = 1. - i as f64 / candidates.len().saturating_sub(1).max(1) as f64;
-        let quality = (c.width.min(c.height) as f64 / 720.).min(1.);
-        0.70 * fit + 0.20 * rank + 0.10 * quality
-    }).collect::<Vec<_>>();
-    let mut best: Option<(bool, f64, f64, Vec<usize>)> = None;
-    // Search is already capped to MAX_RESULTS, so at most 175 subsets.
-    let mut consider = |indices: &[usize]| {
-        let seconds = indices.iter().map(|&i| candidates[i].duration).sum::<f64>();
-        let feasible = seconds + 1e-6 >= duration;
-        let coverage = seconds.min(duration);
-        // Duration-weighted visual preference avoids letting one very short
-        // well-shaped clip mask a much longer visibly mismatched selection.
-        let score = indices.iter().map(|&i| scores[i] * candidates[i].duration).sum::<f64>() / seconds;
-        let better = best.as_ref().is_none_or(|(old_feasible,old_coverage,old_score,old_indices)| {
-            feasible.cmp(old_feasible)
-                .then(coverage.total_cmp(old_coverage))
-                .then(score.total_cmp(old_score))
-                // Equal quality/coverage: avoid an unnecessary download.
-                .then(old_indices.len().cmp(&indices.len()))
-                .then(old_indices.as_slice().cmp(indices))
-                .is_gt()
-        });
-        if better { best=Some((feasible,coverage,score,indices.to_vec())); }
-    };
-    for i in 0..candidates.len() {
-        consider(&[i]);
-        for j in i+1..candidates.len() {
-            consider(&[i,j]);
-            for k in j+1..candidates.len() { consider(&[i,j,k]); }
+// Recommendations are metadata-only: no visual/content recognition, media
+// downloads or presumed action. Keep the review list in upstream order.
+const RECOMMENDED_MIN_SECONDS:f64=1.5;
+const RECOMMENDED_MIN_SHORT_SIDE:u64=240;
+const RECOMMENDED_QUALITY_LOSS:f64=0.12;
+const RECOMMENDED_MAX_INDIVIDUAL_LOSS:f64=0.35;
+
+fn stock_word(raw:&str)->String {
+    let mut w=raw.to_lowercase();
+    // Narrow English plural normalization only; no translation, synonym or
+    // action inference from file names.
+    if w.is_ascii()&&w.len()>4&&w.ends_with('s')&&!w.ends_with("ss")&&!w.ends_with("us")&&!w.ends_with("is"){w.pop();}
+    w
+}
+fn stock_title_terms(text:&str,query:Option<&HashSet<String>>)->HashSet<String>{
+    const GLUE:&[&str]=&["a","an","the","and","or","of","in","on","at","to","for","from","with","by","is","it","this","that","de","la","le","der","die","das","und"];
+    const FILE_WORDS:&[&str]=&["file","webm","mp4","video","clip","footage","stock","copy","version","edited","edit","crop","cropped","original","final","resized","resize","thumbnail","dsc","img","pxl","dcim","fhd","uhd","hd","4k","1080p","720p"];
+    text.split(|c:char|!c.is_alphanumeric()).filter(|w|!w.is_empty()).map(stock_word).filter(|w|{
+        if w.chars().count()<2||GLUE.contains(&w.as_str())||FILE_WORDS.contains(&w.as_str()){return false;}
+        // Query-provided model numbers are useful literal metadata; unrelated
+        // title serials/resolutions are not a distinct shot descriptor.
+        if query.is_some_and(|q|q.contains(w)){return true;}
+        if query.is_some()&&w.chars().all(|c|c.is_numeric()){return false;}
+        !["dsc","img","pxl","dcim","copy","crop","edit"].iter().any(|p|w.strip_prefix(p).is_some_and(|x|!x.is_empty()&&x.chars().all(|c|c.is_ascii_digit())))
+    }).collect()
+}
+fn stock_title_similarity(a:&HashSet<String>,b:&HashSet<String>,query:&HashSet<String>)->(f64,bool){
+    if a.is_empty()||b.is_empty(){return(0.,false);}
+    let common=a.intersection(b).count();
+    let similarity=common as f64/a.union(b).count()as f64;
+    // A filename serial, copy suffix or minor extra descriptor is not proof
+    // of different visual footage. Avoid automatically selecting likely
+    // duplicates, but leave every candidate available for manual review.
+    let near=a==b||similarity>=0.85||(common>=3&&common==a.len().min(b.len())&&a.len().abs_diff(b.len())<=1&&a.intersection(b).any(|w|!query.contains(w)));
+    (similarity,near)
+}
+fn estimated_spans(candidates:&[Candidate],indices:&[usize],target:f64)->Vec<f64>{
+    // Metadata approximation of the native capacity-constrained allocation.
+    // Each original may only contribute its available duration, once.
+    let mut spans=vec![0.;indices.len()];let mut remain=target;
+    for _ in 0..indices.len(){
+        let active=spans.iter().zip(indices).filter(|(s,i)|**s+1e-9<candidates[**i].duration).count();
+        if active==0||remain<=1e-9{break}
+        let share=remain/active as f64;
+        for (span,&i) in spans.iter_mut().zip(indices){
+            let add=(candidates[i].duration-*span).max(0.).min(share).min(remain);
+            *span+=add;remain-=add;
         }
     }
-    let mut indices=best.map(|(_,_,_,v)|v).unwrap_or_default();
-    indices.sort_by(|&a,&b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    spans
+}
+#[derive(Debug)]
+struct Recommendation {
+    feasible:bool, coverage:f64, score:f64, viable:bool, diversity:f64, indices:Vec<usize>,
+}
+fn recommended_ids(query:&str,candidates:&[Candidate],provider:Provider,width:u32,height:u32,duration:f64)->Vec<String>{
+    if candidates.is_empty()||width==0||height==0||!duration.is_finite()||duration<=0.{return vec![];}
+    let commons=provider==Provider::CommonsVideo;
+    let q=stock_title_terms(query,None);
+    let terms=candidates.iter().map(|c|if commons{stock_title_terms(&c.source.title,Some(&q))}else{HashSet::new()}).collect::<Vec<_>>();
+    let matches=terms.iter().map(|t|t.intersection(&q).count()).collect::<Vec<_>>();
+    let valid=|i:usize|{
+        let c=&candidates[i];
+        !c.id.is_empty()&&!c.source.source_id.is_empty()&&c.width>0&&c.height>0
+            &&c.duration.is_finite()&&(1. ..=MAX_DURATION).contains(&c.duration)
+            &&(!commons||c.commons.is_some())
+    };
+    let best_match=matches.iter().enumerate().filter(|(i,_)|valid(*i)).map(|(_,m)|*m).max().unwrap_or(0);
+    let lexical=commons&&best_match>0;
+    let aspect=width as f64/height as f64;
+    let scores=candidates.iter().enumerate().map(|(i,c)|{
+        if c.width==0||c.height==0{return 0.;}
+        let ratio=c.width as f64/c.height as f64/aspect;
+        let fit=ratio.min(1./ratio);
+        let rank=1.-i as f64/candidates.len().saturating_sub(1).max(1)as f64;
+        let quality=(c.width.min(c.height)as f64/720.).min(1.);
+        0.70*fit+0.20*rank+0.10*quality
+    }).collect::<Vec<_>>();
+    let allowed=|i:usize|{
+        valid(i)
+            // When title evidence exists, do not fill the requested duration
+            // with an explicitly unrelated title or an excessively weaker
+            // match. Without such evidence, retain provider-order fallback.
+            &&(!lexical||matches[i]>0&&matches[i].saturating_add(1)>=best_match)
+    };
+    let distinct=|i:usize,j:usize|{
+        let a=&candidates[i];let b=&candidates[j];
+        if a.id==b.id||a.source.source_id==b.source.source_id{return false;}
+        if commons {
+            if a.commons.as_ref().zip(b.commons.as_ref()).is_some_and(|(x,y)|x.sha1==y.sha1){return false;}
+            if stock_title_similarity(&terms[i],&terms[j],&q).1{return false;}
+        }
+        true
+    };
+    let mut sets=Vec::<Recommendation>::new();
+    let mut consider=|indices:&[usize]|{
+        if !indices.iter().all(|&i|allowed(i)){return;}
+        if indices.iter().enumerate().any(|(n,&i)|indices[..n].iter().any(|&j|!distinct(i,j))){return;}
+        let seconds=indices.iter().map(|&i|candidates[i].duration).sum::<f64>();
+        let coverage=seconds.min(duration);
+        let spans=estimated_spans(candidates,indices,coverage);
+        // Weight fit by the estimated *played* duration, not unused long
+        // source tails. This is advisory; actual original lengths are
+        // validated independently at import.
+        let score=indices.iter().zip(&spans).map(|(&i,&span)|scores[i]*span).sum::<f64>()/coverage;
+        let viable=spans.iter().all(|&span|span+1e-6>=RECOMMENDED_MIN_SECONDS);
+        let mut pairs=0.;let mut diversity=0.;
+        if lexical{
+            for (n,&i) in indices.iter().enumerate(){
+                for &j in &indices[..n]{
+                    // Only compare known descriptive metadata. A title with
+                    // no non-query descriptor carries no diversity credit.
+                    let a=terms[i].difference(&q).cloned().collect::<HashSet<_>>();
+                    let b=terms[j].difference(&q).cloned().collect::<HashSet<_>>();
+                    if !a.is_empty()&&!b.is_empty(){
+                        diversity+=1.-stock_title_similarity(&a,&b,&q).0;
+                    }
+                    pairs+=1.;
+                }
+            }
+        }
+        if pairs>0.{diversity/=pairs;}
+        sets.push(Recommendation{feasible:seconds+1e-6>=duration,coverage,score,viable,diversity,indices:indices.to_vec()});
+    };
+    // Search is capped to MAX_RESULTS (at most 175 subsets of 1-3).
+    for i in 0..candidates.len(){consider(&[i]);for j in i+1..candidates.len(){consider(&[i,j]);for k in j+1..candidates.len(){consider(&[i,j,k]);}}}
+    let Some(baseline)=sets.iter().max_by(|a,b|a.feasible.cmp(&b.feasible).then(a.coverage.total_cmp(&b.coverage))
+        // Prefer a usable minimum cadence over a sub-1.5s filler when
+        // another subset supplies the same duration.
+        .then(a.viable.cmp(&b.viable)).then(a.score.total_cmp(&b.score))
+        .then(b.indices.len().cmp(&a.indices.len())).then(b.indices.cmp(&a.indices)))else{return vec![];};
+    let reference_score=baseline.indices.iter().map(|&i|scores[i]).fold(0.,f64::max);
+    // Do not trade away a feasible target for extra edits. Prefer more
+    // distinct sources only when the same duration, a nontrivial beat per
+    // source, minimum useful resolution and bounded visual-score loss fit.
+    // Opaque Commons titles with zero lexical evidence keep the baseline;
+    // upstream rank is not a fabricated related-shot/content claim.
+    let preferred=sets.iter().filter(|s|{
+        (!commons||lexical)&&s.indices.len()>baseline.indices.len()
+            &&s.feasible==baseline.feasible&&(s.coverage-baseline.coverage).abs()<=1e-6
+            &&s.viable&&s.score+RECOMMENDED_QUALITY_LOSS>=baseline.score
+            &&s.indices.iter().all(|&i|candidates[i].width.min(candidates[i].height)>=RECOMMENDED_MIN_SHORT_SIDE
+                &&scores[i]+RECOMMENDED_MAX_INDIVIDUAL_LOSS>=reference_score)
+    }).max_by(|a,b|a.indices.len().cmp(&b.indices.len())
+        .then((a.score+0.08*a.diversity).total_cmp(&(b.score+0.08*b.diversity)))
+        .then(b.indices.cmp(&a.indices))).unwrap_or(baseline);
+    let mut indices=preferred.indices.clone();
+    indices.sort_by(|&a,&b|{
+        let relation=if lexical{matches[b].cmp(&matches[a])}else{std::cmp::Ordering::Equal};
+        relation.then(scores[b].total_cmp(&scores[a])).then(a.cmp(&b))
+    });
     indices.into_iter().map(|i|candidates[i].id.clone()).collect()
 }
 async fn request(
@@ -302,14 +412,14 @@ impl Transport {
         }
         request(&self.client, &self.key, path, query).await
     }
-    async fn commons_metadata(&self, manager: &Manager, official_url: &str) -> Result<Vec<CommonsVideoCandidate>, String> {
-        #[cfg(test)]
-        if let Some((data, _)) = &self.fixture {
-            return commons_video::parse_search_response(&data.to_string());
-        }
+    async fn commons_metadata(&self, manager: &Manager, official_url: &str, expected_ids: Option<&[u64]>) -> Result<Vec<CommonsVideoCandidate>, String> {
         // Only the module's fixed official search/recheck endpoint is accepted.
         let u = sources::https_host(official_url, "commons.wikimedia.org")
             .filter(|u| u.path() == "/w/api.php").ok_or("Invalid Commons API endpoint")?;
+        #[cfg(test)]
+        if let Some((data, _)) = &self.fixture {
+            return exact_commons_metadata(&data.to_string(),expected_ids);
+        }
         {
             let mut last=manager.commons_last_request.lock().await;
             if let Some(delay)=last.and_then(|t|Duration::from_secs(1).checked_sub(t.elapsed())){
@@ -320,7 +430,7 @@ impl Transport {
         let r = self.client.get(u).send().await.map_err(|_| "Commons video metadata unavailable")?;
         let b = sources::read_bounded(r, 1024 * 1024).await?;
         let body = std::str::from_utf8(&b).map_err(|_| "Invalid Commons metadata encoding")?;
-        commons_video::parse_search_response(body)
+        exact_commons_metadata(body,expected_ids)
     }
     async fn bytes(&self, c: &Candidate) -> Result<Vec<u8>, String> {
         #[cfg(test)]
@@ -354,6 +464,24 @@ impl Transport {
         sources::read_bounded(r, c.commons.as_ref().map_or(MAX_BYTES, |m| m.size as usize)).await
     }
 }
+// Parse through the strict shared metadata parser before comparing the raw
+// page list. Exact lookup cannot silently discard an unexpected/ineligible
+// page, even if the other requested pages were eligible.
+fn exact_commons_metadata(body:&str,expected_ids:Option<&[u64]>)->Result<Vec<CommonsVideoCandidate>,String>{
+    let found=commons_video::parse_search_response(body)?;
+    let Some(ids)=expected_ids else{return Ok(found)};
+    let raw:Value=serde_json::from_str(body).map_err(|_|"Malformed Commons metadata response")?;
+    let pages=raw["query"]["pages"].as_array().ok_or("Malformed Commons metadata response")?;
+    if pages.len()!=ids.len()||found.len()!=ids.len()
+        ||ids.iter().any(|id|pages.iter().filter(|page|page["pageid"].as_u64()==Some(*id)).count()!=1)
+        ||ids.iter().any(|id|found.iter().filter(|c|c.page_id==*id).count()!=1){
+        return Err("Commons metadata unavailable or ambiguous; review the exact page IDs again".into());
+    }
+    // Commons may return pages in a different order. Preserve the exact
+    // public catalog sequence deliberately entered by the user.
+    ids.iter().map(|id|found.iter().find(|c|c.page_id==*id).cloned().ok_or("Missing Commons page metadata".into())).collect()
+}
+
 pub async fn search(
     State(a): State<App>,
     headers: HeaderMap,
@@ -364,16 +492,21 @@ pub async fn search(
         .permit
         .try_acquire()
         .map_err(|_| conflict("Another web source request is running"))?;
-    let query = sources::valid_query(&req.query).map_err(err)?;
-    if req.target_duration.is_some_and(|n| !n.is_finite() || !(5. ..=60.).contains(&n)) {
-        return Err(err("Choose a target duration between 5 and 60 seconds"));
-    }
     {
         let i = a.inner.lock().await;
         sources::exact_context(&i, &headers, &req.project_id, req.revision)?;
         sources::web_idle(&a, &i)?;
     }
     *a.stock_video.search.lock().await = None;
+    let query = sources::valid_query(&req.query).map_err(err)?;
+    if req.target_duration.is_some_and(|n| !n.is_finite() || !(5. ..=60.).contains(&n)) {
+        return Err(err("Choose a target duration between 5 and 60 seconds"));
+    }
+    let lookup_url=match req.commons_page_ids.as_deref(){
+        Some(ids) if req.provider==Provider::CommonsVideo=>Some(commons_video::recheck_urls(ids).map_err(err)?),
+        Some(_)=>return Err(err("Known Commons page IDs require the Commons video provider")),
+        None=>None,
+    };
     let transport = Transport::new(&a.stock_video, req.provider).await.map_err(err)?;
     let candidates: Vec<Candidate> = match req.provider {
         Provider::Pexels => {
@@ -381,8 +514,8 @@ pub async fn search(
             v["videos"].as_array().ok_or_else(||err("Invalid stock search response"))?.iter().filter_map(parse).collect()
         }
         Provider::CommonsVideo => {
-            let url = commons_video::search_url(&query).map_err(err)?;
-            transport.commons_metadata(&a.stock_video,&url).await.map_err(err)?.into_iter().filter_map(commons_candidate).collect()
+            let url = match lookup_url.as_ref(){Some(url)=>url.clone(),None=>commons_video::search_url(&query).map_err(err)?};
+            transport.commons_metadata(&a.stock_video,&url,req.commons_page_ids.as_deref()).await.map_err(err)?.into_iter().filter_map(commons_candidate).collect()
         }
     };
     let mut seen = HashSet::new();
@@ -400,12 +533,20 @@ pub async fn search(
         })
         .take(MAX_RESULTS)
         .collect();
+    if req.commons_page_ids.as_ref().is_some_and(|ids|results.len()!=ids.len()){
+        return Err(err("One or more requested Commons originals is ineligible or already imported"));
+    }
     let id = Uuid::new_v4().simple().to_string();
     let target=req.target_duration.unwrap_or(i.p.duration.clamp(5.,60.));
     // The ordinary source-generated montage resets to the portrait preset.
     // Do not rank against a prior landscape timeline that will be replaced.
-    let recommended_ids=recommended_ids(&results,1080,1920,target);
-    let result = json!({"search_id":id,"candidates":results,"recommended_ids":recommended_ids,"discovery":req.provider.label()});
+    let recommendations=if req.commons_page_ids.is_some(){
+        // Manual catalog choices were explicitly supplied; do not claim
+        // automated discovery or reorder the reviewed source sequence.
+        results.iter().map(|c|c.id.clone()).collect::<Vec<_>>()
+    }else{recommended_ids(&query,&results,req.provider,1080,1920,target)};
+    let discovery=if req.commons_page_ids.is_some(){"Wikimedia Commons manual catalog lookup"}else{req.provider.label()};
+    let result = json!({"search_id":id,"candidates":results,"recommended_ids":recommendations,"discovery":discovery});
     *a.stock_video.search.lock().await = Some(Search {
         provider: req.provider,
         id,
@@ -662,7 +803,7 @@ pub async fn import(
         let ids = chosen.iter().map(|c|c.commons.as_ref().map(|v|v.page_id)
             .ok_or_else(||err("Missing verified Commons record"))).collect::<Result<Vec<_>,_>>()?;
         let url = commons_video::recheck_urls(&ids).map_err(err)?;
-        let found = transport.commons_metadata(&a.stock_video,&url).await.map_err(err)?;
+        let found = transport.commons_metadata(&a.stock_video,&url,Some(&ids)).await.map_err(err)?;
         if found.len() != ids.len() || ids.iter().any(|id|found.iter().filter(|c|c.page_id==*id).count()!=1) {
             return Err(err("Commons metadata unavailable or ambiguous; search again"));
         }
@@ -783,22 +924,81 @@ mod tests {
     fn recommendations_prioritize_coverage_then_aspect_and_return_only_real_ids() {
         let c=|id:&str,w:u64,h:u64,d:f64| {
             let mut candidate=parse(&fixture(LINK)).unwrap();
-            candidate.id=id.into();candidate.width=w;candidate.height=h;candidate.duration=d;candidate
+            candidate.id=id.into();candidate.source.source_id=format!("pexels:{id}");candidate.width=w;candidate.height=h;candidate.duration=d;candidate
         };
         let candidates=vec![
             c("wide1",1280,720,15.),c("wide2",1280,720,15.),
             c("tall1",720,1280,12.),c("tall2",720,1280,12.),c("tall3",720,1280,12.),
         ];
-        assert_eq!(recommended_ids(&candidates,1080,1920,30.),vec!["tall1","tall2","tall3"]);
-        assert_eq!(recommended_ids(&candidates,1920,1080,30.),vec!["wide1","wide2"]);
+        assert_eq!(recommended_ids("fixture",&candidates,Provider::Pexels,1080,1920,30.),vec!["tall1","tall2","tall3"]);
+        assert_eq!(recommended_ids("fixture",&candidates,Provider::Pexels,1920,1080,30.),vec!["wide1","wide2"]);
         // When portrait-only cannot cover the target, a feasible mixed
         // selection wins; if no set can cover, maximize available seconds.
         let mixed=candidates[..4].to_vec();
-        let ids=recommended_ids(&mixed,1080,1920,40.);
+        let ids=recommended_ids("fixture",&mixed,Provider::Pexels,1080,1920,40.);
         assert_eq!(ids.len(),3);assert!(ids.contains(&"wide1".into()));assert!(ids.contains(&"wide2".into()));
-        assert_eq!(recommended_ids(&mixed,1080,1920,60.),ids);
-        assert_eq!(recommended_ids(&[],1080,1920,30.),Vec::<String>::new());
+        assert_eq!(recommended_ids("fixture",&mixed,Provider::Pexels,1080,1920,60.),ids);
+        assert_eq!(recommended_ids("fixture",&[],Provider::Pexels,1080,1920,30.),Vec::<String>::new());
         assert_eq!(candidates.iter().map(|x|x.id.as_str()).collect::<Vec<_>>(),vec!["wide1","wide2","tall1","tall2","tall3"]);
+    }
+    fn recommendation_commons(id:u64,title:&str,w:u32,h:u32,d:f64)->Candidate{
+        let mut c=commons_candidate(CommonsVideoCandidate{
+            title:title.into(),page_id:id,original_url:format!("https://upload.wikimedia.org/wikipedia/commons/a/ab/{id}.webm"),
+            page_url:format!("https://commons.wikimedia.org/wiki/File:{id}.webm"),sha1:format!("{id:040x}"),size:1024,
+            duration:d,width:w,height:h,artist:"Synthetic fixture".into(),license:"CC0".into(),
+            license_url:"https://creativecommons.org/publicdomain/zero/1.0/".into(),attribution_required:false,
+        }).unwrap();
+        c.id=id.to_string();
+        c
+    }
+    #[test]
+    fn recommendations_diverse_related_beats_over_single_long_source(){
+        let c=|id,title,d|recommendation_commons(id,title,720,1280,d);
+        let candidates=vec![c(1,"Kayak river aerial.webm",20.),c(2,"Kayak river paddler.webm",8.),
+            c(3,"Kayak river close view.webm",8.),c(4,"Cats at home.webm",30.),
+            c(5,"Kayak river aerial copy 002.webm",20.)];
+        let ids=recommended_ids("kayak river",&candidates,Provider::CommonsVideo,1080,1920,15.);
+        assert_eq!(ids,vec!["1","2","3"]);
+        assert_eq!(candidates.iter().map(|c|c.id.as_str()).collect::<Vec<_>>(),vec!["1","2","3","4","5"]);
+        assert!(estimated_spans(&candidates,&[0,1,2],15.).iter().all(|&x|x>=1.5));
+    }
+    #[test]
+    fn recommendations_commons_partial_literal_overlap_and_distinct_hashes(){
+        let c=|id,title,d|recommendation_commons(id,title,720,1280,d);
+        // The two published search-result metadata entries, without any media.
+        let candidates=vec![
+            recommendation_commons(1,"Timelapse of lettuce emerging.webm",1280,720,18.919),
+            recommendation_commons(2,"Timelapse of Drosera tokaiensis.webm",1280,720,9.766),
+        ];
+        assert_eq!(recommended_ids("plant timelapse",&candidates,Provider::CommonsVideo,1080,1920,15.),vec!["1","2"]);
+        let mut candidates=vec![c(1,"Timelapse of lettuce emerging.webm",21.),c(2,"Timelapse of Drosera tokaiensis.webm",8.),
+            c(3,"Timelapse of oak leaves.webm",9.)];
+        candidates[2].commons.as_mut().unwrap().sha1=candidates[0].commons.as_ref().unwrap().sha1.clone();
+        assert_eq!(recommended_ids("plant timelapse",&candidates,Provider::CommonsVideo,1080,1920,15.),vec!["1","2"]);
+        let candidates=vec![c(1,"Kayak river aerial.webm",4.),c(2,"Kayak river paddler.webm",4.),c(3,"Cats at home.webm",30.)];
+        assert_eq!(recommended_ids("kayak river",&candidates,Provider::CommonsVideo,1080,1920,15.),vec!["1","2"]);
+        // No title evidence: do not add extra edits on invented relatedness.
+        let candidates=vec![c(1,"Opaque aerial.webm",30.),c(2,"Opaque paddle.webm",8.),c(3,"Opaque bank.webm",8.)];
+        assert_eq!(recommended_ids("unknown",&candidates,Provider::CommonsVideo,1080,1920,15.),vec!["1"]);
+    }
+    #[test]
+    fn recommendations_guard_quality_and_cadence(){
+        let c=|id,title,w,h,d|recommendation_commons(id,title,w,h,d);
+        let candidates=vec![c(1,"River kayak aerial.webm",720,1280,30.),c(2,"River kayak paddle.webm",720,1280,1.),
+            c(3,"River kayak bank.webm",120,200,10.),c(4,"River kayak shore.webm",1280,720,10.)];
+        assert_eq!(recommended_ids("kayak river",&candidates,Provider::CommonsVideo,1080,1920,5.),vec!["1"]);
+        let candidates=vec![c(1,"River kayak aerial.webm",720,1280,30.),c(2,"River kayak paddle.webm",720,1280,1.),
+            c(3,"River kayak bank.webm",720,1280,4.),c(4,"River kayak shore.webm",720,1280,4.)];
+        assert_eq!(recommended_ids("kayak river",&candidates,Provider::CommonsVideo,1080,1920,5.),vec!["1","3","4"]);
+    }
+    #[test]
+    fn recommendations_pexels_prefers_more_usable_sources_with_similar_fit(){
+        let candidates=(1..=3).map(|id|{
+            let mut c=parse(&fixture(LINK)).unwrap();
+            c.id=id.to_string();c.source.source_id=format!("pexels:{id}");c.width=720;c.height=1280;c.duration=30.;
+            c
+        }).collect::<Vec<_>>();
+        assert_eq!(recommended_ids("fixture",&candidates,Provider::Pexels,1080,1920,15.),vec!["1","2","3"]);
     }
     #[tokio::test]
     async fn rejects_audio_and_corrupt_and_accepts_silent_video() {
@@ -931,6 +1131,7 @@ mod tests {
                     project_id: active.clone(),
                     revision,
                     target_duration: Some(30.),
+                    commons_page_ids: None,
                 }),
             )
             .await

@@ -604,14 +604,15 @@ pub struct ScopedAnalysis{
     pub selected_frames:u32,
     pub subject_selection_note:bool,
     pub closing_pair:Option<[ScopedSegment;2]>,
+    pub timelapse_pair:bool,
     pub intermediate:Option<crate::subject_track::IntermediateCrop>,
     pub force_contain:bool,
     pub selection_diagnostics:Vec<String>,
 }
 pub async fn scoped_video_window(root:&Path,asset:&Asset,len:u32,fps:u32,brief:&str,cancel:&AtomicBool)->Result<ScopedWindow,String>{
-    scoped_video_analysis(root,asset,len,fps,brief,false,None,None,false,false,cancel).await.map(|a|a.window)
+    scoped_video_analysis(root,asset,len,fps,brief,false,None,None,false,false,false,cancel).await.map(|a|a.window)
 }
-pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief:&str,smart_fit:bool,hook_frames:Option<u32>,later_alt:Option<u32>,later_subject:bool,closing:bool,cancel:&AtomicBool)->Result<ScopedAnalysis,String>{
+pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief:&str,smart_fit:bool,hook_frames:Option<u32>,later_alt:Option<u32>,later_subject:bool,closing:bool,concise:bool,cancel:&AtomicBool)->Result<ScopedAnalysis,String>{
     stopped(cancel)?;
     if len==0||!matches!(fps,24|25|30|60){return Err("Invalid sourced video frame budget".into());}
     let path=source_path_for_mode(root,asset,true)?;
@@ -632,7 +633,7 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
         let crop_requested=smart_fit&&crate::visual::permits_automatic_fit(brief)
             &&(aspect/(9./16.)).min((9./16.)/aspect)<0.8&&len>=fps/2&&len<=fps*7;
         let choose=!keep_reference_opening(brief)&&source-len>=fps/4;
-        if !choose&&!crop_requested{return Ok(ScopedAnalysis{window:ScopedWindow::Original,framing:None,short_hook:false,framing_note:"not requested",selected_frames:len,subject_selection_note:false,closing_pair:None,intermediate:None,force_contain:false,selection_diagnostics:vec![]})}
+        if !choose&&!crop_requested{return Ok(ScopedAnalysis{window:ScopedWindow::Original,framing:None,short_hook:false,framing_note:"not requested",selected_frames:len,subject_selection_note:false,closing_pair:None,timelapse_pair:false,intermediate:None,force_contain:false,selection_diagnostics:vec![]})}
         let pixels=video_samples(&path,duration,cancel).await?;
         let (raw,quality,_)=signal_analysis(&pixels,&[],duration);
         let canonical=path.canonicalize().map_err(|_|"Original sourced footage unavailable")?;
@@ -647,6 +648,23 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
             Some((start,before,after))=>ScopedWindow::Selected(start,before,after),
             None=>ScopedWindow::Original,
         }}else{ScopedWindow::Original};
+        // For an explicitly requested time-lapse, ordinary frame quality
+        // can favor the unchanged opening. Prefer an equally long real
+        // interval with sustained localized state-change evidence, never
+        // create a growth/action claim or skip an explicit retained opening.
+        let topic=brief.to_lowercase();
+        let timelapse= ["timelapse","time-lapse","time lapse"].iter().any(|p|topic.contains(p))&&
+            !["no timelapse","no time-lapse","no time lapse","not a timelapse","not a time-lapse","not a time lapse"].iter().any(|p|topic.contains(p));
+        let mut timelapse_note=None;
+        if choose&&timelapse{
+            let baseline=match window{ScopedWindow::Selected(s,_,_)=>s,_=>0};
+            if let Some((s,before,after))=crate::timelapse_window::choose(&pixels,&quality,source,len,fps,&cuts,baseline,skip){
+                if source_window_clear(&cuts,s,len){
+                    window=ScopedWindow::Selected(s,before,after);
+                    timelapse_note=Some(format!("Measured localized time-lapse state-change cue {:.3} to {:.3} in an equal-length original interval; not action recognition.",before,after));
+                }
+            }
+        }
         if smart_fit&&choose&&later_subject&&matches!(window,ScopedWindow::Original)&&!source_window_clear(&cuts,0,len){
             let cap=source-len;let mut starts=(0..=cap).step_by((fps/3).max((cap/96).max(1))as usize).chain([cap]).collect::<Vec<_>>();
             for &(lo,hi) in &cuts{if hi<=cap{starts.push(hi)}if let Some(t)=lo.checked_sub(len){if t<=cap{starts.push(t)}}}
@@ -658,6 +676,7 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
         }
         let mut start=match window{ScopedWindow::Selected(s,_,_)=>s,_=>0};
         let mut selected_frames=len;let mut subject_selection_note=false;let mut verified_equipment_route=None;let mut closing_coarse=None;let mut closing_pair=None;let mut closing_adjudication=false;let mut force_contain=false;let mut selection_diagnostics=Vec::new();
+        if let Some(note)=timelapse_note{selection_diagnostics.push(note);}
         if smart_fit&&choose&&later_subject&&len<=fps*7{
             if let Some(r)=ranked.as_ref(){
                 let mut candidates=scoped_subject_candidates(r,&quality,source,len,later_alt,fps,&cuts,skip,start,brief);
@@ -949,7 +968,19 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
                 }
             }
         }
-        Ok::<_,String>(ScopedAnalysis{window,framing,short_hook,framing_note,selected_frames,subject_selection_note,closing_pair,intermediate,force_contain,selection_diagnostics})
+        let mut timelapse_pair=false;
+        if concise&&closing&&timelapse&&choose&&closing_pair.is_none()&&framing.is_none()&&intermediate.is_none()&&!short_hook&&!force_contain&&!subject_selection_note{
+            let baseline=match window{ScopedWindow::Selected(s,_,_)=>s,_=>0};
+            if let Some((parts,before,after))=crate::timelapse_window::choose_closing_pair(&pixels,&quality,source,len,fps,&cuts,baseline,skip){
+                let pair=parts.map(|(start,frames)|ScopedSegment{start,frames,framing:None,intermediate:None});
+                if scoped_pair_valid(&pair,len,source,fps)&&pair.iter().all(|p|source_window_clear(&cuts,p.start,p.frames)){
+                    timelapse_pair=true;closing_pair=Some(pair);
+                    framing_note="two ordered original time-lapse intervals; complete foreground retained";
+                    selection_diagnostics.push(format!("Measured separated closing visual-state cue {:.3} to {:.3}; exact original segment budget, no speed change or action/identity claim.",before,after));
+                }
+            }
+        }
+        Ok::<_,String>(ScopedAnalysis{window,framing,short_hook,framing_note,selected_frames,subject_selection_note,closing_pair,timelapse_pair,intermediate,force_contain,selection_diagnostics})
     }.await;
     stopped(cancel)?;
     let checked=source_path_for_mode(root,asset,true)?;
@@ -957,7 +988,7 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
     if checked!=path||!crate::native_original::same_identity(&initial,&final_meta){
         return Err("Original sourced footage changed during analysis; reimport it".into());
     }
-    Ok(choice.unwrap_or(ScopedAnalysis{window:ScopedWindow::AnalysisUnavailable,framing:None,short_hook:false,framing_note:"optional source analysis unavailable",selected_frames:len,subject_selection_note:false,closing_pair:None,intermediate:None,force_contain:false,selection_diagnostics:vec![]}))
+    Ok(choice.unwrap_or(ScopedAnalysis{window:ScopedWindow::AnalysisUnavailable,framing:None,short_hook:false,framing_note:"optional source analysis unavailable",selected_frames:len,subject_selection_note:false,closing_pair:None,timelapse_pair:false,intermediate:None,force_contain:false,selection_diagnostics:vec![]}))
 }
 fn select_windows(values:&[f64],source:u32,target:u32,fps:u32)->Vec<Shot>{
     select_protected_windows(values,source,target,fps,&[],&[],&[])

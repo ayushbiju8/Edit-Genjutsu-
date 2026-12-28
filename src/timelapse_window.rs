@@ -1,0 +1,163 @@
+//! Bounded localized state-change selection for explicit silent timelapse edits.
+const SIDE:usize=64;const PIXELS:usize=SIDE*SIDE;
+fn median(v:&mut [f64])->f64{let n=v.len();if n==0{return 0.}let(left,mid,_)=v.select_nth_unstable_by(n/2,f64::total_cmp);if n%2==1{*mid}else{(left.iter().copied().max_by(f64::total_cmp).unwrap_or(*mid)+*mid)*0.5}}
+fn border(i:usize)->bool{let x=i%SIDE;let y=i/SIDE;x<12||x>=52||y<12||y>=52}
+fn quality_window(v:&[f64],source:u32,start:u32,len:u32)->f64{
+ let lo=start as f64*v.len()as f64/source as f64;let hi=(start+len)as f64*v.len()as f64/source as f64;
+ let(mut sum,mut weight,mut poor)=(0.,0.,0.);for i in lo.floor()as usize..(hi.ceil()as usize).min(v.len()){
+  let z=(hi.min(i as f64+1.)-lo.max(i as f64)).max(0.);sum+=z*v[i];weight+=z;if v[i]<0.22{poor+=z}
+ }if weight>0.{(sum/weight-0.12*poor/weight).clamp(0.,1.)}else{0.}
+}
+fn selected_samples(n:usize,source:u32,start:u32,len:u32)->Vec<usize>{
+ (0..n).filter(|&i|{let t=(i as f64+0.5)*source as f64/n as f64;t>=start as f64&&t<(start+len)as f64}).collect()
+}
+// A rigid image translation that explains most of the endpoint residual is
+// camera-motion evidence. Uniform exposure change is removed before comparing.
+fn translation_veto(early:&[f64],late:&[f64])->bool{
+ let mut residual=Vec::with_capacity(48*48);
+ let mut measure=|dx:isize,dy:isize|{residual.clear();for y in 8..56{for x in 8..56{
+  let k=((y as isize+dy)as usize)*SIDE+(x as isize+dx)as usize;residual.push(late[y*SIDE+x]-early[k]);
+ }}let m=median(&mut residual);residual.iter().map(|x|(x-m).abs()).sum::<f64>()/residual.len()as f64};
+ let zero=measure(0,0);if zero<0.008{return false}
+ for dy in -5..=5{for dx in -5..=5{if dx==0&&dy==0{continue}let z=measure(dx,dy);if zero-z>=0.006&&z<=zero*0.55{return true}}}false
+}
+#[derive(Clone,Copy)]struct Patch{cx:usize,cy:usize,size:usize,score:f64}
+fn indices(p:Patch)->impl Iterator<Item=usize>{let y0=p.cy-p.size/2;let x0=p.cx-p.size/2;(y0..y0+p.size).flat_map(move |y|(x0..x0+p.size).map(move |x|y*SIDE+x))}
+fn state_score(pixels:&[u8],sample_ids:&[usize])->f64{
+ // Two actual samples at each endpoint, with at least one interior sample.
+ // Do not extrapolate sparse or over-budget evidence.
+ let n=sample_ids.len();if !(5..=64).contains(&n){return 0.}
+ let frame=|i:usize|&pixels[sample_ids[i]*PIXELS..(sample_ids[i]+1)*PIXELS];
+ let early=(0..PIXELS).map(|i|(frame(0)[i]as f64+frame(1)[i]as f64)/510.).collect::<Vec<_>>();
+ let late=(0..PIXELS).map(|i|(frame(n-2)[i]as f64+frame(n-1)[i]as f64)/510.).collect::<Vec<_>>();
+ let mut ring=Vec::with_capacity(PIXELS);let offsets=(0..n).map(|j|{
+  ring.clear();ring.extend((0..PIXELS).filter(|&i|border(i)).map(|i|frame(j)[i]as f64/255.-early[i]));median(&mut ring)
+ }).collect::<Vec<_>>();
+ let last_offset=(offsets[n-2]+offsets[n-1])*0.5;
+ let delta=(0..PIXELS).map(|i|late[i]-early[i]-last_offset).collect::<Vec<_>>();
+ let outer_n=(0..PIXELS).filter(|&i|border(i)).count();let outer=(0..PIXELS).filter(|&i|border(i)).map(|i|delta[i].abs()).sum::<f64>()/outer_n as f64;
+ if outer>0.05{return 0.}
+ let mut patches=Vec::new();for size in [8usize,12,16]{for cy in (16..=48).step_by(4){for cx in (16..=48).step_by(4){
+  let mut p=Patch{cx,cy,size,score:0.};let count=indices(p).filter(|&i|delta[i].abs()>0.03).count();let m=indices(p).map(|i|delta[i].abs()).sum::<f64>()/(size*size)as f64;
+  if count<6||count*10<size*size||m<0.014||m<1.4*outer{continue}
+  p.score=m*(1.-0.45*(outer/(m+0.001)).clamp(0.,1.));patches.push(p);
+ }}}
+ patches.sort_by(|a,b|b.score.total_cmp(&a.score).then(a.size.cmp(&b.size)).then(a.cy.cmp(&b.cy)).then(a.cx.cmp(&b.cx)));
+ for p in patches.into_iter().take(24){let norm=indices(p).map(|i|delta[i]*delta[i]).sum::<f64>();if norm<1e-8{continue}
+  let projection=(0..n).map(|j|indices(p).map(|i|(frame(j)[i]as f64/255.-early[i]-offsets[j])*delta[i]).sum::<f64>()/norm).collect::<Vec<_>>();
+  let (mut positive,mut backwards,mut jump)=(0usize,0.0_f64,0.0_f64);
+  for w in projection.windows(2){let d=w[1]-w[0];if d>0.07{positive+=1}backwards+=(-d).max(0.);jump=jump.max(d);}
+  // Reject one-frame flashes/jumps and repeated reversals. Endpoint
+  // averages alone cannot be considered temporal progression.
+  if positive<2||backwards>0.40||jump>0.68{continue}
+  if translation_veto(&early,&late){return 0.}return p.score;
+ }0.
+}
+/// Caller supplies only measured original pixels, quality and cut bands.
+/// Baseline is the existing plan's source-in; None leaves it unchanged.
+pub fn choose(pixels:&[u8],quality:&[f64],source:u32,len:u32,fps:u32,cuts:&[(u32,u32)],baseline:u32,skip_prefix:u32)->Option<(u32,f64,f64)>{
+ if !(24..=60).contains(&fps)||source==0||source>fps*120||len<fps||len>source||baseline>source-len||skip_prefix>source-len||pixels.len()%PIXELS!=0{return None}
+ let n=pixels.len()/PIXELS;if !(5..=240).contains(&n)||quality.len()!=n||quality.iter().any(|v|!v.is_finite()||!(0.0..=1.).contains(v)){return None}
+ let clear=|s:u32|s>=skip_prefix&&s<=source-len&&!cuts.iter().any(|&(lo,hi)|lo>=hi||hi>source||s<hi&&s+len>lo);
+ if !clear(baseline){return None}
+ let before=state_score(pixels,&selected_samples(n,source,baseline,len));let q0=quality_window(quality,source,baseline,len);let cap=source-len;
+ if cap<fps/4{return None}
+ let stride=n.div_ceil(96).max(1);let mut starts=(0..n).step_by(stride).map(|i|(i as f64*source as f64/n as f64).round()as u32).filter(|&s|s<=cap).collect::<Vec<_>>();starts.extend([cap,skip_prefix]);starts.sort_unstable();starts.dedup();
+ let mut best:Option<(u32,f64,f64)>=None;
+ for s in starts{if s==baseline||!clear(s){continue}let q=quality_window(quality,source,s,len);if q<0.40||q+0.025<q0{continue}
+  let score=state_score(pixels,&selected_samples(n,source,s,len));if score<0.04||score<before+0.025||score<before*1.12{continue}
+  if best.is_none_or(|old|score>old.2+1e-9){best=Some((s,before,score))}
+ }best
+}
+#[cfg(test)]mod tests{
+ use super::*;
+ fn packed(n:usize,f:impl Fn(usize,usize,usize)->u8)->Vec<u8>{let mut a=Vec::with_capacity(n*PIXELS);for i in 0..n{for y in 0..SIDE{for x in 0..SIDE{a.push(f(i,x,y))}}}a}
+ #[test]fn localized_progress_beats_opening_exact_duration(){
+  let a=packed(20,|i,x,y|if (28..36).contains(&x)&&(28..36).contains(&y){80+(i.saturating_sub(9).min(7)*21)as u8}else{80});
+  let q=vec![0.9;20];let result=choose(&a,&q,300,75,30,&[],0,0).expect("localized sustained change");assert!(result.0>=120&&result.0+75<=300);assert!(result.2>result.1+0.025);assert_eq!(choose(&a,&q,300,75,30,&[],0,0),Some(result));
+  assert!(choose(&a,&q,300,75,30,&[(120,300)],0,0).is_none());
+  let mut poor=q.clone();poor[9..].fill(0.6);assert!(choose(&a,&poor,300,75,30,&[],0,0).is_none());
+ }
+ #[test]fn uniform_exposure_flash_and_static_do_not_create_story(){
+  let uniform=packed(20,|i,_,_|if i==13{200}else{80+(i*4)as u8});let q=vec![1.;20];assert!(choose(&uniform,&q,300,75,30,&[],0,0).is_none());
+  let flash=packed(20,|i,x,y|if i==13&&(28..36).contains(&x)&&(28..36).contains(&y){245}else{80});assert!(choose(&flash,&q,300,75,30,&[],0,0).is_none());
+  let static_=vec![100;20*PIXELS];assert!(choose(&static_,&q,300,75,30,&[],0,0).is_none());
+ }
+ #[test]fn rigid_translation_and_malformed_evidence_are_rejected(){
+  let a=(0..PIXELS).map(|i|if (25..33).contains(&(i%SIDE))&&(28..36).contains(&(i/SIDE)){0.9}else{0.2}).collect::<Vec<_>>();
+  let b=(0..PIXELS).map(|i|if (29..37).contains(&(i%SIDE))&&(28..36).contains(&(i/SIDE)){0.9}else{0.2}).collect::<Vec<_>>();assert!(translation_veto(&a,&b));
+  assert!(choose(&[0;17],&[],300,75,30,&[],0,0).is_none());
+  assert!(choose(&vec![100;20*PIXELS],&vec![f64::NAN;20],300,75,30,&[],0,0).is_none());
+ }
+}
+fn pair_state_score(pixels:&[u8],a:&[usize],b:&[usize])->f64{
+ if a.len()<3||b.len()<3||a.len()+b.len()>64{return 0.}
+ let ids=a.iter().chain(b).copied().collect::<Vec<_>>();let n=ids.len();let m=a.len();
+ let frame=|j:usize|&pixels[ids[j]*PIXELS..(ids[j]+1)*PIXELS];
+ let early=(0..PIXELS).map(|i|(frame(0)[i]as f64+frame(1)[i]as f64)/510.).collect::<Vec<_>>();
+ let late=(0..PIXELS).map(|i|(frame(n-2)[i]as f64+frame(n-1)[i]as f64)/510.).collect::<Vec<_>>();
+ let mut ring=Vec::with_capacity(PIXELS);let offsets=(0..n).map(|j|{ring.clear();ring.extend((0..PIXELS).filter(|&i|border(i)).map(|i|frame(j)[i]as f64/255.-early[i]));median(&mut ring)}).collect::<Vec<_>>();
+ let offset=(offsets[n-2]+offsets[n-1])*0.5;
+ let delta=(0..PIXELS).map(|i|late[i]-early[i]-offset).collect::<Vec<_>>();
+ let outer_n=(0..PIXELS).filter(|&i|border(i)).count();let outer=(0..PIXELS).filter(|&i|border(i)).map(|i|delta[i].abs()).sum::<f64>()/outer_n as f64;
+ if outer>0.05{return 0.}
+ let mut patches=Vec::new();for size in [8usize,12,16]{for cy in (16..=48).step_by(4){for cx in (16..=48).step_by(4){
+  let mut p=Patch{cx,cy,size,score:0.};let count=indices(p).filter(|&i|delta[i].abs()>0.03).count();let d=indices(p).map(|i|delta[i].abs()).sum::<f64>()/(size*size)as f64;
+  if count<6||count*10<size*size||d<0.04||d<1.4*outer{continue}
+  p.score=d*(1.-0.45*(outer/(d+0.001)).clamp(0.,1.));patches.push(p);
+ }}}
+ patches.sort_by(|a,b|b.score.total_cmp(&a.score).then(a.size.cmp(&b.size)).then(a.cy.cmp(&b.cy)).then(a.cx.cmp(&b.cx)));
+ for p in patches.into_iter().take(24){let norm=indices(p).map(|i|delta[i]*delta[i]).sum::<f64>();if norm<1e-8{continue}
+  let corr=|j:usize,i:usize|frame(j)[i]as f64/255.-early[i]-offsets[j];
+  let proj=(0..n).map(|j|indices(p).map(|i|corr(j,i)*delta[i]).sum::<f64>()/norm).collect::<Vec<_>>();
+  let local=indices(p).map(|i|delta[i].abs()).sum::<f64>()/(p.size*p.size)as f64;
+  let mut min_cross=1.0_f64;for j in [0,1]{for k in [n-2,n-1]{min_cross=min_cross.min(indices(p).map(|i|(corr(j,i)-corr(k,i)).abs()).sum::<f64>()/(p.size*p.size)as f64);}}
+  let progression_ok=|v:&[f64]|{let mut back=0.0_f64;let mut jump=0.0_f64;for w in v.windows(2){let d=w[1]-w[0];back+=(-d).max(0.);jump=jump.max(d);}back<=0.40&&jump<=0.68};
+  if proj[..2].iter().any(|v|v.abs()>0.25)||proj[n-2..].iter().any(|v|(v-1.).abs()>0.25)||min_cross<0.75*local
+   ||proj[m]-proj[m-1]<0.12||((proj[m-1]-proj[0])<0.10&&(proj[n-1]-proj[m])<0.10)
+   ||!progression_ok(&proj[..m])||!progression_ok(&proj[m..]){continue}
+  if translation_veto(&early,&late){return 0.}return p.score;
+ }0.
+}
+/// Two disjoint source-state intervals, not a claim of continuity across the gap.
+/// Only caller-approved explicit concise silent timelapse closing may use it.
+pub fn choose_closing_pair(pixels:&[u8],quality:&[f64],source:u32,len:u32,fps:u32,cuts:&[(u32,u32)],baseline:u32,skip_prefix:u32)->Option<([(u32,u32);2],f64,f64)>{
+ if !(24..=60).contains(&fps)||source==0||source>fps*120||len<fps*3||len>fps*7||len>source||baseline>source-len||skip_prefix>source-len||pixels.len()%PIXELS!=0||cuts.is_empty()||cuts.len()>16||cuts.iter().any(|&(lo,hi)|lo>=hi||hi>source)||cuts.windows(2).any(|p|p[0].1>p[1].0){return None}
+ let n=pixels.len()/PIXELS;if !(6..=240).contains(&n)||quality.len()!=n||quality.iter().any(|v|!v.is_finite()||!(0.0..=1.).contains(v)){return None}
+ let clear=|s:u32,l:u32|s>=skip_prefix&&l<=source&&s<=source-l&&!cuts.iter().any(|&(lo,hi)|s<hi&&s+l>lo);
+ if !clear(baseline,len){return None}
+ let before=state_score(pixels,&selected_samples(n,source,baseline,len));let q0=quality_window(quality,source,baseline,len);
+ let min=(3*fps).div_ceil(2);let step=(fps/2).max(1);if min*2>len{return None}
+ let mut splits=(min..=len-min).step_by(step as usize).collect::<Vec<_>>();splits.push(len-min);splits.sort_unstable();splits.dedup();splits.sort_by_key(|&x|(x.abs_diff(len/2),x));
+ let windows=|l:u32|{
+  let stride=n.div_ceil(32).max(1);let cap=source-l;
+  let mut starts=(0..n).step_by(stride).map(|i|(i as f64*source as f64/n as f64).round()as u32).filter(|&s|s<=cap).collect::<Vec<_>>();starts.extend([cap,skip_prefix]);for &(lo,hi) in cuts{if hi<=cap{starts.push(hi)}if let Some(x)=lo.checked_sub(l){if x<=cap{starts.push(x)}}}starts.sort_unstable();starts.dedup();
+  starts.into_iter().filter(|&s|clear(s,l)).filter_map(|s|{let q=quality_window(quality,source,s,l);let ids=selected_samples(n,source,s,l);(q>=0.40&&q+0.025>=q0&&ids.len()>=3).then_some((s,ids))}).collect::<Vec<_>>()
+ };
+ let mut best:Option<([(u32,u32);2],f64,f64)>=None;
+ for l in splits{let r=len-l;let a=windows(l);let b=windows(r);let mut pairs=Vec::new();
+  for (i,(s,_)) in a.iter().enumerate(){for(j,(t,_))in b.iter().enumerate(){let end=*s+l;if *t<end+(fps/2)||*t-end>fps*30||!cuts.iter().any(|&(lo,hi)|end<=lo&&hi<=*t){continue}pairs.push((i,j));}}
+  let stride=pairs.len().div_ceil(256).max(1);
+  for (i,j) in pairs.into_iter().step_by(stride){let(s,ids_a)=&a[i];let(t,ids_b)=&b[j];let score=(pair_state_score(pixels,ids_a,ids_b)-0.02).max(0.);if score<before+0.04||score<before*1.12{continue}
+   if best.is_none_or(|old|score>old.2+1e-9){best=Some(([(*s,l),(*t,r)],before,score));}
+  }
+ }best
+}
+#[cfg(test)]mod closing_pair_tests{
+ use super::*;
+ fn packed(n:usize,mode:u8)->Vec<u8>{let mut a=Vec::with_capacity(n*PIXELS);for i in 0..n{for y in 0..SIDE{for x in 0..SIDE{
+  let center=(28..36).contains(&x)&&(28..36).contains(&y);
+  let v=match mode{0 if center=>if i<12{80+(i*2)as u8}else{(140+(i-12)*5).min(230)as u8},1 if center&&i==20=>245,2=>80+(i*3)as u8,_=>80};a.push(v)
+ }}}a}
+ #[test]fn closing_pair_observes_two_states_without_crossing_cut(){
+  let a=packed(30,0);let q=vec![0.9;30];let cut=[(180,185)];
+  let (p,before,after)=choose_closing_pair(&a,&q,450,135,30,&cut,0,0).expect("cut-separated local progression");
+  assert_eq!(p[0].1+p[1].1,135);assert!(p[0].1>=45&&p[1].1>=45);assert!(p[0].0+p[0].1<=180&&p[1].0>=185&&p[0].0+p[0].1+15<=p[1].0&&p[1].0+p[1].1<=450);assert!(after>=before+0.04);assert_eq!(choose_closing_pair(&a,&q,450,135,30,&cut,0,0),Some((p,before,after)));
+  assert!(choose_closing_pair(&a,&q,450,135,30,&[],0,0).is_none());let mut bad=q.clone();bad[12..].fill(0.55);assert!(choose_closing_pair(&a,&bad,450,135,30,&cut,0,0).is_none());
+ }
+ #[test]fn closing_pair_rejects_flash_exposure_static_and_bad_cuts(){
+  let q=vec![0.9;30];for mode in [1,2,3]{assert!(choose_closing_pair(&packed(30,mode),&q,450,135,30,&[(180,185)],0,0).is_none());}
+  assert!(choose_closing_pair(&packed(30,0),&q,450,135,30,&[(185,180)],0,0).is_none());
+  assert!(choose_closing_pair(&packed(30,0),&q,450,135,30,&[(90,100)],0,0).is_none());
+ }
+}

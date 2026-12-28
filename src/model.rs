@@ -876,6 +876,48 @@ pub fn scoped_video_spans(assets:&[Asset],requested:u32,fps:u32)->Result<Vec<(u3
     }
     let mut start=0;Ok(lengths.into_iter().map(|n|{let a=start;start+=n;(a,n)}).collect())
 }
+/// Explicit concise montage: use distinct originals rather than stretching
+/// each selected source to fill an arbitrary target. The shorter opener and
+/// longer final view are timing defaults, not a claim about source semantics.
+/// No repeated footage, synthetic scenes, speed changes or audio truncation.
+pub fn scoped_concise_video_spans(assets:&[Asset],requested:u32,fps:u32)->Result<Vec<(u32,u32)>,String>{
+    if !(2..=3).contains(&assets.len())||!(24..=60).contains(&fps)||requested<fps*5{
+        return Err("Concise edit requires 2–3 distinct stock videos and a target of at least five seconds".into());
+    }
+    let mut ids=std::collections::HashSet::new();
+    let mut sources=std::collections::HashSet::new();
+    let mut provider=None;
+    let mut caps=Vec::new();
+    let minimum=(fps*3).div_ceil(2);
+    for (i,a) in assets.iter().enumerate(){
+        let source=a.source.as_ref().ok_or("Concise edit requires verified stock originals")?;
+        let (kind,number)=source.source_id.split_once(':').ok_or("Invalid stock provenance")?;
+        if a.kind!="video"||a.voiceover.is_some()||a.efhub_capture.is_some()||
+            !matches!(kind,"pexels"|"commons-video")||!number.bytes().all(|b|b.is_ascii_digit())||number.starts_with('0')||number.parse::<u64>().ok().is_none_or(|n|n==0)||
+            provider.is_some_and(|p|p!=kind)||
+            !ids.insert(a.id.as_str())||!sources.insert(source.source_id.as_str())||
+            !a.duration.is_finite()||a.duration<=0.||a.duration>120.{
+            return Err("Concise edit requires distinct verified stock originals".into());
+        }
+        provider=Some(kind);
+        let desired=if i==0{fps*5/2}else if i+1==assets.len(){fps*9/2}else{fps*7/2};
+        let available=((a.duration*fps as f64+1e-6).floor()as u32).min(desired);
+        if available<minimum{return Err("Concise edit requires at least 1.5 seconds in each source".into());}
+        caps.push(available);
+    }
+    let target=requested.min(caps.iter().sum());
+    if target<fps*5{return Err("Not enough distinct source footage for a five-second concise montage".into());}
+    let mut lengths=vec![minimum;assets.len()];
+    // Allocate toward the editorial cap proportions, with deterministic
+    // tie-breaking and exact integer frame totals at every supported fps.
+    while lengths.iter().sum::<u32>()<target{
+        let i=(0..lengths.len()).filter(|&i|lengths[i]<caps[i])
+            .min_by_key(|&i|((lengths[i] as u64)*10000/caps[i] as u64,i))
+            .ok_or("Concise source capacity exhausted")?;
+        lengths[i]+=1;
+    }
+    let mut start=0;Ok(lengths.into_iter().map(|n|{let old=start;start+=n;(old,n)}).collect())
+}
 /// A shorter opener is permitted only when the exact original duration
 /// remains covered by the remaining distinct sources. Keep later beats
 /// within the bounded seven-second subject analysis interval.
@@ -1040,6 +1082,35 @@ mod tests {
         assert!(scoped_short_hook_spans(&long,&[(0,150),(151,150),(301,150)],30).is_none());
         assert!(scoped_short_hook_spans(&long,&[(0,300),(300,300),(600,300)],30).is_none());
 
+    }
+
+    #[test]
+    fn concise_stock_montage_has_exact_shorter_cadence_and_distinct_capacity(){
+        let make=|id:&str,duration:f64|Asset{id:id.into(),name:format!("{id}.webm"),kind:"video".into(),url:format!("/media/{id}.webm"),duration,source:Some(crate::sources::Provenance{source_id:format!("commons-video:{}",id.as_bytes()[0]),title:id.into(),author:"fixture".into(),page:"https://example.invalid".into(),license:"CC0".into(),license_url:"https://creativecommons.org/publicdomain/zero/1.0/".into()}),voiceover:None,efhub_capture:None};
+        let long=vec![make("a",15.),make("b",20.),make("c",12.)];
+        assert_eq!(scoped_concise_video_spans(&long,450,30).unwrap(),vec![(0,75),(75,105),(180,135)]);
+        assert_eq!(scoped_concise_video_spans(&long[..2],450,30).unwrap(),vec![(0,75),(75,135)]);
+        assert_eq!(scoped_video_spans(&long,450,30).unwrap(),vec![(0,150),(150,150),(300,150)]);
+        for fps in [24,25,30,60]{
+            for seconds in [5,6,7,8,10,15,30,60]{
+                let out=scoped_concise_video_spans(&long,fps*seconds,fps).unwrap();
+                assert_eq!(out[0].0,0);
+                assert!(out.windows(2).all(|p|p[0].0+p[0].1==p[1].0));
+                assert_eq!(out.iter().map(|x|x.1).sum::<u32>(),(fps*seconds).min(fps*5/2+fps*7/2+fps*9/2));
+                assert!(out.iter().all(|x|x.1>=(fps*3).div_ceil(2)));
+            }
+        }
+        let short=vec![make("a",2.),make("b",9.),make("c",2.)];
+        assert_eq!(scoped_concise_video_spans(&short,450,30).unwrap(),vec![(0,60),(60,105),(165,60)]);
+        assert!(scoped_concise_video_spans(&long[..1],450,30).is_err());
+        assert!(scoped_concise_video_spans(&[make("a",1.),make("b",12.)],450,30).is_err());
+        assert!(scoped_concise_video_spans(&[make("a",2.),make("b",2.)],450,30).is_err());
+        let dup=vec![make("a",10.),make("a",10.)];
+        assert!(scoped_concise_video_spans(&dup,450,30).is_err());
+        let mut duplicate_source=long.clone();duplicate_source[1].source=duplicate_source[0].source.clone();
+        assert!(scoped_concise_video_spans(&duplicate_source,450,30).is_err());
+        let mut mixed=long.clone();mixed[1].source.as_mut().unwrap().source_id="pexels:123".into();
+        assert!(scoped_concise_video_spans(&mixed,450,30).is_err());
     }
 
     use super::*;

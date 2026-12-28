@@ -9,7 +9,9 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 const API: &str = "https://commons.wikimedia.org/w/api.php";
-pub const MAX_RESULTS: usize = 5;
+// Broader single-page discovery, still within the stock review cap and
+// unchanged strict 1 MiB metadata limit. Never follow continuation tokens.
+pub const MAX_RESULTS: usize = 10;
 pub const MAX_METADATA_BYTES: usize = 1024 * 1024;
 pub const MAX_VIDEO_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_DURATION: f64 = 30.;
@@ -435,7 +437,7 @@ mod tests {
         assert_eq!(u.path(),"/w/api.php");
         let q:HashMap<_,_>=u.query_pairs().collect();
         assert_eq!(q.get("gsrsearch").unwrap(),"surfing beach filetype:video");
-        assert_eq!(q.get("gsrlimit").unwrap(),"5");
+        assert_eq!(q.get("gsrlimit").unwrap(),"10");
         for bad in ["","https://example.test", "foo incategory:bar", "-cats","a OR b","foo/bar","person@example.test","x\ny"] {
             assert!(search_url(bad).is_err(),"{bad}");
         }
@@ -550,5 +552,8 @@ mod tests {
         let body=synthetic().to_string().replace("\"metadata\":[","\"metadata\":{},\"metadata\":[");
         assert!(parse_search_response(&body).is_err());
         assert!(parse_search_response(&" ".repeat(MAX_METADATA_BYTES+1)).is_err());
+        // Even ineligible pages count against the bounded query cap.
+        let too_many=json!({"query":{"pages":vec![json!({});MAX_RESULTS+1]}});
+        assert!(parse_search_response(&too_many.to_string()).is_err());
     }
 }

@@ -176,6 +176,7 @@ async fn find(a: &App, active: &str, revision: u64) -> Value {
             project_id: active.into(),
             revision,
             target_duration: Some(15.),
+            commons_page_ids: None,
         }),
     )
     .await
@@ -366,4 +367,74 @@ async fn commons_handlers_verify_recheck_bytes_audio_and_atomic_rollback() {
     assert_eq!(after.project.revision, revision + 1);
     assert_eq!(after.project.assets, saved.project.assets);
     assert_eq!(a.uploads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn commons_known_catalog_lookup_exact_order_and_fail_closed() {
+    let tmp=TempRoot::new();
+    let (a,active,revision)=test_app(&tmp.0);
+    // Metadata-only fixtures; the empty byte map ensures lookup never
+    // fetches or stages any video. No network requests are made.
+    let first=page(801,&[1;1024]);
+    let second=page(802,&[2;1024]);
+    let both=response(vec![first.clone(),second.clone()]);
+    let lookup=|provider,page_ids|SearchRequest{
+        query:"local manual catalog topic".into(),provider,project_id:active.clone(),revision,
+        target_duration:Some(15.),commons_page_ids:Some(page_ids),
+    };
+    set_fixture(&a,both.clone(),HashMap::new()).await;
+    let Json(result)=search(State(a.clone()),HeaderMap::new(),Json(lookup(Provider::CommonsVideo,vec![802,801]))).await.unwrap();
+    assert_eq!(result["discovery"],"Wikimedia Commons manual catalog lookup");
+    assert_eq!(result["candidates"][0]["source"]["source_id"],"commons-video:802");
+    assert_eq!(result["candidates"][1]["source"]["source_id"],"commons-video:801");
+    assert_eq!(result["recommended_ids"],json!(ids(&result)));
+    assert!(!result.to_string().contains("upload.wikimedia.org"));
+    assert!(!result.to_string().contains("\"sha1\""));
+    assert_untouched(&a,&active,revision).await;
+
+    // Every invalid exact lookup invalidates the previous same-project
+    // review, leaving no actionable cache or partial match.
+    for (provider,page_ids) in [
+        (Provider::Pexels,vec![801]),(Provider::CommonsVideo,vec![]),
+        (Provider::CommonsVideo,vec![0]),(Provider::CommonsVideo,vec![801,801]),
+        (Provider::CommonsVideo,vec![801,802,803,804]),
+        (Provider::CommonsVideo,vec![u64::MAX]),
+    ] {
+        set_fixture(&a,both.clone(),HashMap::new()).await;
+        let prior=find(&a,&active,revision).await;
+        assert!(!ids(&prior).is_empty());
+        assert!(search(State(a.clone()),HeaderMap::new(),Json(lookup(provider,page_ids))).await.is_err());
+        assert!(a.stock_video.search.lock().await.is_none());
+        rejected(&a,request(&prior,&active,revision,ids(&prior)),"Search stock footage again").await;
+    }
+
+    // Missing, wrong, duplicate or ineligible raw pages are not accepted
+    // as a partial result. Even an ineligible extra page is rejected.
+    let mut ineligible=second.clone();
+    ineligible["imageinfo"][0]["mime"]=json!("video/mp4");
+    let mut ineligible_extra=page(803,&[3;1024]);
+    ineligible_extra["imageinfo"][0]["mime"]=json!("video/mp4");
+    for bad in [
+        response(vec![first.clone()]),
+        response(vec![first.clone(),page(803,&[3;1024])]),
+        response(vec![first.clone(),first.clone()]),
+        response(vec![first.clone(),ineligible]),
+        response(vec![first.clone(),second.clone(),ineligible_extra]),
+    ]{
+        set_fixture(&a,both.clone(),HashMap::new()).await;
+        let prior=find(&a,&active,revision).await;
+        set_fixture(&a,bad,HashMap::new()).await;
+        assert!(search(State(a.clone()),HeaderMap::new(),Json(lookup(Provider::CommonsVideo,vec![801,802]))).await.is_err());
+        assert!(a.stock_video.search.lock().await.is_none());
+        rejected(&a,request(&prior,&active,revision,ids(&prior)),"Search stock footage again").await;
+        assert_untouched(&a,&active,revision).await;
+    }
+    set_fixture(&a,both.clone(),HashMap::new()).await;
+    let Json(result)=search(State(a.clone()),HeaderMap::new(),Json(lookup(Provider::CommonsVideo,vec![802,801]))).await.unwrap();
+    let mut changed=both;
+    changed["query"]["pages"][1]["imageinfo"][0]["extmetadata"]["Artist"]["value"]=json!("Changed synthetic author");
+    set_fixture(&a,changed,HashMap::new()).await;
+    rejected(&a,request(&result,&active,revision,ids(&result)),"metadata changed").await;
+    assert!(a.stock_video.search.lock().await.is_none());
+    assert_untouched(&a,&active,revision).await;
 }

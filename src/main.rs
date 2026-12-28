@@ -26,6 +26,7 @@ mod footage_audio;
 mod semantic;
 mod skill_library;
 mod shot_quality;
+mod timelapse_window;
 mod keyframes;
 mod mcp;
 mod model;
@@ -689,6 +690,8 @@ struct Generate {
     #[serde(default)]
     scoped_sound_design: bool,
     #[serde(default)]
+    scoped_concise_edit: bool,
+    #[serde(default)]
     local_design: typography::LocalDesign,
     #[serde(default)]
     footage_asset_id: Option<String>,
@@ -896,12 +899,22 @@ async fn generate(State(a): State<App>, headers: HeaderMap, Json(g): Json<Genera
             "Sports dataset requires the Sports / Player Card Analysis local theme",
         ));
     }
-    audio::assignments(&i.p.assets, g.audio_roles.as_ref()).map_err(err)?;
+    let selected_audio=audio::assignments(&i.p.assets, g.audio_roles.as_ref()).map_err(err)?;
     let scoped_visuals=sources::scoped_visuals(&i.p.assets, g.visual_asset_ids.as_deref()).map_err(err)?;
-    if (g.scoped_subject_fit||g.scoped_sound_design)&&(!matches!(g.local_design,typography::LocalDesign::Classic|typography::LocalDesign::Editorial|typography::LocalDesign::Cinema|typography::LocalDesign::Technical)
+    if (g.scoped_subject_fit||g.scoped_sound_design||g.scoped_concise_edit)&&(!matches!(g.local_design,typography::LocalDesign::Classic|typography::LocalDesign::Editorial|typography::LocalDesign::Cinema|typography::LocalDesign::Technical)
         ||!provider::is_scoped_video_montage(&g.provider,g.visual_asset_ids.is_some(),&scoped_visuals)
         ||scoped_visuals.iter().any(|v|v.voiceover.is_some()||v.efhub_capture.is_some())){
-        return Err(err("Optional smart framing or original sound design requires an explicitly selected local sourced-video montage"));
+        return Err(err("Optional smart framing, concise edit or original sound design requires an explicitly selected local sourced-video montage"));
+    }
+    if g.scoped_concise_edit{
+        // The stock workflow does not auto-assign unrelated audio. Preserve
+        // any explicitly selected audio by refusing duration-changing mode.
+        if g.audio_roles.is_some()&&!selected_audio.is_empty(){return Err(err("Concise edit cannot shorten explicitly selected audio; use the standard duration edit instead"));}
+        let b=g.brief.to_lowercase();
+        if ["no cuts","uncut","keep entire","full footage","exact duration","do not shorten","don't shorten"].iter().any(|p|b.contains(p)){
+            return Err(err("Concise edit conflicts with a full-footage or exact-duration request"));
+        }
+        scoped_concise_video_spans(&scoped_visuals,(g.duration*i.p.fps as f64).round()as u32,i.p.fps).map_err(err)?;
     }
     i.running = true;
     a.cancel.store(false, Ordering::SeqCst);
@@ -1561,6 +1574,20 @@ fn highlight_overlay(start: f64, duration: f64, text: &str, fps: f64, closing: b
         ..typography::Typography::default()
     });
     clip
+}
+
+/// Derive a readable label only from a recognizable literal source-title
+/// prefix. No species, growth duration or result is inferred from footage.
+fn timelapse_source_label(title:&str)->Option<String>{
+    if title.chars().any(char::is_control){return None}
+    let title=title.trim();let lower=title.to_lowercase();
+    let prefix=["timelapse of ","time-lapse of ","time lapse of "].into_iter().find(|p|lower.starts_with(p))?;
+    let label=title.get(prefix.len()..)?.trim();
+    let label=label.strip_prefix("a ").or_else(||label.strip_prefix("A ")).unwrap_or(label);
+    let label=label.strip_suffix(".webm").or_else(||label.strip_suffix(".mp4")).unwrap_or(label).trim();
+    if !(3..=48).contains(&label.chars().count())||label.chars().any(char::is_control){return None}
+    let mut chars=label.chars();let first=chars.next()?;
+    Some(first.to_uppercase().chain(chars).collect())
 }
 
 /// Brief-directed celebration treatment. These are deliberately explicit
@@ -2466,6 +2493,15 @@ mod footage_workflow_tests {
         assert_eq!(reference_duration_target(450,0),0);
     }
     #[test]
+    fn timelapse_labels_stay_literal_and_reject_ambiguous_source_names(){
+        assert_eq!(timelapse_source_label("Timelapse of lettuce emerging"),Some("Lettuce emerging".into()));
+        assert_eq!(timelapse_source_label("Time-lapse of a flower blooming.webm"),Some("Flower blooming".into()));
+        assert_eq!(timelapse_source_label("Timelapse of Drosera tokaiensis"),Some("Drosera tokaiensis".into()));
+        assert!(timelapse_source_label("IMG_0123.webm").is_none());
+        assert!(timelapse_source_label("Timelapse of \nunknown").is_none());
+        assert!(timelapse_source_label("Timelapse of  ").is_none());
+    }
+    #[test]
     fn reference_edit_contains_only_raw_media_and_aggregate_style(){
         use crate::{footage::{FootagePlan,Shot},reference_style::{ReferenceStyle,Cadence,Look}};
         let reference=asset(&"a".repeat(32),"video");let raw=asset(&"b".repeat(32),"video");
@@ -2807,10 +2843,12 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
     let assets = snapshot.assets;
     let visuals = sources::scoped_visuals(&assets, g.visual_asset_ids.as_deref())?;
     let video_montage=provider::is_scoped_video_montage(&g.provider,g.visual_asset_ids.is_some(),&visuals);
-    let exact_video_spans=if video_montage{Some(scoped_video_spans(&visuals,requested_frames,snapshot.fps)?)}else{None};
+    let exact_video_spans=if video_montage{Some(if g.scoped_concise_edit{scoped_concise_video_spans(&visuals,requested_frames,snapshot.fps)?}else{scoped_video_spans(&visuals,requested_frames,snapshot.fps)?})}else{None};
     let total_frames=exact_video_spans.as_ref().map_or(requested_frames,|s|s.iter().map(|(_,len)|len).sum());
     let duration=total_frames as f64/fps;
-    if video_montage&&total_frames<requested_frames{
+    if video_montage&&g.scoped_concise_edit{
+        job_event(a,"Director","planning",&format!("Concise edit selected {:.2}s of the requested {:.2}s across {} distinct original sources; no filler, repeat or speed change.",duration,g.duration,visuals.len())).await;
+    }else if video_montage&&total_frames<requested_frames{
         job_event(a,"Director","planning",&format!("Selected original videos supply {:.2}s of the requested {:.2}s. Keeping exact available footage without repeats or filler.",duration,g.duration)).await;
     }
     let assigned_audio=if video_montage&&g.audio_roles.is_none(){Vec::new()}else{audio::assignments(&assets,g.audio_roles.as_ref())?};
@@ -2914,7 +2952,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
             let smart=g.scoped_subject_fit&&local_fit_override.is_none()&&visual::permits_automatic_fit(&g.brief);
             let hook=if smart&&k==0{model::scoped_short_hook_spans(&visuals,&spans,snapshot.fps)}else{None};
             let middle=if smart&&k==1{model::scoped_middle_short_spans(&visuals,&spans,snapshot.fps)}else{None};
-            let mut analysed=footage::scoped_video_analysis(&a.root,asset,spans[k].1,snapshot.fps,&g.brief,smart,hook.as_ref().map(|h|h[0].1),middle.as_ref().map(|h|h[k].1),k>0,k+1==visuals.len(),&a.cancel).await?;
+            let mut analysed=footage::scoped_video_analysis(&a.root,asset,spans[k].1,snapshot.fps,&g.brief,smart,hook.as_ref().map(|h|h[0].1),middle.as_ref().map(|h|h[k].1),k>0,k+1==visuals.len(),g.scoped_concise_edit,&a.cancel).await?;
             if analysed.short_hook{
                 let revised=hook.as_ref().ok_or("Short opener has no verified exact duration allocation")?;
                 // Check the exact later clip mutation before accepting new
@@ -2931,7 +2969,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                     spans=hook.ok_or("Short opener has no verified exact duration allocation")?;
                     job_event(a,"Cut","planning","Verified a readable original opener and redistributed exact frames across the remaining distinct sources.").await;
                 }else{
-                    analysed=footage::scoped_video_analysis(&a.root,asset,spans[k].1,snapshot.fps,&g.brief,smart,None,None,false,false,&a.cancel).await?;
+                    analysed=footage::scoped_video_analysis(&a.root,asset,spans[k].1,snapshot.fps,&g.brief,smart,None,None,false,false,false,&a.cancel).await?;
                 }
             }
             if !analysed.short_hook&&analysed.selected_frames!=spans[k].1{
@@ -2939,14 +2977,15 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                 spans=revised;
             }
             if let Some(pair)=analysed.closing_pair{
-                if !smart||k+1!=visuals.len()||!footage::scoped_pair_valid(&pair,spans[k].1,(asset.duration*fps+1e-6).floor()as u32,snapshot.fps){
+                if !(smart||g.scoped_concise_edit&&analysed.timelapse_pair)||k+1!=visuals.len()||!footage::scoped_pair_valid(&pair,spans[k].1,(asset.duration*fps+1e-6).floor()as u32,snapshot.fps){
                     return Err("Invalid verified distinct closing intervals before project mutation".into());
                 }
                 video_closing_pair[k]=Some(pair);
                 job_event(a,"Cut","planning","Selected two independently supported, non-overlapping original intervals for the final beat; exact duration retained.").await;
             }
             if analysed.subject_selection_note{job_event(a,"Cut","planning","Selected an alternate exact interval with sustained sampled subject/companion evidence; no source speed change.").await;}
-            if smart{for note in &analysed.selection_diagnostics{job_event(a,"QA","planning",note).await;}job_event(a,"QA","planning",analysed.framing_note).await;}
+            for note in &analysed.selection_diagnostics{job_event(a,"QA","planning",note).await;}
+            if smart{job_event(a,"QA","planning",analysed.framing_note).await;}
             if video_closing_pair[k].is_none(){match analysed.window{
                 footage::ScopedWindow::Selected(start,before,after)=>{
                     video_source_in[k]=start;
@@ -3280,15 +3319,39 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                 }
             }
             if photo_montage||video_montage {
-                let opener=((fps*2.6).round()as u32).min(spans[0].1).max(1);
-                let mut title=highlight_overlay(0.,opener as f64/fps,&plan.title,fps,false,false);
-                let t=title.typography.as_mut().unwrap();
-                t.size=if plan.title.chars().count()>42{48}else{64};
-                t.max_lines=2;
-                t.color="#fff1dc".into();t.weight=600;
-                t.enter_frames=t.enter_frames.min(opener/3);
-                t.exit_frames=t.exit_frames.min(opener/3);
-                job_commit(a,"Motion",Command::Add{clip:title},"Placed editable title drawn only from the supplied topic").await?;
+                let b=g.brief.to_lowercase();
+                let concise_no_title=g.scoped_concise_edit&&["no text","no title","no captions","without text","without titles"].iter().any(|p|b.contains(p));
+                if !concise_no_title{
+                    let mut labels=vec![(0,plan.title.clone())];
+                    if video_montage&&g.scoped_concise_edit&&["timelapse","time lapse","time-lapse"].iter().any(|p|b.contains(p)){
+                        // A title from the supplied source is helpful when a
+                        // contained macro beat uses only the center of a tall
+                        // canvas. Preserve full picture, avoid covering an
+                        // actual portrait crop, and abstain on ambiguous names.
+                        let contained=a.inner.lock().await.p.clips.iter().filter(|c|c.track=="Media").all(|c|c.effects.fit=="contain");
+                        if contained{
+                            let exact=visuals.iter().map(|v|v.source.as_ref().and_then(|s|timelapse_source_label(&s.title))).collect::<Option<Vec<_>>>();
+                            if let Some(exact)=exact{labels=exact.into_iter().enumerate().collect();}
+                        }
+                    }
+                    for (k,label) in labels{
+                        let opener=((fps*if g.scoped_concise_edit{1.5}else{2.6}).round()as u32).min(spans[k].1).max(1);
+                        let mut title=highlight_overlay(spans[k].0 as f64/fps,opener as f64/fps,&label,fps,false,false);
+                        let t=title.typography.as_mut().unwrap();
+                        if g.scoped_concise_edit{
+                            // Keep the actual footage visible from frame zero.
+                            // Short, bold label rather than a separate intro slide.
+                            t.font="sans".into();t.size=if label.chars().count()>32{56}else{80};
+                            t.weight=800;t.color="#ffffff".into();t.enter="none".into();t.enter_frames=0;
+                        }else{
+                            t.size=if label.chars().count()>42{48}else{64};t.color="#fff1dc".into();t.weight=600;
+                        }
+                        t.max_lines=2;
+                        t.enter_frames=t.enter_frames.min(opener/3);
+                        t.exit_frames=t.exit_frames.min(opener/3);
+                        job_commit(a,"Motion",Command::Add{clip:title},"Placed editable label drawn only from supplied topic or original source title").await?;
+                    }
+                }
             } else if g.provider == "local" && g.local_design == typography::LocalDesign::Cinema {
                 // A subtle original still-image push-in uses actual Motion worker
                 // keyframes and keeps a cover-fitted source edge-to-edge. Do not
