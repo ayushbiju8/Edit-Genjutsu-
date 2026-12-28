@@ -235,7 +235,11 @@ impl NativeStream{
     }
     async fn stop(&mut self)->Result<(),String>{
         let _=self.child.start_kill();
-        if matches!(timeout(Duration::from_secs(2),self.child.wait()).await,Ok(Ok(_))){Ok(())}else{Err("Native original stream could not be reaped".into())}
+        let reaped=matches!(timeout(Duration::from_secs(2),self.child.wait()).await,Ok(Ok(_)));
+        if std::env::var("EG_NATIVE_DECODE_DIAGNOSTICS").as_deref()==Ok("1"){
+            eprintln!("Native original stream stop: consumed={} planned={} reaped={reaped}",self.next.saturating_sub(self.first),self.last-self.first+1);
+        }
+        if reaped{Ok(())}else{Err("Native original stream could not be reaped".into())}
     }
     async fn one(&mut self,source:&NativeSource)->Result<Bytes,String>{
         let index=self.next;
@@ -533,7 +537,17 @@ pub fn clip_for_frame<'a>(p:&'a Project,r:&FrameRequest)->Result<(&'a str,f64),S
 /// across ten seconds) also benefits: the old batch decoder timed out on
 /// an actual five-shot 15-second native plan. Preserve every existing
 /// source, exact-frame, transition, and disjointness gate.
-pub fn stream_clip_end(p:&Project,r:&FrameRequest,source:&NativeSource,pts:&[f64])->Option<usize>{
+pub fn direct_stream_requested(decoder:&str)->bool{decoder=="native"}
+pub fn stream_clip_end(p:&Project,r:&FrameRequest,source:&NativeSource,pts:&[f64],direct:bool)->Option<usize>{
+    // The server binds this explicit native-decoder option when it
+    // freezes the export snapshot. Auto and Reference Edit behavior stay
+    // unchanged. No editable project flag, title or brief is trusted.
+    stream_clip_end_policy(p,r,source,pts,direct)
+}
+fn stream_clip_end_policy(p:&Project,r:&FrameRequest,source:&NativeSource,pts:&[f64],direct:bool)->Option<usize>{
+    if p.reference_edit.is_none(){
+        return if direct{direct_raw_stream_end(p,r,source,pts)}else{None};
+    }
     let reference=p.reference_edit.as_ref()?;
     let fps=p.fps as f64;
     if r.output_frame!=r.composition_frame||
@@ -554,9 +568,66 @@ pub fn stream_clip_end(p:&Project,r:&FrameRequest,source:&NativeSource,pts:&[f64
     let last_time=c.source_in+last_output/fps-c.start;
     source.expected_index(last_time,pts)
 }
+/// Transport admission only, not a claim of how the timeline was produced.
+/// One already-qualified, directly imported original plays in exact,
+/// chronological, non-overlapping cores with one matching full-bleed scene
+/// each. Every response still uses clip_for_frame, the immutable server
+/// project/timing index, pinned source identity and decoded PNG+PTS proof.
+fn direct_raw_stream_end(p:&Project,r:&FrameRequest,source:&NativeSource,pts:&[f64])->Option<usize>{
+    if p.reference_edit.is_some()||(p.width,p.height)!=(1080,1920)
+        ||!matches!(p.fps,24|25|30)||!p.duration.is_finite()||!(1.0..=120.).contains(&p.duration)
+        ||p.fact_research.is_some()||p.data_story.is_some()||p.research_comparison.is_some()||p.sports_dataset.is_some()
+        ||!p.data_story_images.is_empty()||!p.sports_media.is_empty()||!p.sports_build_mode.is_base()
+        ||r.output_frame!=r.composition_frame{return None}
+    let f=p.fps as f64;
+    let exact=|t:f64|t.is_finite()&&t>=0.&&(t*f-(t*f).round()).abs()<1e-4;
+    let total=(p.duration*f).round();
+    if !exact(p.duration)||total<300.{return None}
+    let mut clips=p.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
+    let mut scenes=p.clips.iter().filter(|c|c.track=="Scenes").collect::<Vec<_>>();
+    // Deliberately narrow direct-original pilot for sustained exact cuts.
+    // Do not broaden to single-scene, arbitrary large or layered projects.
+    if !(4..=24).contains(&clips.len())||scenes.len()!=clips.len(){return None}
+    let asset_id=clips.first()?.asset_id.as_str();
+    if !crate::proxy::valid_id(asset_id){return None}
+    let mut matches=p.assets.iter().filter(|a|a.id==asset_id);
+    let asset=matches.next()?;
+    if matches.next().is_some()||asset.kind!="video"||asset.source.is_some()||asset.voiceover.is_some()||asset.efhub_capture.is_some()
+        ||!asset.duration.is_finite()||asset.duration<=0.||!source.info.duration.is_finite()||source.info.duration<=0.{return None}
+    let filename=asset.url.strip_prefix("/media/")?;
+    let extension=filename.strip_prefix(&format!("{asset_id}."))?;
+    if !matches!(extension,"webm"|"mkv")
+        ||source.original_path.file_name().and_then(|n|n.to_str())!=Some(filename)
+        ||source.path.extension().and_then(|e|e.to_str())!=Some(extension){return None}
+    // A duplicate ID (even on a different track) must not make request
+    // target selection ambiguous. The export snapshot normally rejects it.
+    let mut ids=HashSet::new();
+    if p.clips.iter().any(|c|!ids.insert(c.id.as_str())){return None}
+    if clips.iter().any(|c|c.asset_id!=asset_id||!exact(c.start)||!exact(c.duration)||!exact(c.source_in)
+        ||c.duration*f<1.||c.source_in+c.duration>asset.duration.min(source.info.duration)+1e-6)
+        ||scenes.iter().any(|s|s.presentation!=crate::presentation::ScenePresentation::Clean
+            ||s.transition.kind!=TransitionKind::Cut||!exact(s.start)||!exact(s.duration)||s.duration*f<1.){return None}
+    clips.sort_by(|a,b|a.start.total_cmp(&b.start));
+    scenes.sort_by(|a,b|a.start.total_cmp(&b.start));
+    if clips[0].start.abs()>1e-7
+        ||((clips.last()?.start+clips.last()?.duration)*f-total).abs()>1e-4
+        ||clips.windows(2).any(|w|(w[0].start+w[0].duration-w[1].start).abs()>1e-7
+            ||w[0].source_in+w[0].duration>w[1].source_in+1e-7)
+        ||clips.iter().zip(&scenes).any(|(c,s)|(c.start-s.start).abs()>1e-7||(c.duration-s.duration).abs()>1e-7){return None}
+    let (active_asset,time)=clip_for_frame(p,r).ok()?;
+    if active_asset!=asset_id{return None}
+    let current=source.expected_index(time,pts)?;
+    if r.expected_index!=current{return None}
+    let c=clips.iter().find(|c|c.id==r.clip_id)?;
+    let last_output=(c.start*f).round()+(c.duration*f).round()-1.;
+    let last_time=c.source_in+last_output/f-c.start;
+    let end=source.expected_index(last_time,pts)?;
+    (end>=current).then_some(end)
+}
 pub struct Context{
     pub project_id:String,
     pub project:Project,
+    pub direct_stream:bool,
     pub sources:std::collections::BTreeMap<String,crate::proxy::VideoTiming>,
     pub cache:Arc<Mutex<Cache>>,
     pub response_permit:Arc<Semaphore>,
@@ -604,6 +675,149 @@ mod tests{
         let mut c=Cache::default();let r=FrameRequest{output_frame:0,composition_frame:0,clip_id:"clip".into(),expected_index:0};
         assert!(c.reserve_request(&r,0).is_ok());assert!(c.reserve_request(&r,0).is_err());
         let r2=FrameRequest{output_frame:1,..r};assert!(c.reserve_request(&r2,1).is_ok());assert_eq!(c.requests.len(),1);
+    }
+    fn direct_stream_fixture()->(Project,NativeSource,Vec<f64>){
+        let mut p=Project::default();p.duration=15.;p.fps=30;
+        let asset_id="11111111111111111111111111111111";
+        let filename=format!("{asset_id}.webm");
+        let media_dir=PathBuf::from("/fixture/media");
+        let path=media_dir.join(&filename);
+        p.assets.push(Asset{id:asset_id.into(),name:"Raw".into(),kind:"video".into(),
+            url:format!("/media/{filename}"),duration:50.007,source:None,voiceover:None,efhub_capture:None});
+        let mut frame=0u32;
+        for (source_in,frames) in [(0u32,54u32),(255,78),(540,78),(792,78),(1323,78),(1416,84)]{
+            let start=frame as f64/30.;let duration=frames as f64/30.;frame+=frames;
+            let mut scene=Clip::new("Scenes",start,duration,"");
+            scene.presentation=crate::presentation::ScenePresentation::Clean;
+            let mut media=Clip::new("Media",start,duration,"");
+            media.asset_id=asset_id.into();media.source_in=source_in as f64/30.;media.style="media".into();
+            media.motion="none".into();
+            p.clips.extend([scene,media]);
+        }
+        let ticks=(0..1199).map(|i|i as i64*1001/24).collect::<Vec<_>>();
+        let pts=ticks.iter().map(|&t|t as f64/1000.).collect::<Vec<_>>();
+        let source=NativeSource{info:NativeInfo{width:1920,height:1012,duration:50.007},
+            path:path.clone(),original_path:path,media_dir,
+            identity:Identity{len:1,modified:None,dev:0,ino:0,ctime:0,ctime_nsec:0},ticks,tb:(1,1000)};
+        (p,source,pts)
+    }
+    fn direct_request(p:&Project,source:&NativeSource,pts:&[f64],clip_idx:usize,output_frame:u32)->FrameRequest{
+        let c=&p.clips[clip_idx];
+        let t=c.source_in+output_frame as f64/p.fps as f64-c.start;
+        FrameRequest{output_frame,composition_frame:output_frame,clip_id:c.id.clone(),expected_index:source.expected_index(t,pts).unwrap()}
+    }
+    #[test]
+    fn direct_raw_stream_pilot_only_admits_exact_active_source_cores(){
+        let (p,source,pts)=direct_stream_fixture();
+        assert!(direct_stream_requested("native"));
+        for mode in ["auto","browser","unknown",""]{assert!(!direct_stream_requested(mode));}
+        assert!(p.validate().is_ok());
+        for (i,c) in p.clips.iter().enumerate().filter(|(_,c)|c.track=="Media"){
+            let first=(c.start*30.).round() as u32;
+            let last=((c.start+c.duration)*30.).round() as u32-1;
+            let end=source.expected_index(c.source_in+last as f64/30.-c.start,&pts).unwrap();
+            for n in [first,first+1,last]{
+                let r=direct_request(&p,&source,&pts,i,n);
+                assert_eq!(stream_clip_end_policy(&p,&r,&source,&pts,false),None);
+                assert_eq!(stream_clip_end_policy(&p,&r,&source,&pts,true),Some(end));
+            }
+        }
+        // Lower source FPS can repeat the same exact original presentation
+        // across adjacent output frames. Never extend beyond this clip.
+        let a=direct_request(&p,&source,&pts,1,0);
+        let b=direct_request(&p,&source,&pts,1,1);
+        assert_eq!(a.expected_index,b.expected_index);
+        assert_eq!(direct_raw_stream_end(&p,&a,&source,&pts),direct_raw_stream_end(&p,&b,&source,&pts));
+    }
+    #[test]
+    fn direct_raw_stream_pilot_refuses_invalid_scope_and_timing(){
+        let (p,source,pts)=direct_stream_fixture();
+        let r=direct_request(&p,&source,&pts,1,0);
+        for case in 0..22{
+            let mut bad=p.clone();
+            match case{
+                0=>bad.assets[0].source=Some(crate::sources::Provenance{source_id:"commons-video:1".into(),title:"x".into(),author:"x".into(),page:"https://example.invalid".into(),license:"CC0".into(),license_url:"https://creativecommons.org/publicdomain/zero/1.0/".into()}),
+                1=>bad.assets[0].kind="image".into(),
+                2=>bad.assets[0].url="/media/not-the-original.webm".into(),
+                3=>bad.assets.push(bad.assets[0].clone()),
+                4=>bad.clips[3].asset_id="22222222222222222222222222222222".into(),
+                5=>bad.clips[3].start+=1./30.,
+                6=>bad.clips[3].start-=1./30.,
+                7=>bad.clips[3].source_in+=0.01,
+                8=>bad.clips[3].source_in=1.,
+                9=>bad.clips[3].source_in=49.,
+                10=>bad.clips[3].duration+=0.01,
+                11=>bad.clips[3].id=bad.clips[1].id.clone(),
+                12=>bad.clips[2].presentation=crate::presentation::ScenePresentation::Legacy,
+                13=>bad.clips[2].transition=crate::transitions::SceneTransition{kind:TransitionKind::WipeLeft,frames:6},
+                14=>bad.clips[2].duration-=1./30.,
+                15=>{bad.clips.remove(2);},
+                16=>bad.clips.push(Clip::new("Media",0.,1.,"extra")),
+                17=>bad.width=1920,
+                18=>bad.duration=5.,
+                19=>bad.assets[0].duration=49.,
+                20=>bad.assets[0].voiceover=Some(crate::voiceover::Provenance{engine:crate::voiceover::VoiceEngine::Piper,synthetic:true,sample_rate:16000,channels:1,original_samples:16000,padded_samples:16000,processing:None}),
+                21=>bad.assets[0].efhub_capture=Some(crate::efhub_capture::Provenance{player_id:"1".into(),source_url:"https://example.invalid".into(),captured_unix_secs:0,card_sha256:String::new(),sha256:String::new(),width:1,height:1,bytes:1,display_condition:crate::efhub_capture::DisplayCondition::BaseVerified,display_ovr:1,display_role:String::new(),display_stat_label:String::new(),display_stat_value:1,display_stat_bonus:0,boosters_on:0,boosters_off:0,manager_70:false,skill_fx_off:false,zero_progression:false,trained:None}),
+                _=>unreachable!(),
+            };
+            assert!(direct_raw_stream_end(&bad,&r,&source,&pts).is_none(),"case {case}");
+        }
+        let wrong=FrameRequest{output_frame:0,composition_frame:1,clip_id:r.clip_id.clone(),expected_index:r.expected_index};
+        assert!(direct_raw_stream_end(&p,&wrong,&source,&pts).is_none());
+        let wrong=FrameRequest{output_frame:0,composition_frame:0,clip_id:r.clip_id.clone(),expected_index:r.expected_index+1};
+        assert!(direct_raw_stream_end(&p,&wrong,&source,&pts).is_none());
+        let wrong=FrameRequest{output_frame:54,composition_frame:54,clip_id:r.clip_id.clone(),expected_index:r.expected_index};
+        assert!(direct_raw_stream_end(&p,&wrong,&source,&pts).is_none());
+        let mut wrong_source=source.clone();wrong_source.original_path=PathBuf::from("/fixture/media/other.webm");
+        assert!(direct_raw_stream_end(&p,&r,&wrong_source,&pts).is_none());
+    }
+
+    #[tokio::test]
+    #[ignore="requires verified original CC0 ice excerpt and local ffmpeg fd protocol"]
+    async fn actual_direct_ice_stream_matches_independent_original_rgb(){
+        let source_file=PathBuf::from(std::env::var("EG_REAL_ICE_SOURCE").expect("verified original ice excerpt"));
+        let root=std::env::temp_dir().join(format!("eg-direct-ice-{}",uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(root.join("media")).unwrap();
+        struct Cleanup(PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(root.clone());
+        let (p,_,_)=direct_stream_fixture();
+        let asset=&p.assets[0];let id=asset.id.as_str();
+        let path=root.join("media").join(format!("{id}.webm"));fs::copy(&source_file,&path).unwrap();
+        let timing=crate::proxy::export_video_timing(&root,&p,"native").await.unwrap();
+        let t=&timing[id];let source=t.native_source.as_ref().expect("actual eligible original");
+        assert_eq!((source.info.width,source.info.height),(1920,1012));
+        let mut requests=Vec::new();
+        for k in [0u32,1,84,124,426,449]{
+            let c=p.clips.iter().find(|c|c.track=="Media"&&c.start*30.<=k as f64+1e-6&&(c.start+c.duration)*30.>k as f64+1e-6).unwrap();
+            let time=c.source_in+k as f64/30.-c.start;
+            let r=FrameRequest{output_frame:k,composition_frame:k,clip_id:c.id.clone(),expected_index:source.expected_index(time,&t.pts).unwrap()};
+            let end=stream_clip_end_policy(&p,&r,source,&t.pts,true).expect("direct source geometry must qualify");
+            requests.push((r,end));
+        }
+        assert_eq!(requests.iter().map(|(r,_)|r.expected_index).collect::<Vec<_>>(),vec![0,0,227,259,1179,1198]);
+        let indices=requests.iter().map(|(r,_)|r.expected_index).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+        let expr=indices.iter().map(|i|format!("eq(n,{i})")).collect::<Vec<_>>().join("+");
+        let truth=timeout(Duration::from_secs(180),Command::new("ffmpeg").args(["-v","error","-nostdin","-threads","1","-i"]).arg(&source_file)
+            .args(["-map","0:V:0","-an","-vf",&format!("select='{expr}'"),"-frames:v",&indices.len().to_string(),"-fps_mode","passthrough","-pix_fmt","rgb24","-threads","1","-f","rawvideo","pipe:1"])
+            .kill_on_drop(true).output()).await.unwrap().unwrap();
+        assert!(truth.status.success());
+        let pixels=source.info.width as usize*source.info.height as usize*3;
+        assert_eq!(truth.stdout.len(),pixels*indices.len());
+        let (cancel,rx)=watch::channel(false);let mut cache=Cache::default();
+        for (r,end) in requests{
+            let i=r.expected_index;
+            let png=cache.stream_frame(id,source,i,end,rx.clone()).await.unwrap();
+            assert_eq!(cache.frames.len(),1);
+            let image=root.join(format!("verified-{i}.png"));fs::write(&image,png.as_ref()).unwrap();
+            let decoded=Command::new("ffmpeg").args(["-v","error","-nostdin","-i"]).arg(&image)
+                .args(["-frames:v","1","-pix_fmt","rgb24","-threads","1","-f","rawvideo","pipe:1"]).output().await.unwrap();
+            assert!(decoded.status.success());let n=indices.binary_search(&i).unwrap();
+            assert_eq!(decoded.stdout.as_slice(),&truth.stdout[n*pixels..(n+1)*pixels],"independent original RGB at source {i}");
+        }
+        assert!(!cache.stream_disabled);
+        cache.stream_frame(id,source,211,250,rx.clone()).await.unwrap();assert!(cache.stream.is_some());
+        cancel.send_replace(true);assert!(cache.stream_frame(id,source,212,250,rx).await.is_err());assert!(cache.stream.is_none());
+        println!("Verified actual original RGB at ice source indices {:?}; exact repeat/skip/context and active cancellation",indices);
     }
     #[test]
     fn native_stream_tail_rejects_extra_or_invalid_diagnostics(){

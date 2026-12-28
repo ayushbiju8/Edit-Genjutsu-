@@ -4034,7 +4034,7 @@ async fn start_export(State(a): State<App>, headers:HeaderMap, Json(x): Json<Sta
             encoder: Arc::new(Mutex::new(encoder)),
             cancel,
             ack_cursor:Arc::new(AtomicUsize::new(0)),
-            original:Arc::new(native_original::Context{project_id,project:p.clone(),sources:video_timing.clone(),cache:Arc::new(Mutex::new(native_original::Cache::default())),response_permit:Arc::new(tokio::sync::Semaphore::new(1))}),
+            original:Arc::new(native_original::Context{project_id,project:p.clone(),direct_stream:native_original::direct_stream_requested(&x.original_decoder),sources:video_timing.clone(),cache:Arc::new(Mutex::new(native_original::Cache::default())),response_permit:Arc::new(tokio::sync::Semaphore::new(1))}),
         },
     );
     event(
@@ -4119,7 +4119,7 @@ async fn original_frame(State(a):State<App>,Path(id):Path<String>,headers:Header
     // must not authorize a stale request), and before serving original pixels.
     {let i=a.inner.lock().await;validate_original_job(&i,&headers,&id,&r)?;}
     cache.reserve_request(&r,exp.ack_cursor.load(Ordering::SeqCst) as u32).map_err(err)?;
-    let bytes=if let Some(end)=native_original::stream_clip_end(&exp.original.project,&r,source,&timing.pts){
+    let bytes=if let Some(end)=native_original::stream_clip_end(&exp.original.project,&r,source,&timing.pts,exp.original.direct_stream){
         cache.stream_frame(asset_id,source,index,end,exp.cancel.subscribe()).await.map_err(err)?
     }else{cache.frame(asset_id,source,index,exp.cancel.subscribe()).await.map_err(err)?};
     {let i=a.inner.lock().await;validate_original_job(&i,&headers,&id,&r)?;}

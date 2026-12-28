@@ -420,6 +420,19 @@ synthesized timestamp is introduced. `EG_NATIVE_DECODE_DIAGNOSTICS=1`
 optionally records bounded relative seek steps, counts, outcome and elapsed
 time without file paths or media contents.
 
+For direct imported portrait highlights, explicitly choosing the Native
+original decoder enables the same bounded chronological stream transport
+only for a structurally verified snapshot: one qualified local original,
+4–24 contiguous exact-frame Media cores with matching Clean hard-cut
+Scenes, chronological nonoverlapping original ranges, and no special
+project or stock provenance. The server binds the decoder option at export
+creation; no editable claim of how the timeline was generated is trusted.
+Each request remains restricted to its exact active composition and source
+index/timestamp/image geometry, with pinned identity, one response permit
+and bounded cache. Each stream terminates at its core boundary; repeat/skip,
+cancellation, timeout recovery and reaping retain existing guards. Auto
+mode and the existing Reference Edit stream path remain unchanged.
+
 
 ## v0.36 — muted color evidence for dense abrupt cuts
 
