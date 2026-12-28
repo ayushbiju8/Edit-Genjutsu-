@@ -10,7 +10,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command, time::{sleep, timeout}};
+use tokio::{io::{AsyncReadExt,AsyncWriteExt}, process::Command, time::{sleep, timeout}};
 
 const SIDE: usize = 64;
 const PIXELS: usize = SIDE * SIDE;
@@ -129,6 +129,87 @@ fn ffmpeg(path:&Path)->Command{
     cmd.args(["-v","error","-nostdin","-threads","2","-protocol_whitelist","file,pipe","-format_whitelist",FORMATS,"-i"]).arg(path);
     cmd
 }
+// Optional OCR is local and observational only. Keep decoder and OCR
+// output bounded; no source text, path or frame is sent to any service.
+async fn bounded_ocr_child(cmd:&mut Command,input:Option<Vec<u8>>,out_cap:usize,err_cap:usize,deadline:Duration,cancel:&AtomicBool)->Result<(Vec<u8>,Vec<u8>),String>{
+    stopped(cancel)?;
+    cmd.env_clear();
+    for key in ["PATH","LANG","LC_ALL","LD_LIBRARY_PATH"]{if let Some(v)=std::env::var_os(key){cmd.env(key,v);}}
+    cmd.env("OMP_THREAD_LIMIT","1").stdin(if input.is_some(){Stdio::piped()}else{Stdio::null()}).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let job=async{
+        let mut child=cmd.spawn().map_err(|_|"Optional OCR process unavailable")?;
+        let mut stdin=child.stdin.take();let stdout=child.stdout.take().ok_or("Missing OCR output")?;let stderr=child.stderr.take().ok_or("Missing OCR diagnostics")?;
+        let send=async{if let Some(data)=input{stdin.as_mut().ok_or("Missing OCR input")?.write_all(&data).await.map_err(|_|"OCR input failed")?;}drop(stdin);Ok::<(),&str>(())};
+        let receive=async{let mut a=Vec::new();stdout.take((out_cap+1)as u64).read_to_end(&mut a).await.map_err(|_|"OCR output read failed")?;if a.len()>out_cap{return Err("OCR output limit")}Ok(a)};
+        let diagnostics=async{let mut a=Vec::new();stderr.take((err_cap+1)as u64).read_to_end(&mut a).await.map_err(|_|"OCR diagnostics read failed")?;if a.len()>err_cap{return Err("OCR diagnostics limit")}Ok(a)};
+        let (_,out,err)=tokio::try_join!(send,receive,diagnostics)?;
+        if !child.wait().await.map_err(|_|"OCR process incomplete")?.success(){return Err("OCR process failed")}
+        Ok((out,err))
+    };
+    tokio::select!{biased;_=await_cancel(cancel)=>Err(CANCELLED.into()),v=timeout(deadline,job)=>v.map_err(|_|"Optional OCR timeout".to_string())?.map_err(str::to_string)}
+}
+fn ocr_observed_pts(stderr:&[u8],requested:f64,lo:f64,hi:f64,w:u32,h:u32)->Option<f64>{
+    let text=std::str::from_utf8(stderr).ok()?;
+    let mut lines=text.lines().filter(|l|l.contains("Parsed_showinfo")&&l.contains("pts_time:"));
+    let line=lines.next()?;if lines.next().is_some(){return None}
+    if !line.contains(&format!("s:{w}x{h}"))||!line.contains("sar:1/1"){return None}
+    let v=line.split_once("pts_time:")?.1.split_whitespace().next()?.parse::<f64>().ok()?;
+    (v.is_finite()&&v>=lo&&v<hi&&(v-requested).abs()<=0.15).then_some(v)
+}
+fn ocr_pgm_valid(data:&[u8],w:u32,h:u32)->bool{
+    // FFmpeg pgm uses an uncompressed P5 header, then exact bytes. Avoid
+    // passing external-format metadata or arbitrarily large images to OCR.
+    let header=format!("P5
+{w} {h}
+255
+");
+    data.starts_with(header.as_bytes())&&data.len()==header.len()+w as usize*h as usize
+}
+async fn ocr_probe_frame(path:&Path,source_aspect:f64,requested:f64,lo:f64,hi:f64,white_overlay:bool,cancel:&AtomicBool)->Result<(f64,u32,u32,Vec<u8>),String>{
+    // Square-pixel, display-oriented coordinates, using the same original.
+    // Bound the resampled display-oriented long edge.
+    if !source_aspect.is_finite()||!(0.2..=5.).contains(&source_aspect)||!requested.is_finite()||requested<lo||requested>=hi{return Err("Unsupported OCR sample geometry".into())}
+    let (w,h)=if source_aspect>=1.{(960,(960./source_aspect).round()as u32)}else{((960.*source_aspect).round()as u32,960)};
+    let mut cmd=Command::new("ffmpeg");
+    cmd.args(["-hide_banner","-loglevel","info","-nostdin","-threads","2","-protocol_whitelist","file,pipe","-format_whitelist",FORMATS,"-ss",&format!("{requested:.6}"),"-copyts","-i"]).arg(path);
+    let filter=format!("scale={w}:{h}:flags=area,setsar=1,format=gray{},showinfo",if white_overlay{",lut=y='if(gte(val,220),0,255)'"}else{""});
+    cmd.args(["-map","0:V:0","-an","-sn","-dn","-filter_threads","1","-vf",&filter,"-frames:v","1","-threads:v","1","-f","image2pipe","-vcodec","pgm","pipe:1"]);
+    let (image,err)=bounded_ocr_child(&mut cmd,None,2*1024*1024,48*1024,Duration::from_secs(3),cancel).await?;
+    let time=ocr_observed_pts(&err,requested,lo,hi,w,h).ok_or("Unverified source OCR sample timestamp")?;
+    if !ocr_pgm_valid(&image,w,h){return Err("Invalid bounded OCR frame".into())}
+    let mut ocr=Command::new("/usr/bin/tesseract");
+    ocr.args(["stdin","stdout","-l","eng","--psm","11","tsv"]);
+    let (tsv,_)=bounded_ocr_child(&mut ocr,Some(image),64*1024,16*1024,Duration::from_secs(2),cancel).await?;
+    Ok((time,w,h,tsv))
+}
+// Return a positive veto only from actual, time-correlated OCR boxes.
+// A missing executable, unreadable script, malformed output or timeout is
+// explicitly unverified, not a statement that no text occurs in the shot.
+async fn scoped_text_veto(path:&Path,info:&Value,source_aspect:f64,target:f64,lo:f64,d:f64,fps:u32,verified:&crate::subject_track::VerifiedShot,cancel:&AtomicBool)->Result<Option<bool>,String>{
+    stopped(cancel)?;
+    if !Path::new("/usr/bin/tesseract").is_file(){return Ok(None)}
+    let near_zero=|x:&Value|x.as_str().and_then(|v|v.parse::<f64>().ok()).is_some_and(|v|v.is_finite()&&v.abs()<=0.001);
+    if !near_zero(&info["format"]["start_time"])||!info["streams"].as_array().is_some_and(|s|s.len()==1&&near_zero(&s[0]["start_time"]))||d<0.5||d>7.||!lo.is_finite()||lo<0.{return Ok(None)}
+    let job=async{
+        let mut samples=Vec::new();
+        // Fixed temporal strata and at most two fixed local luminance
+        // representations. Never use arbitrary recognized text as a prompt.
+        for white in [false,true]{
+            for f in [0.10,0.30,0.50,0.70,0.90]{
+                let (t,w,h,tsv)=ocr_probe_frame(path,source_aspect,lo+d*f,lo,lo+d,white,cancel).await?;
+                let frame=crate::scoped_ocr::parse_tsv(&tsv,w,h,t).ok_or("Invalid optional OCR result")?;
+                samples.push(frame);
+            }
+            let observed=crate::scoped_ocr::corroborated_boxes(&samples);
+            let veto=crate::scoped_ocr::would_cut_text(&observed,|t|verified.aperture_at_time(source_aspect,target,lo,d,fps,t)).ok_or("OCR aperture unverified")?;
+            if veto{return Ok::<bool,String>(true)}
+        }
+        Ok(false)
+    };
+    let checked=timeout(Duration::from_secs(15),job).await;
+    stopped(cancel)?;
+    match checked{Ok(Ok(v))=>Ok(Some(v)),_=>Ok(None)}
+}
 async fn video_samples(path:&Path,duration:f64,cancel:&AtomicBool)->Result<Vec<u8>,String>{
     // Decode the actual first non-attached video stream once. Sampling is
     // deliberately low resolution and limited even for a long input.
@@ -220,6 +301,54 @@ fn opening_trim_allowed(brief:Option<&str>,has_audio:bool,reference:bool,protect
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct IntroTrim{skip_samples:usize,card_end_frame:u32,trim_frames:u32}
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct EndingTrim{keep_samples:usize,available_frames:u32}
+fn explicitly_avoid_end_card(brief:Option<&str>)->bool{
+    let Some(b)=brief else{return false};
+    let text=b.to_ascii_lowercase().split(|c:char|!c.is_alphanumeric()).filter(|w|!w.is_empty()).collect::<Vec<_>>().join(" ");
+    let text=format!(" {text} ");
+    let has=|xs:&[&str]|xs.iter().any(|s|text.contains(&format!(" {s} ")));
+    !has(&["keep the outro","keep outro","keep ending","keep the ending","keep end card","preserve outro","preserve end card","keep title cards","preserve title cards"])&&
+        has(&["avoid static title cards","avoid title cards","no title cards","skip outro","skip the outro","remove end card","remove the end card","no outro","no end card","avoid static end cards"])
+}
+/// A static end graphic needs a compact bright central cluster and
+/// comparatively smooth surrounding background. Not OCR, identity, or
+/// a generic low-motion/low-light test.
+fn centered_graphic_plate(f:&[u8])->bool{
+    if f.len()!=PIXELS{return false}
+    let mut bg=Vec::new();let mut center=Vec::new();
+    for (i,&v) in f.iter().enumerate(){let x=i%SIDE;let y=i/SIDE;if (12..52).contains(&x)&&(12..52).contains(&y){center.push(v as f64)}else{bg.push(v as f64)}}
+    let stats=|x:&[f64]|{let mean=x.iter().sum::<f64>()/x.len()as f64;let std=(x.iter().map(|v|(v-mean).powi(2)).sum::<f64>()/x.len()as f64).sqrt();(mean,std)};
+    let (base,bg_std)=stats(&bg);let(_,mid_std)=stats(&center);
+    let bright=|x:&[f64]|x.iter().filter(|v|**v>=base+35.).count()as f64/x.len()as f64;
+    bg_std<=12.&&mid_std>=22.&&mid_std>=bg_std*2.5&&(0.025..=0.25).contains(&bright(&center))&&bright(&bg)<=0.012
+}
+fn reference_static_ending(pixels:&[u8],duration:f64,source:u32,target:u32,fps:u32)->Option<EndingTrim>{
+    if pixels.len()%PIXELS!=0||!duration.is_finite()||duration<=0.||source<target||fps==0{return None}
+    let f=pixels.chunks_exact(PIXELS).collect::<Vec<_>>();let n=f.len();
+    if n<9{return None}let dt=duration/n as f64;if !(0.25..=0.8).contains(&dt){return None}
+    let diff=|a:&[u8],b:&[u8]|a.iter().zip(b).map(|(x,y)|x.abs_diff(*y)as f64).sum::<f64>()/PIXELS as f64;
+    let mean=|a:&[u8]|a.iter().map(|x|*x as f64).sum::<f64>()/PIXELS as f64;
+    // Last 6 seconds only. A new active scene or a non-fading tail vetoes.
+    for start in (n.saturating_sub((6./dt).ceil()as usize)).max(3)..n.saturating_sub(3){
+        if !centered_graphic_plate(f[start])||diff(f[start-1],f[start])<24.||diff(f[start-2],f[start-1])<10.{continue}
+        let mut end=start+1;
+        while end<n&&centered_graphic_plate(f[end])&&diff(f[start],f[end])<=2.5&&diff(f[end-1],f[end])<=2.5{end+=1}
+        if (end-start)as f64*dt<1.6||end-start<4||n-end>3{continue}
+        let base=mean(f[end-1]);
+        if base<8.||f[end..].iter().enumerate().any(|(j,a)|{
+            let m=mean(a);let alpha=(m/base).clamp(0.,1.);
+            let residue=a.iter().zip(f[end-1]).map(|(x,y)|(*x as f64-*y as f64*alpha).abs()).sum::<f64>()/PIXELS as f64;
+            m>base+1.5||(j>0&&m>mean(f[end+j-1])+1.5)||residue>4.
+        }){continue}
+        // Leave one measured sample of source before the observed plate
+        // rather than claim its precise transition frame from 2fps data.
+        let keep_samples=start-1;
+        let available_frames=((keep_samples as f64/n as f64)*source as f64).floor()as u32;
+        if available_frames>=target&&source-available_frames>=fps{return Some(EndingTrim{keep_samples,available_frames})}
+    }
+    None
+}
 fn reference_title_prefix(pixels:&[u8],quality:&[f64],duration:f64,source:u32,target:u32,fps:u32)->Option<IntroTrim>{
     if !duration.is_finite()||duration<=0.||source==0||target==0||source<target||fps==0||pixels.len()%PIXELS!=0{return None}
     let frames=pixels.chunks_exact(PIXELS).collect::<Vec<_>>();
@@ -447,13 +576,25 @@ pub enum ScopedWindow{
 }
 #[derive(Clone,Debug)]
 pub struct ScopedSegment{
-    pub start:u32,pub frames:u32,pub framing:Option<(crate::subject_track::VerifiedShot,bool)>
+    pub start:u32,pub frames:u32,pub framing:Option<(crate::subject_track::VerifiedShot,bool)>,pub intermediate:Option<crate::subject_track::IntermediateCrop>
 }
 pub fn scoped_pair_valid(pair:&[ScopedSegment;2],total:u32,capacity:u32,fps:u32)->bool{
     let (a,b)=(&pair[0],&pair[1]);
     fps>0&&a.frames>=fps&&b.frames>=fps&&a.frames.checked_add(b.frames)==Some(total)
         &&a.start.checked_add(a.frames).and_then(|x|x.checked_add(fps/4)).is_some_and(|end|end<=b.start)
         &&b.start.checked_add(b.frames).is_some_and(|end|end<=capacity)
+        &&pair.iter().all(|s|!(s.framing.is_some()&&s.intermediate.is_some())&&s.intermediate.as_ref().is_none_or(|p|p.source_in_frames==s.start&&p.frames==s.frames&&p.fps==fps))
+}
+/// Crop verification must preserve the same sampled primary geometry used
+/// by coherent selection, not quietly switch to another plausible person.
+fn scoped_same_observed_track(a:&crate::subject_track::VerifiedShot,b:&crate::subject_track::VerifiedShot)->bool{
+    if a.samples.len()<4||b.samples.len()<4{return false}
+    let mut comparable=0usize;let mut matched=0usize;
+    for s in &a.samples{if let Some(t)=b.samples.iter().find(|t|(t.time-s.time).abs()<1e-6){
+        comparable+=1;
+        if s.rect.iou(t.rect)>=0.60&&match(s.companion,t.companion){(Some((x,_)),Some((y,_)))=>x.iou(y)>=0.50,(Some(_),None)=>false,_=>true}{matched+=1;}
+    }}
+    comparable>=4&&comparable*10>=a.samples.len()*9&&matched*10>=comparable*9
 }
 pub struct ScopedAnalysis{
     pub window:ScopedWindow,
@@ -588,7 +729,7 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
                     else{crate::detection::infer_with_companion(&canonical,duration,route.0,route.1,cancel).await?};
                 if let Ok(o)=samples{if (o.aspect()/aspect-1.).abs()<=0.025{
                     closing_coarse=Some((o,route));closing_adjudication=true;
-                    selection_diagnostics.push("Independent equipment probe for alternate closing phases; selection-only, full source preserved.".into());
+                    selection_diagnostics.push("Independent equipment probe for alternate closing phases; selection-only, no crop permission inferred.".into());
                 }}
             }
         }
@@ -701,12 +842,26 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
                                     start=c.start;window=ScopedWindow::Selected(c.start,before,after);force_contain=true;subject_selection_note=true;best=None;
                                 }}
                                 if let Some((a,b,_))=best{
-                                    let segment=|c:ScopedCandidate|{
+                                    let segment=|c:ScopedCandidate,last:bool|{
                                         let lo=c.start as f64/fps as f64;let d=c.len as f64/fps as f64;
-                                        let framing=if crop_requested&&!closing_adjudication{crate::subject_track::verify_shot(&o,9./16.,lo,d,fps,true).filter(|v|crate::scoped_fit::complete_track(v,true)).map(|v|(v,true))}else{None};
-                                        ScopedSegment{start:c.start,frames:c.len,framing}
+                                        let mut framing=None;let mut intermediate=None;
+                                        // Selection (including a generic-conflict probe)
+                                        // never authorizes crop. A frozen exact segment
+                                        // needs its own accepted local route, no conflict,
+                                        // independently coherent selection evidence, and
+                                        // independently verified same-track crop geometry.
+                                        if crop_requested&&route.1.is_some()&&r.scoped_local_hint(brief,lo,lo+d)==Some(route)
+                                            &&r.scoped_route_conflict_level(brief,lo,lo+d,route)==crate::semantic::ScopedRouteConflict::None
+                                            &&source_window_clear(&cuts,c.start,c.len){
+                                            if let Some(base)=crate::subject_track::verify_shot(&o,o.aspect(),lo,d,fps,false)
+                                                .filter(|v|if closing_adjudication{scoped_adjudicated_track_score(v,last,lo,lo+d).is_some()}else{scoped_contain_track_score(v,true,last,lo,lo+d).is_some()}){
+                                                framing=crate::subject_track::verify_shot(&o,9./16.,lo,d,fps,true).filter(|v|crate::scoped_fit::complete_track(v,true)&&scoped_same_observed_track(&base,v)).map(|v|(v,true));
+                                                if framing.is_none(){intermediate=crate::subject_track::verify_intermediate(&o,lo,d,fps).filter(|p|scoped_same_observed_track(&base,&p.verified));}
+                                            }
+                                        }
+                                        ScopedSegment{start:c.start,frames:c.len,framing,intermediate}
                                     };
-                                    let pair=[segment(a),segment(b)];
+                                    let pair=[segment(a,false),segment(b,true)];
                                     if scoped_pair_valid(&pair,len,source,fps){closing_pair=Some(pair);}
                                 }
                             }
@@ -715,7 +870,7 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
                 }
             }
         }
-        let mut framing=None;let mut intermediate=None;let mut short_hook=false;let mut framing_note=if closing_pair.is_some()&&closing_adjudication{"independent repeated equipment geometry selected two contained original intervals; no crop permission inferred"}else if closing_pair.is_some(){"two independent closing intervals selected; each keeps full context unless separately crop-verified"}else if crop_requested{"detected cut intersects selected interval"}else{"outside bounded smart framing eligibility"};
+        let mut framing=None;let mut intermediate=None;let mut short_hook=false;let mut framing_note=if closing_pair.is_some()&&closing_adjudication{"independent repeated equipment geometry selected two original intervals; only separately verified exact segments may use a crop"}else if closing_pair.is_some(){"two independent closing intervals selected; each keeps full context unless separately crop-verified"}else if crop_requested{"detected cut intersects selected interval"}else{"outside bounded smart framing eligibility"};
         let hint=|lo,hi|ranked.as_ref().map_or_else(||crate::semantic::scoped_crop_hint(brief,None,lo,hi),|r|r.scoped_hint(brief,lo,hi));
         if force_contain{framing_note="independent paired equipment evidence selected a contained original interval; no crop permission inferred";}
         if closing_pair.is_none()&&!force_contain&&crop_requested&&source_window_clear(&cuts,start,selected_frames){
@@ -760,6 +915,37 @@ pub async fn scoped_video_analysis(root:&Path,asset:&Asset,len:u32,fps:u32,brief
                             }
                         }
                     }
+                }
+            }
+        }
+        // Crop evidence alone cannot justify clipping an existing title.
+        // Check only exact approved original apertures; no reselection or
+        // retiming. Full portrait and intermediate panels are both covered.
+        let text_note=|v:Option<bool>|match v{
+            Some(true)=>"Observed high-confidence source text would be cropped; full source retained.",
+            Some(false)=>"No qualifying source text veto in bounded OCR samples (not an all-frame guarantee).",
+            None=>"Optional source OCR unavailable; source text unverified."
+        };
+        if let Some(pair)=closing_pair.as_mut(){
+            for segment in pair.iter_mut(){
+                let candidate=segment.framing.as_ref().map(|(v,_)|(v,9./16.)).or_else(||segment.intermediate.as_ref().map(|p|(&p.verified,p.aspect)));
+                if let Some((v,target))=candidate{
+                    let check=scoped_text_veto(&canonical,&info,aspect,target,segment.start as f64/fps as f64,segment.frames as f64/fps as f64,fps,v,cancel).await?;
+                    selection_diagnostics.push(text_note(check).into());
+                    if check==Some(true){segment.framing=None;segment.intermediate=None;}
+                }
+            }
+        }else{
+            let candidate=framing.as_ref().map(|(v,_)|(v,9./16.)).or_else(||intermediate.as_ref().map(|p|(&p.verified,p.aspect)));
+            if let Some((v,target))=candidate{
+                let lo=if short_hook{0.}else{start as f64/fps as f64};
+                let check=scoped_text_veto(&canonical,&info,aspect,target,lo,selected_frames as f64/fps as f64,fps,v,cancel).await?;
+                selection_diagnostics.push(text_note(check).into());
+                if check==Some(true){
+                    framing=None;intermediate=None;force_contain=true;
+                    framing_note="observed source text would be cropped; full source retained";
+                    // Keep short_hook set so the existing exact-duration
+                    // preflight falls back to the original allocation.
                 }
             }
         }
@@ -901,6 +1087,86 @@ async fn source_discontinuities(path:&Path,duration:f64,source:u32,fps:u32,cance
         "-f","null","-"]);
     let data=bounded(&mut cmd,128*1024,Duration::from_secs(45),cancel,"Original abrupt source-change scan").await?;
     parse_source_discontinuities(&data,duration,source,fps)
+}
+// Additional, conservative evidence for splitting a nearly-full,
+// already-edited short source without changing its source frame sequence.
+// This is NOT a replacement for the existing discontinuity band guard.
+const EXACT_CUT_SIDE:usize=160*90*3;
+fn parse_exact_candidates(bytes:&[u8],duration:f64)->Option<Vec<f64>>{
+    let text=std::str::from_utf8(bytes).ok()?;let mut lines=text.lines().filter(|l|!l.trim().is_empty());
+    let mut out=Vec::new();let mut prev=0.;
+    while let Some(frame)=lines.next(){
+        let t=frame.split_whitespace().find_map(|s|s.strip_prefix("pts_time:"))?.parse::<f64>().ok()?;
+        let score=lines.next()?.trim().strip_prefix("lavfi.scene_score=")?.parse::<f64>().ok()?;
+        if !t.is_finite()||t<=prev||t>duration+0.05||!score.is_finite()||!(0.12..=1.).contains(&score)||out.len()>=64{return None}
+        out.push(t);prev=t;
+    }
+    Some(out)
+}
+fn exact_cut_pts(stderr:&[u8],n:usize,duration:f64)->Option<Vec<f64>>{
+    let text=std::str::from_utf8(stderr).ok()?;let mut out=Vec::<f64>::new();
+    for line in text.lines().filter(|l|l.contains("Parsed_showinfo")&&l.contains("pts_time:")){
+        if out.len()>=n||!line.contains("s:160x90")||!line.contains("fmt:rgb24"){return None}
+        let t=line.split_once("pts_time:")?.1.split_whitespace().next()?.parse::<f64>().ok()?;
+        if !t.is_finite()||t<0.||t>duration+0.05||out.last().is_some_and(|x|t<=*x){return None}
+        out.push(t);
+    }
+    (out.len()==n&&out.first().is_some_and(|t|t.abs()<=0.00125)).then_some(out)
+}
+fn corroborated_exact_cuts(rgb:&[u8],pts:&[f64],candidates:&[f64],fps:u32,source:u32)->Vec<u32>{
+    if rgb.len()!=pts.len()*EXACT_CUT_SIDE||pts.len()<25||fps==0{return vec![]}
+    let frames=rgb.chunks_exact(EXACT_CUT_SIDE).collect::<Vec<_>>();
+    let d=frames.windows(2).map(|f|f[0].iter().zip(f[1]).map(|(a,b)|a.abs_diff(*b)as u64).sum::<u64>()as f64/(EXACT_CUT_SIDE as f64*255.)).collect::<Vec<_>>();
+    let mut cuts=Vec::new();
+    for &t in candidates{
+        let Some((i,_))=pts.iter().enumerate().min_by(|(_,a),(_,b)|(*a-t).abs().total_cmp(&(*b-t).abs()))else{continue};
+        if i<13||i+12>=pts.len()||(pts[i]-t).abs()>0.00125{continue}
+        let k=i-1;let current=d[k];let mut nearby=(k-12..=k+12).filter(|j|*j!=k).map(|j|d[j]).collect::<Vec<_>>();
+        nearby.sort_by(f64::total_cmp);let median=nearby[nearby.len()/2];
+        // A one-frame flash or a burst of motion normally has another
+        // substantial adjacent jump; a genuine isolated cut does not.
+        if current<0.075||current<3.*median.max(0.005)||(k-3..=k+3).any(|j|j!=k&&d[j]>=current*0.70){continue}
+        let side_med=|a:&[f64]|{let mut v=a.to_vec();v.sort_by(f64::total_cmp);v[1]};
+        if current<1.5*side_med(&d[k-3..k])||current<1.5*side_med(&d[k+1..=k+3]){continue}
+        let cross=|a:&[u8],b:&[u8]|a.iter().zip(b).map(|(x,y)|x.abs_diff(*y)as u64).sum::<u64>()as f64/(EXACT_CUT_SIDE as f64*255.);
+        if (i-3..i).any(|a|(i..i+3).any(|b|cross(frames[a],frames[b])<0.75*current)){continue}
+        let f=((pts[i]-0.00125)*fps as f64).ceil().max(0.) as u32;
+        if f>0&&f<source&&cuts.last().is_none_or(|a:&u32|f>*a+fps/4){cuts.push(f)}
+        if cuts.len()>=6{break}
+    }
+    cuts
+}
+async fn measured_exact_raw_cuts(path:&Path,duration:f64,source:u32,fps:u32,cancel:&AtomicBool)->Result<Option<Vec<u32>>,String>{
+    stopped(cancel)?;if !(0.5..=30.).contains(&duration){return Ok(None)}
+    let mut c=ffmpeg(path);c.args(["-map","0:V:0","-an","-sn","-dn","-filter_threads","1","-vf","setpts=PTS-STARTPTS,scale=320:180:flags=area,select='gt(scene,0.12)',metadata=print:key=lavfi.scene_score:file=-","-f","null","-"]);
+    let bytes=match bounded(&mut c,64*1024,Duration::from_secs(20),cancel,"Candidate original cut scan").await{Ok(b)=>b,Err(e) if e==CANCELLED=>return Err(e),Err(_)=>return Ok(None)};
+    let Some(candidates)=parse_exact_candidates(&bytes,duration)else{return Ok(None)};
+    if candidates.is_empty(){return Ok(Some(vec![]))}
+    let mut c=Command::new("ffmpeg");
+    c.args(["-hide_banner","-loglevel","info","-nostdin","-threads","2","-protocol_whitelist","file,pipe","-format_whitelist",FORMATS,"-i"]).arg(path);
+    c.args(["-map","0:V:0","-an","-sn","-dn","-filter_threads","1","-t",&format!("{duration:.6}"),"-vf","setpts=PTS-STARTPTS,scale=160:90:flags=area,setsar=1,format=rgb24,showinfo","-fps_mode","passthrough","-pix_fmt","rgb24","-threads:v","1","-f","rawvideo","pipe:1"]);
+    let (rgb,stderr)=match bounded_ocr_child(&mut c,None,1200*EXACT_CUT_SIDE,1024*1024,Duration::from_secs(20),cancel).await{Ok(v)=>v,Err(e) if e==CANCELLED=>return Err(e),Err(_)=>return Ok(None)};
+    if rgb.len()%EXACT_CUT_SIDE!=0{return Ok(None)}
+    let Some(pts)=exact_cut_pts(&stderr,rgb.len()/EXACT_CUT_SIDE,duration)else{return Ok(None)};
+    Ok(Some(corroborated_exact_cuts(&rgb,&pts,&candidates,fps,source)))
+}
+fn split_preserved_source(shots:&[Shot],cuts:&[u32],fps:u32,source:u32,values:&[f64])->Vec<Shot>{
+    let min=(fps*4).div_ceil(5);let mut out=Vec::new();
+    for s in shots{
+        let end=s.source_in_frames+s.frames;let mut start=s.source_in_frames;
+        for &cut in cuts{
+            if cut>=start+min&&cut<=end.saturating_sub(min){
+                out.push(Shot{source_in_frames:start,frames:cut-start,score:window_score(values,source,start,cut-start)});start=cut;
+            }
+        }
+        out.push(Shot{source_in_frames:start,frames:end-start,score:window_score(values,source,start,end-start)});
+    }
+    if out.len()>12||out.iter().map(|s|s.frames).sum::<u32>()!=shots.iter().map(|s|s.frames).sum::<u32>(){return shots.to_vec()}
+    // Every output source index must remain identical; no missing frame,
+    // repeat, reorder, retime, or inferred new source phase.
+    let a=shots.iter().flat_map(|s|s.source_in_frames..s.source_in_frames+s.frames);
+    let b=out.iter().flat_map(|s|s.source_in_frames..s.source_in_frames+s.frames);
+    if !a.eq(b){shots.to_vec()}else{out}
 }
 fn source_window_clear(cuts:&[(u32,u32)],start:u32,len:u32)->bool{
     let Some(end)=start.checked_add(len)else{return false};
@@ -1046,7 +1312,7 @@ pub async fn analyze_with_style(root:&Path,asset:&Asset,fps:u32,requested_frames
 /// Counts compare against the unchanged native cadence result; these are
 /// measured proximity hints, not beat detection or a guarantee of musicality.
 #[derive(Clone,Debug,Default,PartialEq)]
-pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32,pub diversity_replaced:usize,pub subject_first_applied:bool,pub subject_before:f64,pub subject_after:f64,pub detector:Option<crate::detection::Observations>,pub detector_class:Option<crate::detection::SubjectClass>,pub detector_applied:bool,pub detector_before:f64,pub detector_after:f64,pub detector_dense:Option<crate::detection::Observations>,pub dense_opener_refined:bool,pub detector_error:Option<&'static str>,pub detector_dense_error:Option<&'static str>,pub source_cut_bands:usize,pub source_cut_safe:bool,pub source_cut_warning:bool,pub verified_framing:Vec<Option<crate::subject_track::VerifiedShot>>,pub dense_replaced:usize,pub dense_retry_samples:usize,pub companion_pair_samples:usize,pub payoff_checked:bool,pub payoff_improved:bool,pub payoff_readable:bool,pub payoff_visual_probes:usize,pub payoff_visual_margin:Option<f64>,pub payoff_visual_supported:bool,pub payoff_visual_competing:bool,pub middle_visual_probes:usize,pub middle_replaced:usize,pub dense_fallback_samples:usize,pub dense_fallback_used:bool,pub hook_checked:bool,pub hook_improved:bool,pub hook_old:Option<crate::subject_track::HookEvidence>,pub hook_new:Option<crate::subject_track::HookEvidence>,pub hook_retry_samples:usize,pub detector_context_only:bool}
+pub struct RhythmReport{pub considered:bool,pub applied:bool,pub cuts:usize,pub baseline_matches:usize,pub selected_matches:usize,pub cadence_fidelity:Option<CadenceFidelityReport>,pub fast_cadence_fidelity:Option<CadenceFidelityReport>,pub opening_trim_frames:u32,pub ending_trim_frames:u32,pub existing_cut_splits:usize,pub diversity_replaced:usize,pub subject_first_applied:bool,pub subject_before:f64,pub subject_after:f64,pub detector:Option<crate::detection::Observations>,pub detector_class:Option<crate::detection::SubjectClass>,pub detector_applied:bool,pub detector_before:f64,pub detector_after:f64,pub detector_dense:Option<crate::detection::Observations>,pub dense_opener_refined:bool,pub detector_error:Option<&'static str>,pub detector_dense_error:Option<&'static str>,pub source_cut_bands:usize,pub source_cut_safe:bool,pub source_cut_warning:bool,pub verified_framing:Vec<Option<crate::subject_track::VerifiedShot>>,pub dense_replaced:usize,pub dense_retry_samples:usize,pub companion_pair_samples:usize,pub payoff_checked:bool,pub payoff_improved:bool,pub payoff_readable:bool,pub payoff_visual_probes:usize,pub payoff_visual_margin:Option<f64>,pub payoff_visual_supported:bool,pub payoff_visual_competing:bool,pub middle_visual_probes:usize,pub middle_replaced:usize,pub dense_fallback_samples:usize,pub dense_fallback_used:bool,pub hook_checked:bool,pub hook_improved:bool,pub hook_old:Option<crate::subject_track::HookEvidence>,pub hook_new:Option<crate::subject_track::HookEvidence>,pub hook_retry_samples:usize,pub detector_context_only:bool}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct CadenceFidelityReport{
     pub preferred_shots:usize,pub canonical_shots:usize,pub selected_shots:usize,
@@ -1223,7 +1489,7 @@ fn choose_rhythm_plan(values:&[f64],source:u32,target:u32,fps:u32,protected:&[(u
     };
     if baseline.len()<2{return (baseline,RhythmReport::default());}
     let before=rhythm_matches(&baseline,bonuses);
-    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0,diversity_replaced:0,subject_first_applied:false,subject_before:0.,subject_after:0.,detector:None,detector_class:None,detector_applied:false,detector_before:0.,detector_after:0.,detector_dense:None,dense_opener_refined:false,detector_error:None,detector_dense_error:None,source_cut_bands:0,source_cut_safe:false,source_cut_warning:false,verified_framing:vec![],dense_replaced:0,dense_retry_samples:0,companion_pair_samples:0,payoff_checked:false,payoff_improved:false,payoff_readable:false,payoff_visual_probes:0,payoff_visual_margin:None,payoff_visual_supported:false,payoff_visual_competing:false,middle_visual_probes:0,middle_replaced:0,dense_fallback_samples:0,dense_fallback_used:false,hook_checked:false,hook_improved:false,hook_old:None,hook_new:None,hook_retry_samples:0,detector_context_only:false};
+    let mut report=RhythmReport{considered:true,applied:false,cuts:baseline.len()-1,baseline_matches:before,selected_matches:before,cadence_fidelity:None,fast_cadence_fidelity:None,opening_trim_frames:0,ending_trim_frames:0,existing_cut_splits:0,diversity_replaced:0,subject_first_applied:false,subject_before:0.,subject_after:0.,detector:None,detector_class:None,detector_applied:false,detector_before:0.,detector_after:0.,detector_dense:None,dense_opener_refined:false,detector_error:None,detector_dense_error:None,source_cut_bands:0,source_cut_safe:false,source_cut_warning:false,verified_framing:vec![],dense_replaced:0,dense_retry_samples:0,companion_pair_samples:0,payoff_checked:false,payoff_improved:false,payoff_readable:false,payoff_visual_probes:0,payoff_visual_margin:None,payoff_visual_supported:false,payoff_visual_competing:false,middle_visual_probes:0,middle_replaced:0,dense_fallback_samples:0,dense_fallback_used:false,hook_checked:false,hook_improved:false,hook_old:None,hook_new:None,hook_retry_samples:0,detector_context_only:false};
     // The canonical cadence may merge touching nominal windows. Searching
     // those nominal lengths could unmerge them, only to fail the real-shot
     // guard. Reoptimize the real canonical lengths, with no touching starts,
@@ -1253,7 +1519,7 @@ async fn raw_subject_cues(path:&Path,duration:f64,cancel:&AtomicBool)->Result<Ve
 }
 fn subject_first_requested(brief:&str)->bool{
     let b=brief.to_ascii_lowercase();
-    ["subject first","subject-first","prioritize subject","story first","story-first","prioritize story","action first","action-first"].iter().any(|p|b.contains(p))
+    ["subject first","subject-first","prioritize subject","prioritize the subject","prioritize athlete","prioritize the athlete","athlete first","athlete-first","prioritize the player","story first","story-first","prioritize story","action first","action-first"].iter().any(|p|b.contains(p))
         && !["no cuts","uncut","keep entire","full footage"].iter().any(|p|b.contains(p))
 }
 fn average_cue(shots:&[Shot],cue:&[f64],source:u32,target:u32)->f64{
@@ -2097,12 +2363,166 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
         let final_meta=std::fs::symlink_metadata(&path).map_err(|_|"Original footage changed during subject cue analysis")?;
         if !crate::native_original::same_identity(&initial,&final_meta){return Err("Original video changed during subject cue analysis; review again".into())}
     }
+    // Explicit end-card exclusion, silent reference edit only. If a static
+    // graphic ending was positively measured and the exact requested frames
+    // still fit, replan entirely in the safe earlier source range. Do not
+    // carry any former per-shot detector/crop assertions onto new windows.
+    if !has_audio&&cadence.is_some()&&explicitly_avoid_end_card(brief)&&rhythm_report.opening_trim_frames==0{
+        if let Some(trim)=reference_static_ending(&pixels,duration,source_frames,target,fps){
+            let n=trim.keep_samples;let available=trim.available_frames;
+            if n>1&&values.len()==quality.len()&&motion.len()+1==values.len()&&n<=values.len()
+                &&shots.iter().any(|s|s.source_in_frames+s.frames>available)
+                &&protected.iter().all(|&(_,hi,_)|hi<=available){
+                let (mut alternate,mut rr)=choose_rhythm_plan(&values[..n],available,target,fps,&protected,&quality[..n],&motion[..n-1],cadence,None);
+                if alternate.iter().all(|s|s.frames>0&&s.source_in_frames<=available&&s.frames<=available-s.source_in_frames)
+                    &&alternate.iter().map(|s|s.frames).sum::<u32>()==target&&alternate.windows(2).all(|w|w[0].source_in_frames+w[0].frames<=w[1].source_in_frames){
+                    for s in &mut alternate{s.score=window_score(&values,source_frames,s.source_in_frames,s.frames)}
+                    rr.ending_trim_frames=source_frames-available;shots=alternate;rhythm_report=rr;
+                }
+            }
+        }
+    }
+    // Near-full silent short, where there isn't enough unused footage
+    // for meaningful new cuts: retain the exact selected source sequence
+    // and expose only corroborated existing visual boundaries. Independently
+    // remeasure each resulting exact core before any crop is authorized.
+    if !has_audio&&smart_fit&&cadence.is_some_and(|c|c.hook_priority)&&brief.is_some_and(subject_first_requested)
+        &&brief.is_some_and(crate::visual::permits_automatic_fit)&&source_frames>=target&&source_frames-target<=6*fps&&target*10>=source_frames*7
+        &&rhythm_report.verified_framing.iter().all(|v|v.is_none())&&duration<=30.
+        &&info["format"]["start_time"].as_str().and_then(|x|x.parse::<f64>().ok()).is_some_and(|x|x.is_finite()&&x.abs()<=0.00125)
+        &&info["streams"].as_array().is_some_and(|v|v.len()==1&&v[0]["codec_type"]=="video"&&v[0]["start_time"].as_str().and_then(|x|x.parse::<f64>().ok()).is_some_and(|x|x.is_finite()&&x.abs()<=0.00125)){
+        if let (Some(aspect),Some(class))=(detector_aspect,brief.and_then(crate::detection::class_for_brief).filter(|c|*c==crate::detection::SubjectClass::Person)){
+            let companion=brief.and_then(crate::detection::companion_for_brief);
+            if let Some(cuts)=measured_exact_raw_cuts(&path,duration,source_frames,fps,cancel).await?{
+                let split=split_preserved_source(&shots,&cuts,fps,source_frames,&values);
+                if split.len()>shots.len(){
+                    let old_count=shots.len();shots=split;rhythm_report.existing_cut_splits=shots.len()-old_count;
+                    // Discard prior shot-specific evidence not measured on
+                    // the new exact cores; each crop must stand on its own.
+                    rhythm_report.verified_framing=vec![None;shots.len()];rhythm_report.detector=None;rhythm_report.detector_dense=None;rhythm_report.detector_applied=false;rhythm_report.source_cut_safe=false;
+                    let ranges=shots.iter().map(|s|(s.source_in_frames as f64/fps as f64,(s.source_in_frames+s.frames)as f64/fps as f64)).collect::<Vec<_>>();
+                    if let Ok(obs)=crate::detection::infer_ranges_with_companion(&path.canonicalize().map_err(|_|"Original media unavailable")?,duration,class,companion,&ranges,cancel).await?{
+                        if (obs.aspect()/display_aspect-1.).abs()<=0.025{
+                            for (i,s) in shots.iter().enumerate(){
+                                let lo=s.source_in_frames as f64/fps as f64;let d=s.frames as f64/fps as f64;
+                                if let Some(v)=crate::subject_track::verify_shot(&obs,aspect,lo,d,fps,true).filter(|v|crate::scoped_fit::complete_track(v,companion.is_some())){
+                                    let veto=scoped_text_veto(&path,&info,display_aspect,aspect,lo,d,fps,&v,cancel).await?;
+                                    if veto!=Some(true){rhythm_report.verified_framing[i]=Some(v)}
+                                }
+                            }
+                            rhythm_report.detector=Some(obs.clone());rhythm_report.detector_dense=Some(obs);rhythm_report.detector_class=Some(class);
+                        }
+                    }
+                    let final_meta=std::fs::symlink_metadata(&path).map_err(|_|"Original media unavailable after exact-cut analysis")?;
+                    if !crate::native_original::same_identity(&initial,&final_meta){return Err("Original video changed during exact-cut analysis; review again".into())}
+                }
+            }
+        }
+    }
     stopped(cancel)?;
     Ok((FootagePlan{shots,source_frames,sample_count:values.len(),has_audio,duration_frames:target,display_aspect,landscape:display_aspect>1.},report,rhythm_report))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn source_boundary_split_preserves_every_index_and_requires_substantial_cores(){
+        let s=vec![Shot{source_in_frames:3,frames:60,score:0.5},Shot{source_in_frames:90,frames:60,score:0.5}];
+        let vals=vec![0.5;30];
+        let out=split_preserved_source(&s,&[12,33,120],30,200,&vals);
+        assert_eq!(out.iter().map(|s|(s.source_in_frames,s.frames)).collect::<Vec<_>>(),vec![(3,30),(33,30),(90,30),(120,30)]);
+        assert!(split_preserved_source(&s,&[10,25,145],30,200,&vals).iter().map(|s|(s.source_in_frames,s.frames)).eq(s.iter().map(|s|(s.source_in_frames,s.frames))));
+        assert!(subject_first_requested("Prioritize the athlete and actual athletic movement"));
+        assert!(!subject_first_requested("Prioritize the athlete but keep entire footage"));
+    }
+    #[test]
+    fn exact_cut_requires_isolated_persistent_picture_change_not_flash(){
+        let pts=(0..60).map(|i|i as f64/30.).collect::<Vec<_>>();
+        let mut rgb=Vec::new();
+        for i in 0..60{rgb.extend(vec![if i<30{60u8+(i%3)as u8}else{140u8+(i%3)as u8};EXACT_CUT_SIDE]);}
+        assert_eq!(corroborated_exact_cuts(&rgb,&pts,&[1.],30,60),vec![30]);
+        let mut flash=vec![60u8;60*EXACT_CUT_SIDE];flash[30*EXACT_CUT_SIDE..31*EXACT_CUT_SIDE].fill(230);
+        assert!(corroborated_exact_cuts(&flash,&pts,&[1.],30,60).is_empty());
+        assert!(corroborated_exact_cuts(&rgb,&pts,&[0.90],30,60).is_empty());
+    }
+    #[tokio::test]
+    #[ignore="requires a locally provided silent CC BY sports clip"]
+    async fn actual_sports_source_boundary_matches_native_frame_grid(){
+        let path=PathBuf::from(std::env::var_os("EG_END_CARD_SOURCE").expect("authorized test path"));
+        let cancel=AtomicBool::new(false);let info=metadata(&path,&cancel).await.unwrap();
+        let duration=crate::proxy::video_duration(&info).unwrap();let source=(duration*30.+1e-6).floor()as u32;
+        let cuts=measured_exact_raw_cuts(&path,duration,source,30,&cancel).await.unwrap().unwrap();
+        assert_eq!(cuts,vec![189]);
+        let base=vec![Shot{source_in_frames:3,frames:450,score:0.5}];
+        let split=split_preserved_source(&base,&cuts,30,source,&vec![0.5;40]);
+        assert_eq!(split.iter().map(|s|(s.source_in_frames,s.frames)).collect::<Vec<_>>(),vec![(3,186),(189,264)]);
+    }
+    #[test]
+    fn explicit_static_end_card_requires_graphic_temporal_evidence_and_available_frames(){
+        assert!(explicitly_avoid_end_card(Some("Short video, avoid static title cards.")));
+        assert!(!explicitly_avoid_end_card(Some("Avoid title cards but keep the outro")));
+        assert!(!explicitly_avoid_end_card(Some("Cinematic documentary highlights")));
+        let mut plate=vec![36u8;PIXELS];for y in 24..40{for x in 24..38{plate[y*SIDE+x]=130;}}
+        assert!(centered_graphic_plate(&plate));
+        let active=(0..PIXELS).map(|i|if i%2==0{160}else{90}).collect::<Vec<u8>>();
+        let active2=active.iter().map(|v|250-*v).collect::<Vec<_>>();
+        let mut pixels=Vec::new();for i in 0..32{pixels.extend(if i%2==0{&active}else{&active2})}
+        for _ in 0..5{pixels.extend(&plate)}
+        pixels.extend(plate.iter().map(|v|v/2));pixels.extend(plate.iter().map(|v|v/20));
+        let t=reference_static_ending(&pixels,19.5,585,450,30).unwrap();
+        assert!(t.available_frames>=450&&t.available_frames<480);
+        assert!(reference_static_ending(&pixels,19.5,585,480,30).is_none());
+        // A dark new image is not an observed fade of the plate.
+        let mut new_scene=pixels.clone();let n=new_scene.len();for i in n-PIXELS..n{new_scene[i]=if i%2==0{0}else{10}}
+        assert!(reference_static_ending(&new_scene,19.5,585,450,30).is_none());
+        let still=plate.repeat(39);assert!(reference_static_ending(&still,19.5,585,450,30).is_none());
+    }
+    #[tokio::test]
+    #[ignore="requires a locally provided silent CC BY sports clip"]
+    async fn actual_static_sports_end_card_can_be_excluded_at_exact_duration(){
+        let path=PathBuf::from(std::env::var_os("EG_END_CARD_SOURCE").expect("authorized test path"));
+        let cancel=AtomicBool::new(false);let info=metadata(&path,&cancel).await.unwrap();
+        assert!(info["streams"].as_array().unwrap().iter().all(|v|v["codec_type"]=="video"));
+        let duration=crate::proxy::video_duration(&info).unwrap();
+        let pixels=video_samples(&path,duration,&cancel).await.unwrap();let source=(duration*30.+1e-6).floor()as u32;
+        let t=reference_static_ending(&pixels,duration,source,450,30).unwrap();
+        assert!(t.available_frames>=450&&t.available_frames<=470);println!("Safe measured source end {:.3}s",t.available_frames as f64/30.);
+    }
+    #[test]
+    fn optional_ocr_requires_one_actual_display_pts_and_exact_pgm(){
+        use super::*;
+        let valid=b"[Parsed_showinfo_3 @ x] n: 0 pts: 7608 pts_time:7.608 fmt:gray sar:1/1 s:960x720";
+        assert_eq!(ocr_observed_pts(valid,7.58,7.,8.,960,720),Some(7.608));
+        assert_eq!(ocr_observed_pts(valid,7.58,7.,7.60,960,720),None);
+        assert_eq!(ocr_observed_pts(valid,7.58,7.,8.,720,960),None);
+        assert_eq!(ocr_observed_pts(valid,7.20,7.,8.,960,720),None);
+        assert_eq!(ocr_observed_pts(&[valid.as_slice(),b"
+",valid.as_slice()].concat(),7.58,7.,8.,960,720),None);
+        assert!(ocr_pgm_valid(b"P5
+2 2
+255
+1234",2,2));
+        assert!(!ocr_pgm_valid(b"P5
+2 2
+255
+12345",2,2));
+    }
+    #[tokio::test]
+    #[ignore="requires local Tesseract English and verified silent CC BY source"]
+    async fn actual_scoped_ocr_veto_for_existing_source_title(){
+        use super::*;
+        use crate::subject_track::{VerifiedShot,VerifiedCrop};
+        let path=PathBuf::from(std::env::var_os("EG_OCR_TEST_SOURCE").expect("authorized test path"));
+        let cancel=AtomicBool::new(false);
+        let info=metadata(&path,&cancel).await.unwrap();
+        let aspect=display_aspect(&info).unwrap();
+        assert!((aspect-4./3.).abs()<0.01);
+        let v=VerifiedShot{crop:VerifiedCrop::Static{x:0.5,y:0.5},total:4,tracked:4,visible:4,minimum:1.,mean_score:1.,companion_visible:4,median_height:0.2,opening_height:0.2,closing_height:0.2,probe_times:[6.8,7.5,8.3],samples:vec![],active_picture:None};
+        assert_eq!(scoped_text_veto(&path,&info,aspect,0.8,190./30.,75./30.,30,&v,&cancel).await.unwrap(),Some(true));
+        assert_eq!(scoped_text_veto(&path,&info,aspect,aspect,190./30.,75./30.,30,&v,&cancel).await.unwrap(),Some(false));
+        cancel.store(true,Ordering::Relaxed);
+        assert!(scoped_text_veto(&path,&info,aspect,0.8,190./30.,75./30.,30,&v,&cancel).await.is_err());
+    }
     use super::*;
     #[test]
     fn activity_prior_does_not_smear_across_detected_cut(){
@@ -2229,6 +2649,13 @@ mod tests {
         let samples=(0..12).map(|k|FocalSample{time:k as f64*0.25,rect,confidence:0.8,score:0.7,companion:if [0,1,4,5,9,10].contains(&k){Some((bike,0.7))}else{None}}).collect::<Vec<_>>();
         let mut v=VerifiedShot{crop:VerifiedCrop::Static{x:0.5,y:0.5},total:12,tracked:12,visible:12,minimum:1.,mean_score:0.7,companion_visible:6,median_height:0.35,opening_height:0.35,closing_height:0.35,probe_times:[0.,1.,2.],samples,active_picture:None};
         assert!(scoped_adjudicated_track_score(&v,true,0.,3.).is_some());
+        assert!(scoped_same_observed_track(&v,&v));
+        let mut switched=v.clone();for sample in &mut switched.samples{sample.rect.l+=0.2;sample.rect.r+=0.2;}
+        assert!(!scoped_same_observed_track(&v,&switched));
+        let mut missing=v.clone();missing.samples.truncate(9);assert!(!scoped_same_observed_track(&v,&missing));
+        let mut wrong_pair=v.clone();for sample in &mut wrong_pair.samples{if let Some((b,_))=sample.companion.as_mut(){b.l+=0.3;b.r+=0.3;}}
+        assert!(!scoped_same_observed_track(&v,&wrong_pair));
+
         v.tracked=10;assert!(scoped_adjudicated_track_score(&v,true,0.,3.).is_none());v.tracked=12;
         v.companion_visible=3;assert!(scoped_adjudicated_track_score(&v,true,0.,3.).is_none());v.companion_visible=6;
         for s in &mut v.samples{if s.time>=2.{s.companion=None;}}
@@ -2248,7 +2675,7 @@ mod tests {
     }
     #[test]
     fn scoped_closing_pair_guards_exact_duration_order_gap_and_capacity(){
-        let segment=|start,frames|ScopedSegment{start,frames,framing:None};
+        let segment=|start,frames|ScopedSegment{start,frames,framing:None,intermediate:None};
         assert!(scoped_pair_valid(&[segment(90,90),segment(240,97)],187,600,30));
         assert!(!scoped_pair_valid(&[segment(90,90),segment(180,97)],187,600,30));
         assert!(!scoped_pair_valid(&[segment(240,90),segment(90,97)],187,600,30));

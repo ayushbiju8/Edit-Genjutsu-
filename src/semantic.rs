@@ -342,7 +342,7 @@ const OUTDOOR_ACTIVITIES:&[(&str,&[&str])]=&[
     ("mountaineering",&["mountaineering","mountaineer","alpinism","alpine climbing"]),
     ("hiking",&["hiking","hike","hiker","trekking","trek","backpacking"]),
     ("cycling",&["cycling","cyclist","bicycling","bicycle ride","bike riding"]),
-    ("mountain biking",&["mountain biking","mountain bike","mtb"]),
+    ("mountain biking",&["mountain biking","mountain bike","mountainbike","mountainbiking","mtb"]),
     ("trail running",&["trail running","trail runner","trail run"]),
     ("running",&["running","runner","jogging","jog","sprinting"]),
     ("skiing",&["skiing","skier","ski"]),
@@ -356,7 +356,12 @@ fn outdoor_activities(brief:&str)->Vec<&'static str>{
         .map(|(label,_)|*label).collect();
     // More specific requests trump overlapping generic variants.
     if labels.contains(&"trail running"){labels.retain(|l|*l!="running");}
-    if labels.is_empty()&&["climbing","climb","climber"].iter().any(|cue|phrase(brief,cue)) {
+    // An explicit generic climbing clause must remain in a mixed-activity
+    // brief. Do not let the cycling detector become a global route simply
+    // because mountain biking was more specifically named. Preserve specific
+    // climbing variants when they were explicitly requested, however.
+    if !labels.iter().any(|l|matches!(*l,"ice climbing"|"rock climbing"|"mountaineering"))
+        &&["climbing","climb","climber"].iter().any(|cue|phrase(brief,cue)) {
         labels.extend(["ice climbing","rock climbing","mountaineering"]);
     }
     if labels.is_empty()&&["outdoor adventure","outdoor adventures","outdoor action","adventure sports","outdoor sports","adventure video","adventure montage","adventure film"].iter().any(|cue|phrase(brief,cue)){
@@ -365,7 +370,7 @@ fn outdoor_activities(brief:&str)->Vec<&'static str>{
     labels
 }
 fn scoped_activity_negation(brief:&str)->bool{
-    ["no","without","avoid","exclude"].iter().any(|prefix|["surf","surfing","surfers","surfboard","cycling","biking","bicycles","mountain biking","bikes","bicycle","climbing","ice climbing","hiking","running","skiing","snowboarding","kayaking"].iter().any(|word|phrase(brief,&format!("{prefix} {word}"))))
+    ["no","without","avoid","exclude"].iter().any(|prefix|["surf","surfing","surfers","surfboard","cycling","biking","bicycles","mountain biking","mountainbike","mountainbiking","bikes","bicycle","climbing","ice climbing","hiking","running","skiing","snowboarding","kayaking"].iter().any(|word|phrase(brief,&format!("{prefix} {word}"))))
 }
 /// Source titles are untrusted display metadata. For a requested outdoor
 /// activity only, a unique fixed title token may route a local equipment
@@ -379,7 +384,7 @@ pub fn scoped_equipment_route(brief:&str,title:&str)->Option<(crate::detection::
     if ["birthday","crowd","group","herd","family gathering","no rider","without rider"].iter().any(|p|phrase(&brief,p)){return None}
     let excluded=|words:&[&str]|["no","without","avoid","exclude"].iter().any(|prefix|words.iter().any(|word|phrase(&brief,&format!("{prefix} {word}"))));
     let surf=!excluded(&["surf","surfing","surfers","surfboard"])&&outdoors.contains(&"surfing")&&["surf","surfing","surfer","surfboard"].iter().any(|p|phrase(&label,p));
-    let bike=!excluded(&["cycling","biking","bicycles","mountain biking","bikes","bicycle"])&&(outdoors.contains(&"cycling")||outdoors.contains(&"mountain biking"))&&["cycling","cyclist","mountain bike","mountain biking","dirt jump biking","dirt jump cycling","dirt biking","bicycle","bmx"].iter().any(|p|phrase(&label,p));
+    let bike=!excluded(&["cycling","biking","bicycles","mountain biking","mountainbike","mountainbiking","bikes","bicycle"])&&(outdoors.contains(&"cycling")||outdoors.contains(&"mountain biking"))&&["cycling","cyclist","mountain bike","mountain biking","mountainbike","mountainbiking","dirt jump biking","dirt jump cycling","dirt biking","bicycle","bmx"].iter().any(|p|phrase(&label,p));
     match(surf,bike){(true,false)=>Some((SubjectClass::Person,Some(SubjectClass::Surfboard))),(false,true)=>Some((SubjectClass::Person,Some(SubjectClass::Bicycle))),_=>None}
 }
 /// Pexels' API presents a generic display title, but its already validated
@@ -522,6 +527,12 @@ impl Ranked {
             else{return ScopedRouteConflict::Hard}
         }
         result
+    }
+    /// Exact accepted local activity evidence only, never a title or
+    /// explicit-topic fallback. Used for independent split reframing.
+    pub fn scoped_local_hint(&self,brief:&str,start:f64,end:f64)->Option<(crate::detection::SubjectClass,Option<crate::detection::SubjectClass>)>{
+        let text=normalized(brief);let outdoors=outdoor_activities(&text);
+        scoped_crop_hint_from_evidence(&text,&outdoors,&self.scoped_activity_evidence,start,end)
     }
     pub fn scoped_hint(&self,brief:&str,start:f64,end:f64)->Option<(crate::detection::SubjectClass,Option<crate::detection::SubjectClass>)>{
         let text=normalized(brief);
@@ -670,11 +681,13 @@ mod tests {
     assert_eq!(scoped_equipment_route("Outdoor adventures","UCF Surf Team"),Some((SubjectClass::Person,Some(SubjectClass::Surfboard))));
     assert_eq!(scoped_equipment_route("Outdoor adventures","Dirt jump biking"),Some((SubjectClass::Person,Some(SubjectClass::Bicycle))));
     assert_eq!(scoped_equipment_route("mountain biking","surf competition"),None);
+    assert_eq!(scoped_equipment_route("Outdoor climbing and mountain biking","Long manuals on a mountainbike"),Some((SubjectClass::Person,Some(SubjectClass::Bicycle))));
     assert_eq!(scoped_equipment_route("Outdoor adventures","Surfing and mountain biking"),None);
     assert_eq!(scoped_equipment_route("birthday","surf competition"),None);
     assert_eq!(scoped_equipment_route("Outdoor adventures group","surf competition"),None);
     assert_eq!(scoped_equipment_route("Outdoor adventures no surfing","surf competition"),None);
     assert_eq!(scoped_equipment_route("Outdoor adventures avoid mountain biking","dirt biking"),None);
+    assert_eq!(scoped_equipment_route("Outdoor adventures avoid mountainbike","Long manuals on a mountainbike"),None);
     let mut p=crate::sources::Provenance{source_id:"pexels:123".into(),title:"Pexels video 123".into(),author:"fixture".into(),page:"https://www.pexels.com/video/surfing-waves-123/".into(),license:"Pexels License".into(),license_url:"https://www.pexels.com/license/".into()};
     assert_eq!(scoped_source_equipment_route("Outdoor adventures",&p),Some((SubjectClass::Person,Some(SubjectClass::Surfboard))));
     p.page="https://example.invalid/video/surfing-waves-123/".into();assert_eq!(scoped_source_equipment_route("Outdoor adventures",&p),None);
@@ -789,6 +802,11 @@ mod tests {
    assert_eq!(outdoor_activities("hiking trail montage"),vec!["hiking"]);
    assert_eq!(outdoor_activities("trail running highlights"),vec!["trail running"]);
    assert_eq!(outdoor_activities("mountain biking adventure"),vec!["mountain biking"]);
+   assert_eq!(outdoor_activities("Outdoor climbing and mountain biking"),vec!["mountain biking","ice climbing","rock climbing","mountaineering"]);
+   assert_eq!(outdoor_activities("ice climbing and mountain biking"),vec!["ice climbing","mountain biking"]);
+   // No exact activity hypothesis, no global equipment route on a mixed brief.
+   assert_eq!(scoped_crop_hint("Outdoor climbing and mountain biking",None,0.,5.),None);
+   assert_eq!(scoped_crop_hint("ice climbing and mountain biking",None,0.,5.),None);
    assert!(outdoor_activities("mountains and snow cinematic").is_empty());
    assert!(outdoor_activities("ice and rock scenery").is_empty());
    let base=vec![0.5;20];

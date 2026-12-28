@@ -19,6 +19,7 @@ mod diversity;
 mod detection;
 mod subject_track;
 mod scoped_fit;
+mod scoped_ocr;
 mod shortform;
 mod footage_audio;
 mod semantic;
@@ -2065,6 +2066,12 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
     if rhythm.diversity_replaced>0{
         job_event(a,"Cut","planning",&format!("Replaced {} repeated crop layouts with detector-supported distinct nearby source windows, preserving duration and source gaps",rhythm.diversity_replaced)).await;
     }
+    if rhythm.existing_cut_splits>0{
+        job_event(a,"Cut","planning",&format!("Exposed {} corroborated existing original cut boundaries without changing any selected source frame or duration; sampled framing rechecked per exact core.",rhythm.existing_cut_splits)).await;
+    }
+    if rhythm.ending_trim_frames>0{
+        job_event(a,"Cut","planning",&format!("Excluded {:.2}s at the measured static graphic ending while retaining the exact requested duration.",rhythm.ending_trim_frames as f64/fps as f64)).await;
+    }
     if rhythm.opening_trim_frames>0{
         job_event(a,"Cut","planning",&format!("Omitted {:.2}s of a high-confidence static sparse raw opening card while retaining the selected duration.",rhythm.opening_trim_frames as f64/fps as f64)).await;
     }
@@ -3003,8 +3010,10 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                 c.asset_id=asset.id.clone();c.style="media".into();c.color=s.creative.accent.clone();
                 c.source_in=seg.start as f64/fps;c.motion="none".into();c.effects=s.creative.effects.clone();
                 c.effects.fit="contain".into();c.effects.ambient=true;
-                let fitted=seg.framing.as_ref().is_some_and(|(v,companion)|scoped_fit::apply_verified_crop(&mut c,&asset.id,seg.start,seg.frames,snapshot.fps,false,*companion,Some(v)));
-                job_commit(a,"Assets",Command::Add{clip:c},&format!("Closing beat: original disjoint interval {:.2}s, {:.2}s; {}",seg.start as f64/fps,seg.frames as f64/fps,if fitted{"verified portrait crop"}else{"full source retained"})).await?;
+                let can_frame=g.scoped_subject_fit&&local_fit_override.is_none()&&visual::permits_automatic_fit(&g.brief);
+                let fitted=can_frame&&seg.framing.as_ref().is_some_and(|(v,companion)|scoped_fit::apply_verified_crop(&mut c,&asset.id,seg.start,seg.frames,snapshot.fps,false,*companion,Some(v)));
+                let panel=!fitted&&can_frame&&seg.intermediate.as_ref().is_some_and(|p|scoped_fit::apply_intermediate_panel(&mut c,&asset.id,seg.start,seg.frames,snapshot.fps,p));
+                job_commit(a,"Assets",Command::Add{clip:c},&format!("Closing beat: original disjoint interval {:.2}s, {:.2}s; {}",seg.start as f64/fps,seg.frames as f64/fps,if fitted{"independently verified portrait crop"}else if panel{"independently verified intermediate foreground panel"}else{"full source retained"})).await?;
                 timeline+=seg.frames;
             }
             if timeline!=spans[k].0+spans[k].1{return Err("Closing interval frame budget mismatch".into());}
@@ -3057,7 +3066,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
         }
         if video_montage&&video_force_contain[k]{
             c.effects.fit="contain".into();c.effects.ambient=true;c.effects.frame=false;
-            fit_note="; independent paired geometry selected interval, full source retained".into();
+            fit_note="; local analysis retained the complete original foreground".into();
         }
         let remaining=dur-c.duration;
         if video_montage&&(usable.is_none()||c.asset_id.is_empty()||remaining.abs()>1e-6||usable.is_some_and(|a|c.source_in+c.duration>a.duration+1e-6)){

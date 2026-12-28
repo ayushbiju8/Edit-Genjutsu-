@@ -193,18 +193,28 @@ impl VerifiedShot{
     pub fn readable_payoff(&self)->bool{
         (self.median_height>=0.12&&self.closing_height>=0.075)||self.scale_reveal()
     }
+    /// Exact source-space aperture at the observed original timestamp.
+    /// Used for a conservative source-text veto; an out-of-core sample
+    /// cannot corroborate or reject a different interval.
+    pub fn aperture_at_time(&self,source_aspect:f64,target_aspect:f64,source_in:f64,duration:f64,fps:u32,time:f64)->Option<Box2>{
+        if !source_aspect.is_finite()||!target_aspect.is_finite()||source_aspect<=0.||target_aspect<=0.||!source_in.is_finite()||source_in<0.||!duration.is_finite()||duration<0.5||fps==0||!time.is_finite()||time<source_in||time>=source_in+duration{return None}
+        if let Some(a)=&self.active_picture{a.validate().ok()?;}
+        let last_frame=((duration*fps as f64).round()as u32).saturating_sub(1);
+        let frame=(((time-source_in)*fps as f64).round()as u32).min(last_frame);
+        let (x,y)=match &self.crop{VerifiedCrop::Static{x,y}=>(*x,*y),VerifiedCrop::Dynamic{points}=>at_frame(points,frame)?};
+        if !x.is_finite()||!y.is_finite()||!(0.0..=1.0).contains(&x)||!(0.0..=1.0).contains(&y){return None}
+        let r=aperture_in(source_aspect,target_aspect,x,y,self.active_picture.as_ref());
+        (r.l.is_finite()&&r.t.is_finite()&&r.r.is_finite()&&r.b.is_finite()&&r.w()>0.&&r.h()>0.).then_some(r)
+    }
     pub fn crop_probes(&self,source_aspect:f64,target_aspect:f64,source_in:f64,duration:f64,fps:u32,id_start:u16)->Option<Vec<crate::semantic::CropProbe>>{
         if !source_aspect.is_finite()||!target_aspect.is_finite()||source_aspect<=0.||target_aspect<=0.||!duration.is_finite()||duration<0.5||fps==0{return None}
         if let Some(a)=&self.active_picture{a.validate().ok()?;}
-        let last_frame=((duration*fps as f64).round()as u32).saturating_sub(1);
         let mut probes=Vec::new();
         for (i,&time) in self.probe_times.iter().enumerate(){
             // Leave margin for decoded timestamp correlation. A sample
             // borrowed from a neighboring cut cannot corroborate this core.
             if !time.is_finite()||time<source_in+0.125||time>source_in+duration-0.125{return None}
-            let frame=(((time-source_in)*fps as f64).round()as u32).min(last_frame);
-            let (x,y)=match &self.crop{VerifiedCrop::Static{x,y}=>(*x,*y),VerifiedCrop::Dynamic{points}=>at_frame(points,frame)?};
-            let r=aperture_in(source_aspect,target_aspect,x,y,self.active_picture.as_ref());
+            let r=self.aperture_at_time(source_aspect,target_aspect,source_in,duration,fps,time)?;
             probes.push(crate::semantic::CropProbe{id:id_start.checked_add(i as u16)?,time,rect:[r.l,r.t,r.r,r.b].map(|v|v.clamp(0.,1.))});
         }
         Some(probes)
