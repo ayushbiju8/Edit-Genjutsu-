@@ -138,3 +138,94 @@ test('panel crops use exact portrait aperture and disjoint same-frame matte',asy
  const next={...c,effects:{fit:'cover',crop_focus_x:.2}};
  assert.deepEqual(reconcileCropKeyframes(c,next,{id:'a',kind:'video'}).map(k=>k.property),['opacity']);
 });
+
+const detailClip=(fps=30,sourceAspect=16/9)=>({
+ track:'Media',asset_id:'video',start:1,source_in:2,duration:15,motion:'none',x:0,y:0,scale:1,rotation:0,opacity:.6,
+ effects:{fit:'contain',ambient:true,frame:false,context_detail:{anchor_offset_frames:10*fps,anchor_frames:5*fps,source_aspect:sourceAspect,focus_x:.72}}
+});
+test('context/detail is frame-local, preserves whole context and never overlaps the upper crop',async()=>{
+ const {contextDetailGeometry}=await import('../web/effects.mjs');
+ for(const fps of [24,25,30,60]){
+  const clip=detailClip(fps),w=1920,h=1080,W=1080,H=1920,at=f=>clip.start+f/fps;
+  const full=fitRect(w,h,'contain',W,H);
+  const before=contextDetailGeometry(w,h,clip,at(10*fps-1),fps,W,H);
+  assert.deepEqual(before,{context:full,detail:null,source:null,detailAlpha:0});
+  assert.deepEqual(contextDetailGeometry(w,h,clip,at(10*fps),fps,W,H),before);
+  let previousY=full[1],lastAlpha=0;
+  for(let f=1;f<5*fps;f++){
+   const p=contextDetailGeometry(w,h,clip,at(10*fps+f),fps,W,H);
+   assert.ok(p.context[1]>=previousY-1e-8);previousY=p.context[1];
+   assert.ok(Math.abs(p.context[2]/p.context[3]-w/h)<1e-10);
+   assert.ok(p.context[0]>=-W/2&&p.context[1]>=-H/2&&p.context[0]+p.context[2]<=W/2+1e-8&&p.context[1]+p.context[3]<=H/2+1e-8);
+   if(f<=6){assert.equal(p.detail,null);assert.equal(p.detailAlpha,0)}
+   else{
+    assert.equal(p.detail[2],.93*W);assert.equal(p.detail[2],p.detail[3]);
+    assert.ok(p.detail[1]+p.detail[3]+.03*H<=p.context[1]+1e-8);
+    assert.deepEqual(p.source,[Math.min(w-h,Math.max(0,w*.72-h/2)),0,h,h]);
+    assert.ok(p.detailAlpha>=lastAlpha&&p.detailAlpha<=1);lastAlpha=p.detailAlpha;
+    if(f>=12)assert.equal(p.detailAlpha,1);
+   }
+  }
+  // No retained animation state: scrubbing backward restores old geometry.
+  assert.deepEqual(contextDetailGeometry(w,h,clip,at(9*fps),fps,W,H),before);
+  const later=contextDetailGeometry(w,h,clip,at(12*fps),fps,W,H);
+  assert.deepEqual(contextDetailGeometry(w,h,clip,at(14*fps),fps,W,H),later);
+  for(const focus_x of [0,1]){
+   const c={...clip,effects:{...clip.effects,context_detail:{...clip.effects.context_detail,focus_x}}};
+   assert.deepEqual(contextDetailGeometry(w,h,c,at(12*fps),fps,W,H).source,[focus_x===0?0:w-h,0,h,h]);
+  }
+ }
+});
+test('context/detail rejects unsafe geometry, malformed timing, aspect mismatch and other apertures',async()=>{
+ const {contextDetailGeometry}=await import('../web/effects.mjs');
+ const c=detailClip(),frame=(clip=c,w=1920,h=1080,W=1080,H=1920)=>contextDetailGeometry(w,h,clip,12,30,W,H);
+ const change=(effect)=>({...c,effects:{...c.effects,...effect}});
+ const anchor=(value)=>change({context_detail:{...c.effects.context_detail,...value}});
+ assert.doesNotThrow(()=>frame(anchor({source_aspect:1.5}),1500,1000));
+ assert.doesNotThrow(()=>frame(anchor({source_aspect:2.4}),2400,1000));
+ assert.doesNotThrow(()=>frame(anchor({source_aspect:1.77})));
+ for(const bad of [
+  anchor({source_aspect:1.4}),anchor({source_aspect:2.41}),anchor({source_aspect:1.7}),anchor({source_aspect:Infinity}),anchor({focus_x:-.1}),anchor({focus_x:1.1}),anchor({focus_x:NaN}),
+  anchor({anchor_offset_frames:89,anchor_frames:361}),anchor({anchor_offset_frames:420,anchor_frames:30}),anchor({anchor_offset_frames:240,anchor_frames:210}),anchor({anchor_frames:149}),anchor({anchor_offset_frames:300.5}),
+  change({fit:'cover'}),change({ambient:false}),change({frame:true}),change({blur:.1}),change({crop_focus_x:.5}),change({crop_focus_y:.5}),change({crop_zoom:1}),change({inset:{x:0,y:0,width:1,height:1}}),change({active_picture:{top:.125,bottom:.875}}),change({foreground_panel:'square'}),
+  {...c,asset_id:''},{...c,motion:'rise'},{...c,x:1},{...c,y:1},{...c,scale:1.01},{...c,rotation:1},{...c,duration:15.001},{...c,start:1.001},{...c,source_in:2.001},{...c,keyframes:[{property:'x',frame:0,value:0}]}
+ ])assert.throws(()=>frame(bad),/Invalid context\/detail/);
+ assert.throws(()=>frame(c,1920,1080,1920,1080),/Invalid context\/detail/);
+ assert.throws(()=>frame(c,0,1080),/Invalid context\/detail/);
+});
+test('context/detail compositor draws only same loaded image, excludes both panels from ambient and preserves layer opacity',async()=>{
+ const {drawSource,contextDetailGeometry}=await import('../web/effects.mjs');
+ const doc=globalThis.document,scratch=[],draws=[],rects=[],clips=[];
+ const stub={save(){},restore(){},translate(){},scale(){},rotate(){},fillRect(){},drawImage(...a){scratch.push(a)}};
+ globalThis.document={createElement:()=>({getContext:()=>({...stub})})};
+ try{
+  const stack=[];
+  const ctx={...stub,globalAlpha:1,filter:'none',
+   save(){stack.push([this.globalAlpha,this.filter])},restore(){[this.globalAlpha,this.filter]=stack.pop()},
+   beginPath(){},rect(...a){rects.push(a)},clip(rule){clips.push(rule)},drawImage(...args){draws.push({alpha:this.globalAlpha,args})}};
+  const c=detailClip(),spec={fullBleed:true,canvasW:1080,canvasH:1920},loaded={nativeOriginalVideo:true,naturalWidth:1920,naturalHeight:1080};
+  const render=f=>{draws.length=0;clips.length=0;rects.length=0;scratch.length=0;drawSource(ctx,loaded,c,c.start+f/30,30,spec,'#fff',1080);};
+  render(299);assert.equal(draws.length,2);assert.deepEqual(draws[1],{alpha:.6,args:[loaded,...fitRect(1920,1080,'contain',1080,1920)]});
+  const pre={draws:draws.map(d=>({...d})),rects:rects.slice(),clips:clips.slice()};
+  render(309);
+  const g=contextDetailGeometry(1920,1080,c,c.start+309/30,30,1080,1920);
+  assert.equal(draws.length,3);assert.deepEqual(rects,[[-540,-960,1080,1920],[-540,-960,1080,1920],g.context,g.detail]);
+  assert.deepEqual(clips,[undefined,'evenodd']);
+  assert.equal(draws[0].alpha,.6);assert.deepEqual(draws[1],{alpha:.6,args:[loaded,...g.context]});
+  assert.deepEqual(draws[2],{alpha:.6*g.detailAlpha,args:[loaded,...g.source,...g.detail]});
+  assert.ok(g.detailAlpha>0&&g.detailAlpha<1);assert.equal(scratch[0][0],loaded);
+  assert.equal(ctx.globalAlpha,1);assert.equal(stack.length,0);
+  render(315);assert.equal(draws[2].alpha,.6);
+  render(299);assert.deepEqual(draws,pre.draws);assert.deepEqual(rects,pre.rects);assert.deepEqual(clips,pre.clips);
+  assert.throws(()=>drawSource(ctx,{naturalWidth:1920,naturalHeight:1080},c,12,30,spec,'#fff',1080),/original video/);
+  assert.throws(()=>drawSource(ctx,loaded,c,12,30,{fullBleed:false,mediaScale:1,mediaY:960},'#fff',1080),/portrait full bleed/);
+ }finally{globalThis.document=doc}
+});
+test('manual context/detail invalidation clears stale timing, source and geometry but allows opacity/color edits',async()=>{
+ const {clearStaleContextDetail}=await import('../web/effects.mjs'),c=detailClip(),asset={id:'video',kind:'video'};
+ for(const next of [{...c,duration:14},{...c,source_in:3},{...c,asset_id:'other'},{...c,motion:'rise'},{...c,scale:1.2},{...c,keyframes:[{property:'x',frame:0,value:10}]}])
+  assert.equal(clearStaleContextDetail(c,next,asset).effects.context_detail,undefined);
+ assert.equal(clearStaleContextDetail(c,c,{...asset,kind:'image'}).effects.context_detail,undefined);
+ for(const next of [{...c,start:2},{...c,opacity:.8},{...c,effects:{...c.effects,contrast:1.1}},{...c,keyframes:[{property:'opacity',frame:0,value:.3}]}])
+  assert.deepEqual(clearStaleContextDetail(c,next,asset).effects.context_detail,c.effects.context_detail);
+});

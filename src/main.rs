@@ -390,6 +390,7 @@ async fn edit(State(a): State<App>, headers: HeaderMap, Json(e): Json<Edit>) -> 
             "Pause or cancel the active job before manual editing",
         ));
     }
+    i.p.validate_context_detail_edit(&e.command).map_err(err)?;
     commit(&mut i, &a.root, e.command, "Human", "Manual edit").map_err(err)?;
     Ok(Json(json!({"revision":i.p.revision})))
 }
@@ -417,6 +418,7 @@ async fn agent_edit(State(a): State<App>, Json(e): Json<AgentEdit>) -> Api<Value
     if busy(&i) || i.p.revision != e.revision {
         return Err(conflict("Busy or stale revision; read project again"));
     }
+    i.p.validate_context_detail_edit(&e.command).map_err(err)?;
     commit(
         &mut i,
         &a.root,
@@ -2877,7 +2879,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
         let mut identities=Vec::new();
         for (k,asset) in visuals.iter().enumerate(){
             job_event(a,"Cut","planning","Measuring one candidate original for a localized visual transformation").await;
-            let measured=footage::scoped_coherent_candidate(&a.root,asset,&lengths,snapshot.fps,&a.cancel).await?;
+            let measured=footage::scoped_coherent_candidate(&a.root,asset,&lengths,snapshot.fps,g.scoped_source_arc&&g.scoped_subject_fit,&a.cancel).await?;
             if measured.proofs.is_empty(){job_event(a,"QA","planning",&format!("Original candidate {}: no adequate sampled continuous transformation",k+1)).await;}
             for (n,p) in &measured.proofs{
                 job_event(a,"QA","planning",&format!("Original candidate {}: {:.2}s, {} interval(s), localized change {:.3}, sampled quality {:.3}",k+1,*n as f64/fps,p.segments.len(),p.score,p.quality)).await;
@@ -3020,6 +3022,7 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
     let mut video_force_contain=vec![false;visuals.len()];
     let mut video_closing_pair=vec![None;visuals.len()];
     let mut video_saliency:Vec<Vec<Option<saliency_fit::SaliencyProof>>>=vec![vec![];visuals.len()];
+    let mut video_context_detail:Vec<Option<effects::ContextDetail>>=vec![None;visuals.len()];
     if video_montage{
         for (k,asset) in visuals.iter().enumerate(){
             job_event(a,"Cut","planning","Measuring bounded original footage windows locally; no inferred action claim").await;
@@ -3031,7 +3034,15 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                 // Preserve full source unless manually requested or the exact
                 // complete arc independently qualifies for narrow saliency.
                 video_force_contain[k]=local_fit_override.is_none();
-                if smart&&arc.internal_cut_bands.is_empty(){
+                if smart&&snapshot.width as u64*16==snapshot.height as u64*9{
+                    if let Some((_,anchor))=&coherent_proof{
+                        video_context_detail[k]=footage::scoped_context_detail(&a.root,asset,coherent_identity.as_ref().ok_or("Missing coherent identity")?,anchor,arc,snapshot.fps,&g.brief,&a.cancel).await?;
+                        if let Some(p)=&video_context_detail[k]{
+                            job_event(a,"QA","planning",&format!("Verified localized same-frame detail over {:.2}s terminal anchor, full original remains visible; no subject identity inferred.",p.anchor_frames as f64/fps)).await;
+                        }else{job_event(a,"QA","planning","Optional terminal detail evidence did not qualify; full context retained.").await;}
+                    }
+                }
+                if smart&&video_context_detail[k].is_none()&&arc.internal_cut_bands.is_empty(){
                     let full=footage::scoped_saliency_panel(&a.root,asset,arc.start,arc.frames,snapshot.fps,&g.brief,&a.cancel).await?;
                     if full.is_some(){video_force_contain[k]=false;video_saliency[k].push(full);}
                 }
@@ -3273,6 +3284,18 @@ async fn run_workers(a: &App, g: Generate, skills: &[skill_library::SelectedSkil
                 let p=video_saliency[k][0].as_ref().unwrap();fit_note=format!("; sampled local saliency panel, {:.2}x foreground height, {} frames (identity and between-sample completeness unverified)",p.height_gain(),p.sample_count);
             }else{
                 fit_note.push_str("; smart framing kept the full foreground because a complete sampled crop was not verified");
+            }
+        }
+        if let Some(detail)=video_context_detail.get(k).and_then(Option::as_ref){
+            // The optional layout is an effect on this one original Media
+            // clip. Both views use its identical source frame and timestamp.
+            if g.scoped_source_arc&&c.effects.fit=="contain"&&c.effects.ambient&&!c.effects.frame&&c.effects.blur==0.
+                &&c.effects.inset.is_none()&&c.effects.active_picture.is_none()&&c.effects.foreground_panel.is_none()
+                &&c.effects.crop_focus_x.is_none()&&c.effects.crop_focus_y.is_none()&&c.effects.crop_zoom.is_none()
+                &&c.motion=="none"&&c.x==0.&&c.y==0.&&c.scale==1.&&c.rotation==0.&&c.keyframes.is_empty()
+                &&detail.anchor_offset_frames.checked_add(detail.anchor_frames)==Some(spans[k].1){
+                let old=c.effects.clone();c.effects.context_detail=Some(detail.clone());
+                if c.effects.validate().is_err(){c.effects=old;}else{fit_note.push_str("; independently measured terminal detail plus intact same-frame source context");}
             }
         }
         let next_start = start + c.duration;

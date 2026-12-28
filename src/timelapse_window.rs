@@ -23,10 +23,10 @@ fn translation_veto(early:&[f64],late:&[f64])->bool{
 }
 #[derive(Clone,Copy)]struct Patch{cx:usize,cy:usize,size:usize,score:f64}
 fn indices(p:Patch)->impl Iterator<Item=usize>{let y0=p.cy-p.size/2;let x0=p.cx-p.size/2;(y0..y0+p.size).flat_map(move |y|(x0..x0+p.size).map(move |x|y*SIDE+x))}
-fn state_score_policy(pixels:&[u8],sample_ids:&[usize],persistent:bool)->f64{
+fn state_patch_policy(pixels:&[u8],sample_ids:&[usize],persistent:bool)->Option<Patch>{
  // Two actual samples at each endpoint, with at least one interior sample.
  // Do not extrapolate sparse or over-budget evidence.
- let n=sample_ids.len();if !(5..=64).contains(&n){return 0.}
+ let n=sample_ids.len();if !(5..=64).contains(&n){return None}
  let frame=|i:usize|&pixels[sample_ids[i]*PIXELS..(sample_ids[i]+1)*PIXELS];
  let early=(0..PIXELS).map(|i|(frame(0)[i]as f64+frame(1)[i]as f64)/510.).collect::<Vec<_>>();
  let late=(0..PIXELS).map(|i|(frame(n-2)[i]as f64+frame(n-1)[i]as f64)/510.).collect::<Vec<_>>();
@@ -36,7 +36,7 @@ fn state_score_policy(pixels:&[u8],sample_ids:&[usize],persistent:bool)->f64{
  let last_offset=(offsets[n-2]+offsets[n-1])*0.5;
  let delta=(0..PIXELS).map(|i|late[i]-early[i]-last_offset).collect::<Vec<_>>();
  let outer_n=(0..PIXELS).filter(|&i|border(i)).count();let outer=(0..PIXELS).filter(|&i|border(i)).map(|i|delta[i].abs()).sum::<f64>()/outer_n as f64;
- if outer>0.05{return 0.}
+ if outer>0.05{return None}
  let mut patches=Vec::new();for size in [8usize,12,16]{for cy in (16..=48).step_by(4){for cx in (16..=48).step_by(4){
   let mut p=Patch{cx,cy,size,score:0.};let count=indices(p).filter(|&i|delta[i].abs()>0.03).count();let m=indices(p).map(|i|delta[i].abs()).sum::<f64>()/(size*size)as f64;
   if count<6||count*10<size*size||m<0.014||m<1.4*outer{continue}
@@ -56,9 +56,10 @@ fn state_score_policy(pixels:&[u8],sample_ids:&[usize],persistent:bool)->f64{
    let mut min_cross=1.0_f64;for j in [0,1]{for k in [n-2,n-1]{min_cross=min_cross.min(indices(p).map(|i|(corr(j,i)-corr(k,i)).abs()).sum::<f64>()/(p.size*p.size)as f64);}}
    if projection[..2].iter().any(|v|v.abs()>0.25)||projection[n-2..].iter().any(|v|(v-1.).abs()>0.25)||min_cross<0.75*local{continue}
   }
-  if translation_veto(&early,&late){return 0.}return p.score;
- }0.
+  if translation_veto(&early,&late){return None}return Some(p);
+ }None
 }
+fn state_score_policy(pixels:&[u8],sample_ids:&[usize],persistent:bool)->f64{state_patch_policy(pixels,sample_ids,persistent).map_or(0.,|p|p.score)}
 fn state_score(pixels:&[u8],sample_ids:&[usize])->f64{state_score_policy(pixels,sample_ids,false)}
 /// Caller supplies only measured original pixels, quality and cut bands.
 /// Baseline is the existing plan's source-in; None leaves it unchanged.
@@ -335,4 +336,32 @@ pub fn source_arc(anchor:&TransformationProof,source:u32,requested:u32,fps:u32,c
   let a=anchor(vec![(420,150)]);assert!(source_arc(&a,620,450,30,&[(450,453)],0,false).is_none());assert!(source_arc(&a,560,450,30,&[],0,false).is_none());
   let overlap=anchor(vec![(300,120),(400,90)]);assert!(source_arc(&overlap,620,450,30,&[(360,363)],0,true).is_none());let unsupported_pair=anchor(vec![(300,60),(420,90)]);assert!(source_arc(&unsupported_pair,620,450,30,&[],0,true).is_none());
  }
+}
+
+#[derive(Clone,Debug,PartialEq)]
+pub struct LocalizedDetailProof {
+ pub source_in_frames:u32,pub frames:u32,pub fps:u32,
+ pub source_aspect:f64,pub panel_aspect:f64,pub focus_x:f64,
+ pub patch_bounds:(usize,usize,usize,usize), // half-open x0,y0,x1,y1 in 64x64 normalized raster
+ pub score:f64,pub sample_count:usize,
+}
+/// Only a strict localized CHANGE patch, not subject detection or identity.
+pub fn localized_detail(pixels:&[u8],quality:&[f64],source:u32,fps:u32,cuts:&[(u32,u32)],skip_prefix:u32,anchor:&TransformationProof,source_aspect:f64)->Option<LocalizedDetailProof>{
+ if !matches!(fps,24|25|30|60)||source==0||source>fps*120||!source_aspect.is_finite()||!(1.5..=2.4).contains(&source_aspect)||pixels.len()%PIXELS!=0||anchor.segments.len()!=1||anchor.terminal_difference.is_some()||!anchor.score.is_finite()||!(0.12..=1.).contains(&anchor.score)||!anchor.quality.is_finite()||!(0.40..=1.).contains(&anchor.quality)||cuts.len()>32||cuts.iter().any(|&(lo,hi)|lo>=hi||hi>source)||cuts.windows(2).any(|p|p[0].1>p[1].0){return None}
+ let n=pixels.len()/PIXELS;if !(5..=240).contains(&n)||quality.len()!=n||quality.iter().any(|v|!v.is_finite()||!(0.0..=1.).contains(v)){return None}
+ let(s,l)=anchor.segments[0];if l<(3*fps).div_ceil(2)||l>fps*6||l>source||s<skip_prefix||s>source-l||skip_prefix>source-l||cuts.iter().any(|&(lo,hi)|s<hi&&s+l>lo){return None}
+ let q=quality_window(quality,source,s,l);let q0=quality_window(quality,source,skip_prefix,l);if q<0.40||q+0.025<q0||(q-anchor.quality).abs()>1e-9{return None}
+ let ids=selected_samples(n,source,s,l);let p=state_patch_policy(pixels,&ids,true)?;
+ if p.score<0.12||(p.score-anchor.score).abs()>1e-9{return None}
+ let(x0,y0)=(p.cx-p.size/2,p.cy-p.size/2);let (x1,y1)=(x0+p.size,y0+p.size);
+ let half=0.5/source_aspect;let margin=2.0/SIDE as f64;
+ let focus_x=(p.cx as f64/SIDE as f64).clamp(half,1.-half);
+ if x0 as f64/(SIDE as f64)<focus_x-half+margin||x1 as f64/(SIDE as f64)>focus_x+half-margin{return None}
+ Some(LocalizedDetailProof{source_in_frames:s,frames:l,fps,source_aspect,panel_aspect:1.,focus_x,patch_bounds:(x0,y0,x1,y1),score:p.score,sample_count:ids.len()})
+}
+#[cfg(test)]mod localized_detail_tests{
+ use super::*;
+ fn fixture()->(Vec<u8>,Vec<f64>){let steps=[0u8,0,20,40,60,80,100,120,120,120];let mut pixels=Vec::new();for d in steps{for y in 0..SIDE{for x in 0..SIDE{pixels.push(if (36..44).contains(&x)&&(28..36).contains(&y){80+d}else{80})}}}(pixels,vec![0.9;10])}
+ #[test]fn detail_uses_real_accepted_patch_not_center_guess(){let (px,q)=fixture();let a=best_transform(&px,&q,150,150,30,&[],0).unwrap();let p=localized_detail(&px,&q,150,30,&[],0,&a,16./9.).unwrap();assert_eq!(p.score,a.score);assert_eq!(p.sample_count,10);assert_eq!(p.patch_bounds,(36,28,44,36));assert_eq!(p.focus_x,40./64.);assert_eq!(p.panel_aspect,1.);assert_eq!((p.source_in_frames,p.frames),(0,150));}
+ #[test]fn detail_rejects_fake_stale_cut_bad_aspect_and_pair(){let(px,q)=fixture();let a=best_transform(&px,&q,150,150,30,&[],0).unwrap();assert!(localized_detail(&px,&q,150,30,&[(30,31)],0,&a,1.8).is_none());assert!(localized_detail(&px,&q,150,30,&[],1,&a,1.8).is_none());for ar in [1.4,2.5,f64::NAN]{assert!(localized_detail(&px,&q,150,30,&[],0,&a,ar).is_none());}let mut bad=a.clone();bad.score+=0.001;assert!(localized_detail(&px,&q,150,30,&[],0,&bad,1.8).is_none());bad=a.clone();bad.quality-=0.01;assert!(localized_detail(&px,&q,150,30,&[],0,&bad,1.8).is_none());bad=a.clone();bad.segments=vec![(0,45),(75,75)];assert!(localized_detail(&px,&q,150,30,&[],0,&bad,1.8).is_none());let static_=vec![100;px.len()];assert!(localized_detail(&static_,&q,150,30,&[],0,&a,1.8).is_none());}
 }

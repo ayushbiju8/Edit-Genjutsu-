@@ -472,6 +472,9 @@ pub fn apply(
                 if let Some(v) = e.blur {
                     clip.effects.blur = v
                 }
+                if clip.effects.context_detail.is_some()&&!clip.effects.supports_context_detail(){
+                    clip.effects.context_detail=None;
+                }
                 clip.effects.validate()?;
                 ("Colour", "Refined media effects")
             }

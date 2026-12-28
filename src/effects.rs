@@ -48,6 +48,32 @@ impl ActivePicture{
 #[serde(rename_all="snake_case")]
 pub enum ForegroundPanel{FourFive,Square}
 impl ForegroundPanel{pub fn aspect(self)->f64{match self{Self::FourFive=>0.8,Self::Square=>1.0}}}
+/// Native-only context-to-detail presentation of one verified original
+/// interval. Full source remains visible; the detail is a square, full-height
+/// source crop of the SAME sampled frame, never another media layer/seek.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ContextDetail {
+    pub anchor_offset_frames: u32,
+    pub anchor_frames: u32,
+    pub source_aspect: f64,
+    pub focus_x: f64,
+}
+impl ContextDetail {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.anchor_offset_frames == 0 || self.anchor_frames == 0
+            || self.anchor_offset_frames.checked_add(self.anchor_frames).is_none()
+            || !self.source_aspect.is_finite() || !(1.5..=2.4).contains(&self.source_aspect)
+            || !self.focus_x.is_finite() {
+            return Err("Invalid measured original context detail".into());
+        }
+        let half = 0.5 / self.source_aspect;
+        if self.focus_x < half || self.focus_x > 1. - half {
+            return Err("Context detail square must stay inside the full original height".into());
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct MediaEffects {
@@ -81,6 +107,8 @@ pub struct MediaEffects {
     pub active_picture:Option<ActivePicture>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub foreground_panel:Option<ForegroundPanel>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub context_detail:Option<ContextDetail>,
 }
 fn is_false(v: &bool) -> bool { !*v }
 impl Default for MediaEffects {
@@ -100,10 +128,17 @@ impl Default for MediaEffects {
             crop_zoom: None,
             active_picture:None,
             foreground_panel:None,
+            context_detail:None,
         }
     }
 }
 impl MediaEffects {
+    pub fn supports_context_detail(&self) -> bool {
+        self.fit == "contain" && self.ambient && !self.frame && self.blur==0.
+            && self.inset.is_none() && self.active_picture.is_none()
+            && self.foreground_panel.is_none() && self.crop_focus_x.is_none()
+            && self.crop_focus_y.is_none() && self.crop_zoom.is_none()
+    }
     pub fn validate(&self) -> Result<(), String> {
         if !(-8..=8).contains(&self.layer)
             || !["cover", "contain"].contains(&self.fit.as_str())
@@ -130,6 +165,12 @@ impl MediaEffects {
         }
         if self.foreground_panel.is_some()&&(self.fit!="cover"||self.frame||self.ambient||self.inset.is_some()||self.crop_zoom.is_some_and(|z|z!=1.)){
             return Err("Foreground panel requires unframed cover without inset or additional crop magnification".into());
+        }
+        if let Some(detail)=&self.context_detail {
+            detail.validate()?;
+            if !self.supports_context_detail() {
+                return Err("Context detail requires unframed ambient contain without another crop, inset or panel".into());
+            }
         }
         if let Some(active)=&self.active_picture{
             active.validate()?;
@@ -219,5 +260,44 @@ mod tests {
         assert!(effects.validate().is_ok());
         effects.fit = "stretch".into();
         assert!(effects.validate().is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod context_detail_effect_tests {
+    use super::*;
+
+    fn effect() -> MediaEffects {
+        MediaEffects {fit:"contain".into(),ambient:true,frame:false,
+            context_detail:Some(ContextDetail{anchor_offset_frames:120,anchor_frames:90,
+                source_aspect:16./9.,focus_x:0.5}), ..Default::default()}
+    }
+    #[test]
+    fn context_detail_geometry_and_effect_exclusivity() {
+        let e=effect();
+        assert!(e.validate().is_ok());
+        assert_eq!(serde_json::from_value::<MediaEffects>(serde_json::to_value(&e).unwrap()).unwrap(),e);
+        assert!(serde_json::to_value(MediaEffects::default()).unwrap().get("context_detail").is_none());
+        for aspect in [1.499,2.401,f64::NAN,f64::INFINITY] {
+            let mut bad=e.clone();bad.context_detail.as_mut().unwrap().source_aspect=aspect;assert!(bad.validate().is_err());
+        }
+        for focus in [0.,0.2,0.8,1.,f64::NAN] {
+            let mut bad=e.clone();bad.context_detail.as_mut().unwrap().focus_x=focus;assert!(bad.validate().is_err());
+        }
+        let mut exact=e.clone();let d=exact.context_detail.as_mut().unwrap();d.focus_x=0.5/d.source_aspect;assert!(exact.validate().is_ok());
+        for bad in [
+            MediaEffects{fit:"cover".into(),..e.clone()},
+            MediaEffects{ambient:false,..e.clone()},
+            MediaEffects{frame:true,..e.clone()},
+            MediaEffects{blur:0.1,..e.clone()},
+            MediaEffects{inset:Some(MediaInset{x:0.,y:0.,width:1.,height:1.}),..e.clone()},
+            MediaEffects{foreground_panel:Some(ForegroundPanel::Square),..e.clone()},
+            MediaEffects{active_picture:Some(ActivePicture{top:0.125,bottom:0.875}),..e.clone()},
+            MediaEffects{crop_focus_x:Some(0.5),..e.clone()},
+            MediaEffects{crop_focus_y:Some(0.5),..e.clone()},
+            MediaEffects{crop_zoom:Some(1.),..e.clone()},
+        ] { assert!(bad.validate().is_err()); }
+        assert!(serde_json::from_str::<ContextDetail>(r#"{"anchor_offset_frames":90,"anchor_frames":60,"source_aspect":1.8,"focus_x":0.5,"arbitrary":true}"#).is_err());
     }
 }

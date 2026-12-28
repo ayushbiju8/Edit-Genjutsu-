@@ -108,6 +108,9 @@ impl Clip {
         let mut l = self.clone();
         let mut r = self.clone();
         l.duration = offset;
+        // A measured anchor is bound to one exact unsplit original interval.
+        l.effects.context_detail = None;
+        r.effects.context_detail = None;
         l.keyframes = lk;
         // On split/trim, keep outer fades and clamp them to the new clip.
         // Newly cut edges start without an artificial fade.
@@ -262,6 +265,62 @@ impl Project {
             _ => return None,
         };
         Some(if self.is_landscape() { (h, w) } else { (w, h) })
+    }
+
+    /// Strictly scoped native effect. The renderer must still validate the
+    /// *decoded* source aspect; project metadata alone is not such evidence.
+    fn context_detail_valid(&self, c: &Clip) -> bool {
+        let Some(detail) = &c.effects.context_detail else { return true };
+        if detail.validate().is_err() || !c.effects.supports_context_detail()
+            || (self.width,self.height)!=(1080,1920)
+            || ![24,25,30].contains(&self.fps)
+            || c.track!="Media" || c.asset_id.is_empty() || c.style!="media"
+            || c.motion!="none" || c.motion_offset!=0. || c.x!=0. || c.y!=0.
+            || c.scale!=1. || c.opacity!=1. || c.rotation!=0. || !c.keyframes.is_empty()
+            || self.clips.iter().filter(|s|s.track=="Media").count()!=1 {
+            return false;
+        }
+        let f=self.fps as f64;
+        let on_grid=|n:f64| n.is_finite() && n>=0. && (n*f-(n*f).round()).abs()<1e-6;
+        if !on_grid(c.duration) || !on_grid(c.start) || !on_grid(c.source_in)
+            || !on_grid(self.duration) || c.start!=0. || (c.duration-self.duration).abs()>1e-6
+            || detail.anchor_offset_frames<3*self.fps
+            || detail.anchor_frames<(3*self.fps).div_ceil(2) || detail.anchor_frames>6*self.fps
+            || detail.anchor_offset_frames.checked_add(detail.anchor_frames)!=Some((c.duration*f).round() as u32) {
+            return false;
+        }
+        let mut scenes=self.clips.iter().filter(|s|s.track=="Scenes");
+        let Some(scene)=scenes.next() else { return false };
+        if scenes.next().is_some() || scene.presentation.is_legacy()
+            || (scene.start-c.start).abs()>1e-6 || (scene.duration-c.duration).abs()>1e-6 {
+            return false;
+        }
+        let Some(a)=self.assets.iter().find(|a|a.id==c.asset_id) else { return false };
+        let Some(src)=a.source.as_ref() else { return false };
+        let Some((kind,id))=src.source_id.split_once(':') else { return false };
+        let canonical=!id.starts_with('0') && id.bytes().all(|b|b.is_ascii_digit())
+            && id.parse::<u64>().ok().is_some_and(|n|n>0&&(kind!="commons-video"||n<=i64::MAX as u64));
+        a.kind=="video" && a.efhub_capture.is_none() && a.voiceover.is_none()
+            && canonical && matches!(kind,"pexels"|"commons-video")
+            && crate::proxy::valid_id(&a.id)
+            && (a.url==format!("/media/{}.mp4",a.id)&&kind=="pexels"
+                ||a.url==format!("/media/{}.webm",a.id)&&kind=="commons-video")
+            && a.duration.is_finite() && a.duration>0.
+            && c.source_in+c.duration<=a.duration+1e-6
+    }
+
+    /// Public manual and MCP edits may remove an existing measured field,
+    /// or pass it through unchanged; they cannot invent/rebind evidence.
+    pub fn validate_context_detail_edit(&self, cmd:&Command)->Result<(),String>{
+        let invented=match cmd {
+            Command::Add{clip}=>clip.effects.context_detail.is_some(),
+            Command::Update{clip}=>clip.effects.context_detail.is_some()
+                && !self.clips.iter().any(|old|old.id==clip.id
+                    && old.effects.context_detail==clip.effects.context_detail),
+            _=>false,
+        };
+        if invented { Err("Measured context detail is native-generated only; disable it to edit manually".into()) }
+        else { Ok(()) }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -420,6 +479,9 @@ impl Project {
                 t.validate()?;
             }
             c.effects.validate()?;
+            if !self.context_detail_valid(c) {
+                return Err("Context detail requires the exact portrait original interval, a single full-bleed Scene and neutral media geometry".into());
+            }
             if c.effects.inset.is_some() && (c.track != "Media" || c.asset_id.is_empty()) {
                 return Err("Full-source inset requires an actual imported Media asset".into());
             }
@@ -498,6 +560,23 @@ impl Project {
                     .iter_mut()
                     .find(|x| x.id == clip.id)
                     .ok_or("Clip missing")?;
+                // Changing an existing proof is not a supported operation.
+                // Timing, source, transform or fit changes discard instead
+                // of rebasing the anchor onto unmeasured footage.
+                if clip.effects.context_detail.is_some() {
+                    if old.effects.context_detail!=clip.effects.context_detail {
+                        return Err("Measured context detail cannot be manually invented".into());
+                    }
+                    if old.asset_id!=clip.asset_id || old.start!=clip.start
+                        || old.duration!=clip.duration || old.source_in!=clip.source_in
+                        || old.track!=clip.track || old.style!=clip.style
+                        || !clip.effects.supports_context_detail()
+                        || clip.x!=0. || clip.y!=0. || clip.scale!=1.
+                        || clip.rotation!=0. || clip.opacity!=1. || clip.motion!="none"
+                        || clip.motion_offset!=0. || !clip.keyframes.is_empty() {
+                        clip.effects.context_detail=None;
+                    }
+                }
                 if old.effects.foreground_panel.is_some(){
                     let stale=old.asset_id!=clip.asset_id||old.effects.active_picture!=clip.effects.active_picture||clip.source_in<old.source_in-1e-6||clip.source_in+clip.duration>old.source_in+old.duration+1e-6;
                     if stale||clip.effects.foreground_panel!=old.effects.foreground_panel{
@@ -569,6 +648,7 @@ impl Project {
                 // scene. Preserve the exact script; measured narration may
                 // later reject the shortened frame range rather than cut it.
                 c.narration = original.narration;
+                c.effects.context_detail=None;
                 p.clips[idx] = c;
             }
             Command::Reset {
@@ -618,6 +698,16 @@ impl Project {
                 }
                 p.assets.push(asset)
             }
+        }
+        // Scene topology changes (or adding another Media layer) invalidate
+        // only existing evidence. Do not silently accept an invalid newly
+        // added effect by clearing it; generated Add must fully validate.
+        let stale=self.clips.iter().filter(|old|old.effects.context_detail.is_some())
+            .filter_map(|old|p.clips.iter().find(|c|c.id==old.id
+                && c.effects.context_detail==old.effects.context_detail))
+            .filter(|c|!p.context_detail_valid(c)).map(|c|c.id.clone()).collect::<Vec<_>>();
+        for c in &mut p.clips {
+            if stale.contains(&c.id){c.effects.context_detail=None;}
         }
         p.validate()?;
         p.revision += 1;
@@ -1497,4 +1587,106 @@ pub fn coherent_duration_ladder(requested:u32,fps:u32,capacities:&[u32],concise:
   for caps in [&[][..],&[0][..],&[149,149][..],&[3601][..],&[150,150,150,150][..]]{assert!(coherent_duration_ladder(450,30,caps,true).is_err());}
   assert!(coherent_duration_ladder(149,30,&[500],true).is_err());assert!(coherent_duration_ladder(450,27,&[500],true).is_err());
  }
+}
+
+
+#[cfg(test)]
+mod context_detail_project_tests {
+    use super::*;
+    use crate::effects::ContextDetail;
+
+    fn setup()->(Project,Clip,Clip) {
+        let mut p=Project::default();
+        p.duration=8.;
+        let mut scene=Clip::new("Scenes",0.,8.,"Scene");
+        scene.presentation=ScenePresentation::Cinema;
+        let id="11111111111111111111111111111111".to_string();
+        let asset=Asset{id:id.clone(),name:"Original".into(),kind:"video".into(),
+            url:format!("/media/{id}.webm"),duration:20.,
+            source:Some(crate::sources::Provenance{source_id:"commons-video:123".into(),
+                title:"Original".into(),author:"Creator".into(),page:"https://example.invalid".into(),
+                license:"CC0".into(),license_url:"https://creativecommons.org/publicdomain/zero/1.0/".into()}),
+            voiceover:None,efhub_capture:None};
+        p.assets.push(asset);p.clips.push(scene.clone());
+        let mut media=Clip::new("Media",0.,8.,"");
+        media.asset_id=id;media.style="media".into();media.motion="none".into();
+        media.effects.fit="contain".into();media.effects.ambient=true;media.effects.frame=false;
+        media.effects.context_detail=Some(ContextDetail{anchor_offset_frames:120,anchor_frames:120,
+            source_aspect:16./9.,focus_x:0.5});
+        (p,scene,media)
+    }
+    fn detail(p:&Project,id:&str)->bool{p.clips.iter().find(|c|c.id==id).is_some_and(|c|c.effects.context_detail.is_some())}
+
+    #[test]
+    fn worker_add_validates_exact_geometry_and_public_guard_refuses_new_evidence(){
+        let (base,_,media)=setup();
+        let add=Command::Add{clip:media.clone()};
+        assert!(base.validate_context_detail_edit(&add).is_err());
+        let p=base.apply(add).unwrap();
+        assert!(detail(&p,&media.id));assert!(p.validate().is_ok());
+        let unchanged=Command::Update{clip:media.clone()};assert!(p.validate_context_detail_edit(&unchanged).is_ok());
+        let mut invented=media.clone();invented.effects.context_detail.as_mut().unwrap().focus_x=0.51;
+        assert!(p.validate_context_detail_edit(&Command::Update{clip:invented.clone()}).is_err());
+        assert!(p.apply(Command::Update{clip:invented}).is_err());
+        assert!(p.validate_context_detail_edit(&Command::Add{clip:media.clone()}).is_err());
+        let mut no_provenance=base.clone();no_provenance.assets[0].source=None;
+        assert!(no_provenance.apply(Command::Add{clip:media.clone()}).is_err());
+        let mut wrong=base.clone();wrong.assets[0].source.as_mut().unwrap().source_id="commons-video:01".into();
+        assert!(wrong.apply(Command::Add{clip:media.clone()}).is_err());
+        let mut landscape=base.clone();(landscape.width,landscape.height)=(1920,1080);
+        assert!(landscape.apply(Command::Add{clip:media.clone()}).is_err());
+        let mut legacy=base.clone();legacy.clips[0].presentation=ScenePresentation::Legacy;
+        assert!(legacy.apply(Command::Add{clip:media.clone()}).is_err());
+        for (offset,frames) in [(89,151),(120,121),(210,30),(59,181),(u32::MAX,120)]{
+            let mut bad=media.clone();let d=bad.effects.context_detail.as_mut().unwrap();d.anchor_offset_frames=offset;d.anchor_frames=frames;
+            assert!(base.apply(Command::Add{clip:bad}).is_err());
+        }
+        let mut bad=media.clone();bad.source_in=0.01;
+        assert!(base.apply(Command::Add{clip:bad}).is_err());
+        let mut bad=media.clone();bad.scale=1.01;
+        assert!(base.apply(Command::Add{clip:bad}).is_err());
+        let mut bad=media.clone();bad.opacity=0.99;
+        assert!(base.apply(Command::Add{clip:bad}).is_err());
+        let mut bad=media.clone();
+        bad.keyframes=vec![Keyframe::new(Property::X,0,0.,keyframes::LINEAR)];
+        assert!(base.apply(Command::Add{clip:bad}).is_err());
+    }
+
+    #[test]
+    fn existing_evidence_clears_on_timing_source_fit_split_trim_or_scene_changes() {
+        let (base,scene,media)=setup();
+        let p=base.apply(Command::Add{clip:media.clone()}).unwrap();
+        let mut changed=media.clone();changed.source_in=1.;
+        assert!(!detail(&p.apply(Command::Update{clip:changed}).unwrap(),&media.id));
+        let mut changed=media.clone();changed.duration=7.;
+        assert!(!detail(&p.apply(Command::Update{clip:changed}).unwrap(),&media.id));
+        let mut changed=media.clone();changed.x=10.;
+        assert!(!detail(&p.apply(Command::Update{clip:changed}).unwrap(),&media.id));
+        let mut changed=media.clone();changed.effects.fit="cover".into();changed.effects.ambient=false;
+        assert!(!detail(&p.apply(Command::Update{clip:changed}).unwrap(),&media.id));
+        let mut changed=media.clone();changed.effects.blur=1.;
+        assert!(!detail(&p.apply(Command::Update{clip:changed}).unwrap(),&media.id));
+        let mut changed=media.clone();changed.effects.saturation=0.8;
+        assert!(detail(&p.apply(Command::Update{clip:changed}).unwrap(),&media.id));
+        let mut changed=media.clone();changed.effects.context_detail=None;
+        assert!(p.validate_context_detail_edit(&Command::Update{clip:changed.clone()}).is_ok());
+        assert!(!detail(&p.apply(Command::Update{clip:changed}).unwrap(),&media.id));
+        let split=p.apply(Command::Split{id:media.id.clone(),at:4.}).unwrap();
+        assert!(split.clips.iter().all(|c|c.effects.context_detail.is_none()));
+        let trim=p.apply(Command::Trim{id:media.id.clone(),start:0.,end:7.}).unwrap();
+        assert!(!detail(&trim,&media.id));
+        let mut replacement=p.assets[0].clone();replacement.id="22222222222222222222222222222222".into();
+        replacement.url=format!("/media/{}.webm",replacement.id);
+        replacement.source.as_mut().unwrap().source_id="commons-video:124".into();
+        let mut changed=media.clone();changed.asset_id=replacement.id.clone();
+        let with_asset=p.apply(Command::AddAsset{asset:replacement}).unwrap();
+        assert!(!detail(&with_asset.apply(Command::Update{clip:changed}).unwrap(),&media.id));
+        let another=Clip::new("Media",0.,1.,"Overlay");
+        assert!(!detail(&p.apply(Command::Add{clip:another}).unwrap(),&media.id));
+        let mut changed_scene=scene.clone();changed_scene.presentation=ScenePresentation::Legacy;
+        assert!(!detail(&p.apply(Command::Update{clip:changed_scene}).unwrap(),&media.id));
+        let split_scene=p.apply(Command::Split{id:scene.id.clone(),at:4.}).unwrap();
+        assert!(!detail(&split_scene,&media.id));
+        let removed=p.apply(Command::Remove{id:scene.id}).unwrap();assert!(!detail(&removed,&media.id));
+    }
 }

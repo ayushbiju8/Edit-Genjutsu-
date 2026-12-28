@@ -668,6 +668,7 @@ pub struct CoherentSourceProofs{
     pub capacity:u32,
     pub arc_floor:u32,
     pub cut_bands:Vec<(u32,u32)>,
+    details:Vec<crate::timelapse_window::LocalizedDetailProof>,
     path:PathBuf,
     original:std::fs::Metadata,
 }
@@ -680,7 +681,7 @@ impl CoherentSourceProofs{
         Ok(())
     }
 }
-pub async fn scoped_coherent_candidate(root:&Path,asset:&Asset,lengths:&[u32],fps:u32,cancel:&AtomicBool)->Result<CoherentSourceProofs,String>{
+pub async fn scoped_coherent_candidate(root:&Path,asset:&Asset,lengths:&[u32],fps:u32,detail:bool,cancel:&AtomicBool)->Result<CoherentSourceProofs,String>{
     stopped(cancel)?;
     let path=source_path_for_mode(root,asset,true)?;
     let initial=std::fs::symlink_metadata(&path).map_err(|_|"Original sourced footage unavailable")?;
@@ -691,7 +692,8 @@ pub async fn scoped_coherent_candidate(root:&Path,asset:&Asset,lengths:&[u32],fp
     let duration=crate::proxy::video_duration(&info)?.min(asset.duration);
     if !duration.is_finite()||duration<=0.||duration>120.{return Err("Invalid coherent source duration".into())}
     let source=(duration*fps as f64+1e-6).floor()as u32;
-    let mut proofs=Vec::new();let mut arc_floor=0;let mut cut_bands=vec![];
+    let mut proofs=Vec::new();let mut arc_floor=0;let mut cut_bands=vec![];let mut details=vec![];
+    let aspect=detail.then(||display_aspect(&info).ok()).flatten();
     if lengths.iter().any(|&n|n<=source){
         let pixels=video_samples(&path,duration,cancel).await?;
         let(_,quality,_)=signal_analysis(&pixels,&[],duration);
@@ -700,7 +702,10 @@ pub async fn scoped_coherent_candidate(root:&Path,asset:&Asset,lengths:&[u32],fp
         for &n in lengths.iter().filter(|&&n|n<=source){
             stopped(cancel)?;
             let skip=reference_title_prefix(&pixels,&quality,duration,source,n,fps).map_or(0,|t|t.trim_frames);
-            if let Some(proof)=crate::timelapse_window::best_transform(&pixels,&quality,source,n,fps,&cuts,skip){proofs.push((n,proof));}
+            if let Some(proof)=crate::timelapse_window::best_transform(&pixels,&quality,source,n,fps,&cuts,skip){
+                if let Some(aspect)=aspect{if let Some(p)=crate::timelapse_window::localized_detail(&pixels,&quality,source,fps,&cuts,skip,&proof,aspect){details.push(p);}}
+                proofs.push((n,proof));
+            }
         }
         cut_bands=cuts;
     }
@@ -709,7 +714,37 @@ pub async fn scoped_coherent_candidate(root:&Path,asset:&Asset,lengths:&[u32],fp
     if checked!=path||!std::fs::symlink_metadata(&checked).is_ok_and(|m|crate::native_original::same_identity(&initial,&m)){
         return Err("Original coherent source changed during analysis; reimport it".into());
     }
-    Ok(CoherentSourceProofs{proofs,capacity:source,arc_floor,cut_bands,path,original:initial})
+    Ok(CoherentSourceProofs{proofs,capacity:source,arc_floor,cut_bands,details,path,original:initial})
+}
+/// Proof of a localized square detail only during the exact terminal
+/// anchor. Full original context remains visible; no subject identity
+/// or complete foreground crop claim. OCR uncertainty retains contain.
+pub async fn scoped_context_detail(root:&Path,asset:&Asset,identity:&CoherentSourceProofs,anchor:&crate::timelapse_window::TransformationProof,arc:&crate::timelapse_window::SourceArc,fps:u32,brief:&str,cancel:&AtomicBool)->Result<Option<crate::effects::ContextDetail>,String>{
+    stopped(cancel)?;
+    if !narrow_saliency_brief(brief){return Ok(None)}
+    if anchor.segments.len()!=1{return Ok(None)}
+    let (start,frames)=anchor.segments[0];
+    let Some(offset)=start.checked_sub(arc.start)else{return Ok(None)};
+    if offset<fps*3||offset.checked_add(frames)!=Some(arc.frames){return Ok(None)}
+    let Some(p)=identity.details.iter().find(|p|p.source_in_frames==start&&p.frames==frames&&p.fps==fps&&(p.score-anchor.score).abs()<=1e-9)else{return Ok(None)};
+    identity.verify_identity(root,asset)?;
+    let path=source_path_for_mode(root,asset,true)?;
+    let info=match metadata(&path,cancel).await{Ok(v)=>v,Err(_)=>{stopped(cancel)?;identity.verify_identity(root,asset)?;return Ok(None)}};
+    let checked=async{
+        let Some(stream)=info["streams"].as_array().filter(|s|s.len()==1).and_then(|s|s.first()).filter(|v|v["codec_type"]=="video")else{return Ok::<_,String>(None)};
+        let Ok(aspect)=display_aspect(&info)else{return Ok(None)};
+        let (Some(w),Some(h))=(stream["width"].as_u64(),stream["height"].as_u64())else{return Ok(None)};
+        if w==0||h<480||(aspect/p.source_aspect-1.).abs()>0.01||(w as f64/h as f64/aspect-1.).abs()>0.01{return Ok(None)}
+        let half=0.5/aspect;
+        let rect=crate::detection::Box2{l:p.focus_x-half,t:0.,r:p.focus_x+half,b:1.};
+        let lo=start as f64/fps as f64;let d=frames as f64/fps as f64;
+        if scoped_text_veto_with_aperture(&path,&info,aspect,lo,d,|_|Some(rect),cancel).await?!=Some(false){return Ok(None)}
+        let effect=crate::effects::ContextDetail{anchor_offset_frames:offset,anchor_frames:frames,source_aspect:p.source_aspect,focus_x:p.focus_x};
+        if effect.validate().is_err(){return Ok(None)}
+        Ok(Some(effect))
+    }.await;
+    stopped(cancel)?;identity.verify_identity(root,asset)?;
+    checked
 }
 pub async fn scoped_video_window(root:&Path,asset:&Asset,len:u32,fps:u32,brief:&str,cancel:&AtomicBool)->Result<ScopedWindow,String>{
     scoped_video_analysis(root,asset,len,fps,brief,false,None,None,false,false,false,cancel).await.map(|a|a.window)
@@ -2656,7 +2691,7 @@ mod tests {
         let path=root.join("media").join(format!("{id}.webm"));
         std::fs::write(&path,b"first original").unwrap();
         let asset=Asset{id:id.clone(),name:"fixture".into(),kind:"video".into(),url:format!("/media/{id}.webm"),duration:8.,source:Some(crate::sources::Provenance{source_id:"commons-video:123".into(),title:"fixture".into(),author:"fixture".into(),page:"https://example.invalid".into(),license:"CC0".into(),license_url:"https://creativecommons.org/publicdomain/zero/1.0/".into()}),voiceover:None,efhub_capture:None};
-        let identity=CoherentSourceProofs{proofs:vec![],capacity:240,arc_floor:0,cut_bands:vec![],path:path.clone(),original:std::fs::symlink_metadata(&path).unwrap()};
+        let identity=CoherentSourceProofs{proofs:vec![],capacity:240,arc_floor:0,cut_bands:vec![],details:vec![],path:path.clone(),original:std::fs::symlink_metadata(&path).unwrap()};
         assert!(identity.verify_identity(&root,&asset).is_ok());
         std::fs::write(root.join("new"),b"other original").unwrap();
         std::fs::rename(root.join("new"),&path).unwrap();

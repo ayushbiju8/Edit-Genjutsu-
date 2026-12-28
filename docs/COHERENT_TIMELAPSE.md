@@ -56,3 +56,17 @@ partial source-change band cannot be crossed. If no anchor supports the
 requested context, the previous edit remains unchanged. Subject-safe framing
 is evaluated for the complete retained interval rather than inherited from
 the smaller anchor; uncertain full context is contained.
+
+With smart framing explicitly enabled for a qualifying original source arc,
+a same-frame **Context + detail** view can appear through the final verified
+localized-change anchor. The entire original remains sharp and visible in
+one view, while a larger square detail uses the very same decoded frame;
+no second timeline clip, source seek, new footage, retime or inferred
+identity is introduced. The square aperture is centered on the actual
+verified temporal change patch and includes conservative contextual margin.
+It is admitted only for supported wide original geometry with sufficient
+source pixels and an exact independently checked terminal interval; a
+local OCR veto/uncertainty or unsupported evidence keeps the prior full
+context. This is a local detail view, not a claim that every subject is
+inside the square. The inspector can turn it off, and changing source time,
+fit, incompatible geometry, or splitting/trimming removes stale evidence.
