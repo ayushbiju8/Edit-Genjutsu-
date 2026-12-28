@@ -899,13 +899,16 @@ pub fn validate_coherent_stock_scope(assets:&[Asset],requested:u32,fps:u32,conci
 // Same explicit ASCII-token policy as web/sources.mjs. Keep unsupported
 // non-ASCII characters as word blockers. Common punctuation is normalized,
 // but slash/dot/multiple-space spellings cannot activate a time-lapse mode.
-pub fn coherent_brief_allowed(brief:&str,concise:bool)->bool{
-    let normalized=brief.chars().map(|c|match c{
+fn coherent_brief_text(brief:&str)->String{
+    brief.chars().map(|c|match c{
         '\u{2018}'|'\u{2019}'=>'\'',
         '\u{00a0}'|'\u{2013}'|'\u{2014}'|'\u{201c}'|'\u{201d}'|'\u{2026}'|'\u{3000}'|'\u{3001}'|'\u{3002}'=>';',
         c if c.is_ascii()=>c.to_ascii_lowercase(),
         _=>'_',
-    }).collect::<String>();
+    }).collect::<String>()
+}
+pub fn coherent_brief_allowed(brief:&str,concise:bool)->bool{
+    let normalized=coherent_brief_text(brief);
     let word=|c:char|c.is_ascii_alphanumeric()||c=='_'||c=='\'';
     let words=normalized.split(|c:char|!word(c)).filter(|s|!s.is_empty()).collect::<Vec<_>>();
     let has=|phrase:&str|{let p=phrase.split(' ').collect::<Vec<_>>();words.windows(p.len()).any(|w|w==p.as_slice())};
@@ -931,6 +934,17 @@ pub fn coherent_brief_allowed(brief:&str,concise:bool)->bool{
     if ["no cuts","uncut","full footage","full length","entire video","entire footage","whole video","whole footage","no trim","no trimming","do not trim","don't trim","do not cut","don't cut","no edits","keep everything","retain everything","use everything","original order","source order","clip order","footage order","same order","order provided","preserve sequence","keep sequence","all sources","all clips","all footage","all originals","every source","every clip","every original","each source","each clip","each original","both sources","both clips","both originals","full source","full original","complete source","complete original","no truncation","do not truncate","don't truncate","no source changes","no source omissions","do not omit","don't omit"].iter().any(|p|has(p))||use_all||only_source||keep_opening{return false}
     if concise&&["exact duration","do not shorten","don't shorten","original duration","same duration","keep duration","keep the duration"].iter().any(|p|has(p)){return false}
     true
+}
+/// Arc is a stricter opt-in on top of coherent stock mode: an embedded
+/// original source cut may remain, so explicitly requested uninterrupted
+/// footage is incompatible. Mirror sourceArcBriefIssue in the web client.
+pub fn source_arc_brief_allowed(brief:&str,concise:bool)->bool{
+    if !coherent_brief_allowed(brief,concise){return false}
+    let normalized=coherent_brief_text(brief);
+    let word=|c:char|c.is_ascii_alphanumeric()||c=='_'||c=='\'';
+    let words=normalized.split(|c:char|!word(c)).filter(|s|!s.is_empty()).collect::<Vec<_>>();
+    let has=|phrase:&str|{let p=phrase.split(' ').collect::<Vec<_>>();words.windows(p.len()).any(|w|w==p.as_slice())};
+    !["single shot","one continuous shot","continuous shot","uninterrupted","no jump cuts","no scene changes","without cuts","no discontinuities","no hard cuts","no transitions","one shot","single take","one take","continuous take","without transitions","without hard cuts","without scene changes","no cutaways"].iter().any(|p|has(p))
 }
 /// Explicit concise montage: use distinct originals rather than stretching
 /// each selected source to fill an arbitrary target. The shorter opener and
@@ -1160,6 +1174,16 @@ mod tests {
         for b in ["plant timelapse","plant time-lapse","plant time lapse","TIMELAPSE of a seed","Time-lapse—germination","(Timelapse), plant","plant timelapse exact duration","timelapse only one plant","timelapse use only one source","timelapse in order to show growth"]{assert!(coherent_brief_allowed(b,false),"{b}")}
         for b in ["plant growth","retimelapse","timelapses","time lapse2","time/lapse","time.lapse","time  lapse","time–lapse","my_timelapse","étimelapse","no time-lapse","not a timelapse","without timelapse","without time/lapse timelapse","avoid time-lapse","don’t use timelapse","do not use time lapse","timelapse use every clip","timelapse retain both","timelapse all clips must appear","timelapse no cuts","timelapse no-cuts","timelapse keep whole footage","timelapse preserve the original source order","timelapse keep intro","timelapse preserve the existing intro","timelapse keep original title","timelapse full-length","timelapse no trimming","timelapse don’t trim","timelapse keep the order","timelapse preserve sequence","timelapse original order","timelapse entire video","timelapse use the two clips","timelapse include the three originals","timelapse retain full source","timelapse keep the ending","timelapse preserve final frame","timelapse use only the first source","timelapse only lettuce clip","timelapse only source 2"]{assert!(!coherent_brief_allowed(b,false),"{b}")}
         for b in ["timelapse exact duration","timelapse keep the duration","timelapse don’t shorten"]{assert!(coherent_brief_allowed(b,false),"{b}");assert!(!coherent_brief_allowed(b,true),"{b}");}
+        // Mirror the explicit source-arc conflicts in the web client;
+        // strict coherent behavior itself remains unchanged.
+        assert!(source_arc_brief_allowed("plant timelapse, chronological visual progression",false));
+        for b in ["timelapse single shot","timelapse one continuous shot","timelapse uninterrupted","timelapse no-jump-cuts","timelapse no scene changes","timelapse without cuts","timelapse no discontinuities","timelapse no hard cuts","timelapse no transitions","timelapse one shot","timelapse single take","timelapse one take","timelapse continuous take","timelapse without transitions","timelapse without hard cuts","timelapse without scene changes","timelapse no cutaways"]{
+            assert!(coherent_brief_allowed(b,false),"{b}: ordinary coherent must not inherit arc-only exclusions");
+            assert!(!source_arc_brief_allowed(b,false),"{b}");
+        }
+        for b in ["plant timelapse keep all clips","plant timelapse no cuts","plant timelapse original order"]{assert!(!source_arc_brief_allowed(b,false),"{b}");}
+        assert!(source_arc_brief_allowed("plant timelapse exact duration",false));
+        assert!(!source_arc_brief_allowed("plant timelapse exact duration",true));
     }
     #[test]
     fn concise_stock_montage_has_exact_shorter_cadence_and_distinct_capacity(){
@@ -1445,4 +1469,32 @@ mod tests {
     fn plan_has_scenes() {
         assert!(rule_plan("hello world").scenes.len() >= 3)
     }
+}
+
+/// Bounded single-original duration choices. Exact mode never shortens or
+/// combines capacity. Concise permission permits measured alternatives
+/// up to fifteen seconds, including individual original capacities.
+pub fn coherent_duration_ladder(requested:u32,fps:u32,capacities:&[u32],concise:bool)->Result<Vec<u32>,String>{
+ if !matches!(fps,24|25|30|60)||!(1..=3).contains(&capacities.len())||requested<fps*5||capacities.iter().any(|&c|c==0||c>fps*120){return Err("Invalid coherent source duration budget".into())}
+ let available=*capacities.iter().max().ok_or("Missing coherent source capacity")?;
+ if !concise{return if available>=requested{Ok(vec![requested])}else{Err("No individual original supplies the exact coherent duration".into())};}
+ let upper=requested.min(fps*15).min(available);if upper<fps*5{return Err("No individual original supplies five seconds".into())}
+ let mut out=vec![upper];
+ for &c in capacities{let n=c.min(upper);if n>=fps*5{out.push(n)}}
+ for sec in [15,12,10,8,7,6,5]{let n=sec*fps;if n<=upper{out.push(n)}}
+ out.sort_unstable_by(|a,b|b.cmp(a));out.dedup();Ok(out)
+}
+#[cfg(test)]mod coherent_ladder_tests{
+ use super::*;
+ #[test]fn exact_never_pools_or_shortens(){
+  assert_eq!(coherent_duration_ladder(450,30,&[565,322],false).unwrap(),vec![450]);assert!(coherent_duration_ladder(600,30,&[565,322],false).is_err());assert_eq!(coherent_duration_ladder(1800,30,&[1800],false).unwrap(),vec![1800]);
+ }
+ #[test]fn concise_prefers_longer_and_includes_individual_capacity(){
+  assert_eq!(coherent_duration_ladder(450,30,&[565,322],true).unwrap(),vec![450,360,322,300,240,210,180,150]);assert_eq!(coherent_duration_ladder(1800,30,&[565,322],true).unwrap(),vec![450,360,322,300,240,210,180,150]);assert_eq!(coherent_duration_ladder(335,24,&[300,240],true).unwrap(),vec![300,288,240,192,168,144,120]);
+  for fps in [24,25,30,60]{let v=coherent_duration_ladder(fps*60,fps,&[fps*50,fps*11+1,fps*5+1],true).unwrap();assert!(v.len()<=10&&v.windows(2).all(|w|w[0]>w[1])&&v.iter().all(|&n|n>=fps*5&&n<=fps*15));}
+ }
+ #[test]fn invalid_or_insufficient_scope_rejected(){
+  for caps in [&[][..],&[0][..],&[149,149][..],&[3601][..],&[150,150,150,150][..]]{assert!(coherent_duration_ladder(450,30,caps,true).is_err());}
+  assert!(coherent_duration_ladder(149,30,&[500],true).is_err());assert!(coherent_duration_ladder(450,27,&[500],true).is_err());
+ }
 }

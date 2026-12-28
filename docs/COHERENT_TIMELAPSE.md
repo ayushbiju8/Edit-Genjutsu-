@@ -26,8 +26,8 @@ sped up or downloaded during selection.
 
 By default the requested duration is exact, and one original must support
 that duration. There is no automatic fallback. With the separate **Concise
-edit** option explicitly enabled, the planner can select a five-to-seven-
-second result when enough positive evidence is found; it compares equivalent
+edit** option explicitly enabled, the planner can select a five-to-fifteen-
+second result (never longer than the target) when enough positive evidence is found; it compares equivalent
 durations across candidates before preferring shorter intervals. The
 conservative sample budget may decline a long requested exact interval even
 when its source has enough footage. Choose a shorter target if needed.
@@ -42,3 +42,17 @@ state independently shows substantial persistent localized change. The base
 two-interval proof, measured discontinuity bounds and frame/quality guards
 remain required. The reported terminal cue is separate evidence, not a
 biological completion or continuous-identity claim.
+
+An additional independent **Original source arc** option is an editorial
+choice, not a more permissive measured transformation. After a positive
+strict anchor has been found, it can retain one longer contiguous original
+interval ending exactly at the anchor's last frame. Original internal cuts
+or lighting changes remain intact. Earlier frames provide context, but are
+not independently verified as the same identity or a continuous biological
+progression. It adds no tail, no repeated frame, and no retiming. The exact
+duration stays mandatory unless concise is explicitly enabled (then at most
+15 seconds, never exceeding the target). A measured opening title and a
+partial source-change band cannot be crossed. If no anchor supports the
+requested context, the previous edit remains unchanged. Subject-safe framing
+is evaluated for the complete retained interval rather than inherited from
+the smaller anchor; uncertain full context is contained.

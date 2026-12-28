@@ -287,3 +287,52 @@ fn terminal_difference_score(pixels:&[u8],prior:&[usize],closing:&[usize])->f64{
   assert_eq!(p.segments.len(),2);assert_eq!(p.segments.iter().map(|s|s.1).sum::<u32>(),150);assert!(p.segments[0].0+p.segments[0].1+15<=p.segments[1].0);assert!(p.terminal_difference.is_some_and(|v|v>=0.10));assert!(p.score<0.354&&p.score>0.338);
  }
 }
+
+/// Original context ending at the last independently verified anchor.
+/// Internal source-cut bands remain untouched, in original source frames.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct SourceArc{pub start:u32,pub frames:u32,pub internal_cut_bands:Vec<(u32,u32)>}
+/// Explicit opt-in source-context mode only. Never infer the missing time
+/// before an anchor, append a later tail, retime, or remove internal edits.
+pub fn source_arc(anchor:&TransformationProof,source:u32,requested:u32,fps:u32,cuts:&[(u32,u32)],skip_prefix:u32,concise:bool)->Option<SourceArc>{
+ if !matches!(fps,24|25|30|60)||source==0||source>fps*120||requested<fps*5||skip_prefix>=source||!(1..=2).contains(&anchor.segments.len())||!anchor.score.is_finite()||!(0.04..=1.).contains(&anchor.score)||!anchor.quality.is_finite()||!(0.40..=1.).contains(&anchor.quality)||cuts.len()>1024||cuts.iter().any(|&(lo,hi)|lo>=hi||hi>source)||cuts.windows(2).any(|p|p[0].1>p[1].0){return None}
+ let clear=|s:u32,n:u32|n>0&&s>=skip_prefix&&s.checked_add(n).is_some_and(|end|end<=source&&!cuts.iter().any(|&(lo,hi)|s<hi&&end>lo));
+ if anchor.segments.iter().any(|&(s,n)|!clear(s,n)){return None}
+ let first=anchor.segments[0].0;let (last,n)=*anchor.segments.last()?;let end=last.checked_add(n)?;
+ if anchor.segments.len()==1&&n<fps{return None}
+ if anchor.segments.len()==2{
+  let (s,a)=anchor.segments[0];let a_end=s.checked_add(a)?;let minimum=(fps*3).div_ceil(2);
+  if a<minimum||n<minimum||a_end.checked_add(fps/2).is_none_or(|min_start|last<min_start)||!cuts.iter().any(|&(lo,hi)|a_end<=lo&&hi<=last){return None}
+ }
+ // Arc ends exactly on latest verified anchor endpoint. Never use spare
+ // original frames after that endpoint as duration filler.
+ let available=end.checked_sub(skip_prefix)?;let wanted=if available>=requested{requested}else if concise{available}else{return None};
+ let mut start=end.checked_sub(wanted)?;if start>first{return None}
+ // Avoid opening inside a measured source-change band. With explicit
+ // concise permission choose the largest allowed shorter arc instead.
+ if let Some(&(_,hi))=cuts.iter().find(|&&(lo,hi)|start>=lo&&start<hi){if !concise{return None}start=hi;}
+ let frames=end.checked_sub(start)?;if start>first||frames<fps*5||frames>requested||(!concise&&frames!=requested){return None}
+ let internal_cut_bands=cuts.iter().copied().filter(|&(lo,hi)|start<hi&&end>lo).collect::<Vec<_>>();
+ if internal_cut_bands.iter().any(|&(lo,hi)|lo<start||hi>end){return None}
+ Some(SourceArc{start,frames,internal_cut_bands})
+}
+#[cfg(test)]mod source_arc_tests{
+ use super::*;
+ fn anchor(segments:Vec<(u32,u32)>)->TransformationProof{TransformationProof{segments,score:0.24,quality:0.9,terminal_difference:None}}
+ #[test]fn exact_arc_extends_backward_preserving_all_internal_source_cuts(){
+  let a=anchor(vec![(420,150)]);let cuts=[(240,243),(370,373)];
+  let arc=source_arc(&a,620,450,30,&cuts,0,false).unwrap();assert_eq!(arc,SourceArc{start:120,frames:450,internal_cut_bands:cuts.to_vec()});assert_eq!(arc.start+arc.frames,570);
+  let pair=anchor(vec![(300,60),(420,90)]);let arc=source_arc(&pair,620,450,30,&cuts,0,false).unwrap();assert_eq!(arc.start+arc.frames,510);assert!(arc.start<=300&&arc.frames==450);
+  assert!(source_arc(&pair,620,150,30,&cuts,0,false).is_none());assert!(source_arc(&pair,620,150,30,&cuts,0,true).is_none());
+ }
+ #[test]fn only_explicit_concise_may_reduce_context_for_title_or_cut_boundary(){
+  let a=anchor(vec![(420,150)]);assert!(source_arc(&a,620,450,30,&[],140,false).is_none());assert_eq!(source_arc(&a,620,450,30,&[],140,true).unwrap().frames,430);
+  let cuts=[(119,125),(240,243)];assert!(source_arc(&a,620,450,30,&cuts,0,false).is_none());let arc=source_arc(&a,620,450,30,&cuts,0,true).unwrap();assert_eq!((arc.start,arc.frames),(125,445));assert_eq!(arc.internal_cut_bands,vec![(240,243)]);
+  let early=anchor(vec![(10,150)]);assert!(source_arc(&early,620,450,30,&[],0,false).is_none());assert_eq!(source_arc(&early,620,450,30,&[],0,true).unwrap().frames,160);
+ }
+ #[test]fn no_unverified_or_bad_anchor_and_no_cut_crossed_by_anchor(){
+  let mut a=anchor(vec![(420,150)]);a.score=0.;assert!(source_arc(&a,620,450,30,&[],0,true).is_none());a.score=0.24;a.quality=0.2;assert!(source_arc(&a,620,450,30,&[],0,true).is_none());
+  let a=anchor(vec![(420,150)]);assert!(source_arc(&a,620,450,30,&[(450,453)],0,false).is_none());assert!(source_arc(&a,560,450,30,&[],0,false).is_none());
+  let overlap=anchor(vec![(300,120),(400,90)]);assert!(source_arc(&overlap,620,450,30,&[(360,363)],0,true).is_none());let unsupported_pair=anchor(vec![(300,60),(420,90)]);assert!(source_arc(&unsupported_pair,620,450,30,&[],0,true).is_none());
+ }
+}

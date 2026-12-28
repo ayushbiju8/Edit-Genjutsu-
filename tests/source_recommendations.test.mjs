@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {selectedSourceDefaults,sourceSearchRoute,parseKnownCommonsPageIds,scopedSubjectFitPayload,scopedSoundDesignPayload,scopedConciseEditPayload,conciseRecommendationReady,conciseDurationIssue,scopedCoherentEditPayload,coherentBriefIssue,coherentDurationIssue,coherentRecommendationIssue} from '../web/sources.mjs';
+import {selectedSourceDefaults,sourceSearchRoute,parseKnownCommonsPageIds,scopedSubjectFitPayload,scopedSoundDesignPayload,scopedConciseEditPayload,conciseRecommendationReady,conciseDurationIssue,scopedCoherentEditPayload,coherentBriefIssue,coherentDurationIssue,coherentRecommendationIssue,scopedSourceArcPayload,sourceArcBriefIssue} from '../web/sources.mjs';
 const candidates=['a','b','c','d','e'].map(id=>({id}));
 test('Commons auto/review defaults use only actual recommended opaque IDs in ranked order',()=>{
  assert.deepEqual(selectedSourceDefaults({candidates,recommended_ids:['d','b','e']},'sources'),['d','b','e']);
@@ -155,4 +155,51 @@ test("coherent brief token and punctuation policy matches server cases",()=>{
  for(const b of ["plant timelapse","plant time-lapse","plant time lapse","TIMELAPSE of a seed","Time-lapse—germination","(Timelapse), plant","plant timelapse exact duration","timelapse only one plant","timelapse use only one source","timelapse in order to show growth"])assert.equal(coherentBriefIssue(b),null,b);
  for(const b of ["plant growth","retimelapse","timelapses","time lapse2","time/lapse","time.lapse","time  lapse","time–lapse","my_timelapse","étimelapse","no time-lapse","not a timelapse","without timelapse","without time/lapse timelapse","avoid time-lapse","don’t use timelapse","do not use time lapse","timelapse use every clip","timelapse retain both","timelapse all clips must appear","timelapse no cuts","timelapse no-cuts","timelapse keep whole footage","timelapse preserve the original source order","timelapse keep intro","timelapse preserve the existing intro","timelapse keep original title","timelapse full-length","timelapse no trimming","timelapse don’t trim","timelapse keep the order","timelapse preserve sequence","timelapse original order","timelapse entire video","timelapse use the two clips","timelapse include the three originals","timelapse retain full source","timelapse keep the ending","timelapse preserve final frame","timelapse use only the first source","timelapse only lettuce clip","timelapse only source 2"])assert.ok(coherentBriefIssue(b),b);
  for(const b of ["timelapse exact duration","timelapse keep the duration","timelapse don’t shorten"]){assert.equal(coherentBriefIssue(b),null,b);assert.match(coherentBriefIssue(b,false,true),/exact-duration/,b)}
+});
+
+
+test('coherent concise readiness still needs only one 5s original, not the 15s upper bound or pooled sources',()=>{
+ for(const target of [5,6,9,15,30,60]){
+  assert.equal(coherentDurationIssue([{duration:5}],30,target,true),null);
+  assert.match(coherentDurationIssue([{duration:4.99},{duration:4.99}],30,target,true),/five seconds/);
+ }
+ for(const target of [5,6,9,15,30,60]){
+  assert.equal(coherentDurationIssue([{duration:target}],30,target,false),null);
+  assert.match(coherentDurationIssue([{duration:target-1/30}],30,target,false),/exact target/);
+ }
+ // A 15-second original cannot satisfy a 30-second exact target, and an
+ // explicitly requested shorter result can. Standard concise is unchanged.
+ assert.match(coherentDurationIssue([{duration:15}],30,30,false),/exact target/);
+ assert.equal(coherentDurationIssue([{duration:15}],30,30,true),null);
+ assert.equal(conciseDurationIssue([{duration:2.5},{duration:4.5}],30,15),null);
+ assert.match(coherentBriefIssue('plant timelapse exact duration',false,true),/exact-duration/);
+});
+
+test('original source arc is a second explicit coherent local stock opt-in',()=>{
+ const stock=(id,source_id)=>({id,kind:'video',source:{source_id}});
+ const project={assets:[stock('a','pexels:1'),stock('b','pexels:2'),stock('c','commons-video:1'),stock('dup','pexels:1'),stock('bad','pexels:fake')]};
+ assert.deepEqual(scopedSourceArcPayload(project,['a'],'local',true,true),{scoped_source_arc:true});
+ assert.deepEqual(scopedSourceArcPayload(project,['a','b'],'local',true,true),{scoped_source_arc:true});
+ for(const [ids,provider,requested,coherent] of [[['a'],'local',false,true],[['a'],'local',true,false],[['a'],'local',true,undefined],[['a'],'local',1,true],[['a'],'local',true,1],[['a'],'freellm',true,true],[['a','dup'],'local',true,true],[['a','c'],'local',true,true],[['bad'],'local',true,true],[['missing'],'local',true,true]]){
+  assert.deepEqual(scopedSourceArcPayload(project,ids,provider,requested,coherent),{});
+ }
+ assert.deepEqual(scopedSourceArcPayload(project,['a'],'local'),{});
+ // No new external query or lookup fields; this flag goes to Generate only.
+ assert.deepEqual(sourceSearchRoute('commons-video',15,'123'),{endpoint:'stock-video',fields:{provider:'commons-video',target_duration:15,commons_page_ids:[123]}});
+});
+test('source-arc brief reuses coherent restrictions and rejects a conflicting continuous-shot request',()=>{
+ assert.equal(sourceArcBriefIssue('plant timelapse, chronological visual progression'),null);
+ assert.match(sourceArcBriefIssue('plant timelapse',true),/audio/);
+ assert.match(sourceArcBriefIssue('plant timelapse keep all clips'),/conflicts/);
+ assert.match(sourceArcBriefIssue('plant timelapse no cuts'),/conflicts/);
+ assert.match(sourceArcBriefIssue('plant timelapse original order'),/conflicts/);
+ assert.match(sourceArcBriefIssue('plant timelapse exact duration',false,true),/exact-duration/);
+ assert.equal(sourceArcBriefIssue('plant timelapse exact duration'),null);
+ for(const brief of ['timelapse single shot','timelapse one continuous shot','timelapse uninterrupted','timelapse no-jump-cuts','timelapse no scene changes','timelapse without cuts','timelapse no discontinuities','timelapse no hard cuts','timelapse no transitions','timelapse one shot','timelapse single take','timelapse one take','timelapse continuous take','timelapse without transitions','timelapse without hard cuts','timelapse without scene changes','timelapse no cutaways']){
+  assert.match(sourceArcBriefIssue(brief),/continuous-shot/);
+ }
+ // Arc never implicitly opts into concise or changes duration readiness.
+ assert.deepEqual(scopedConciseEditPayload({assets:[{id:'a',kind:'video',source:{source_id:'pexels:1'}}]},['a'],'local',false,true),{});
+ assert.match(coherentDurationIssue([{duration:8}],30,15,false),/exact target/);
+ assert.equal(coherentDurationIssue([{duration:8}],30,15,true),null);
 });

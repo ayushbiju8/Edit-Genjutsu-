@@ -666,6 +666,8 @@ pub struct ScopedAnalysis{
 pub struct CoherentSourceProofs{
     pub proofs:Vec<(u32,crate::timelapse_window::TransformationProof)>,
     pub capacity:u32,
+    pub arc_floor:u32,
+    pub cut_bands:Vec<(u32,u32)>,
     path:PathBuf,
     original:std::fs::Metadata,
 }
@@ -689,23 +691,25 @@ pub async fn scoped_coherent_candidate(root:&Path,asset:&Asset,lengths:&[u32],fp
     let duration=crate::proxy::video_duration(&info)?.min(asset.duration);
     if !duration.is_finite()||duration<=0.||duration>120.{return Err("Invalid coherent source duration".into())}
     let source=(duration*fps as f64+1e-6).floor()as u32;
-    let mut proofs=Vec::new();
+    let mut proofs=Vec::new();let mut arc_floor=0;let mut cut_bands=vec![];
     if lengths.iter().any(|&n|n<=source){
         let pixels=video_samples(&path,duration,cancel).await?;
         let(_,quality,_)=signal_analysis(&pixels,&[],duration);
         let cuts=source_discontinuities(&path,duration,source,fps,cancel).await?;
+        arc_floor=reference_title_prefix(&pixels,&quality,duration,source,5*fps,fps).map_or(0,|t|t.trim_frames);
         for &n in lengths.iter().filter(|&&n|n<=source){
             stopped(cancel)?;
             let skip=reference_title_prefix(&pixels,&quality,duration,source,n,fps).map_or(0,|t|t.trim_frames);
             if let Some(proof)=crate::timelapse_window::best_transform(&pixels,&quality,source,n,fps,&cuts,skip){proofs.push((n,proof));}
         }
+        cut_bands=cuts;
     }
     stopped(cancel)?;
     let checked=source_path_for_mode(root,asset,true)?;
     if checked!=path||!std::fs::symlink_metadata(&checked).is_ok_and(|m|crate::native_original::same_identity(&initial,&m)){
         return Err("Original coherent source changed during analysis; reimport it".into());
     }
-    Ok(CoherentSourceProofs{proofs,capacity:source,path,original:initial})
+    Ok(CoherentSourceProofs{proofs,capacity:source,arc_floor,cut_bands,path,original:initial})
 }
 pub async fn scoped_video_window(root:&Path,asset:&Asset,len:u32,fps:u32,brief:&str,cancel:&AtomicBool)->Result<ScopedWindow,String>{
     scoped_video_analysis(root,asset,len,fps,brief,false,None,None,false,false,false,cancel).await.map(|a|a.window)
@@ -2652,7 +2656,7 @@ mod tests {
         let path=root.join("media").join(format!("{id}.webm"));
         std::fs::write(&path,b"first original").unwrap();
         let asset=Asset{id:id.clone(),name:"fixture".into(),kind:"video".into(),url:format!("/media/{id}.webm"),duration:8.,source:Some(crate::sources::Provenance{source_id:"commons-video:123".into(),title:"fixture".into(),author:"fixture".into(),page:"https://example.invalid".into(),license:"CC0".into(),license_url:"https://creativecommons.org/publicdomain/zero/1.0/".into()}),voiceover:None,efhub_capture:None};
-        let identity=CoherentSourceProofs{proofs:vec![],capacity:240,path:path.clone(),original:std::fs::symlink_metadata(&path).unwrap()};
+        let identity=CoherentSourceProofs{proofs:vec![],capacity:240,arc_floor:0,cut_bands:vec![],path:path.clone(),original:std::fs::symlink_metadata(&path).unwrap()};
         assert!(identity.verify_identity(&root,&asset).is_ok());
         std::fs::write(root.join("new"),b"other original").unwrap();
         std::fs::rename(root.join("new"),&path).unwrap();
