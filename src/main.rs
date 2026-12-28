@@ -2449,6 +2449,7 @@ async fn run_highlight_workers(a: &App, g: Generate, asset: Asset) -> Result<(),
     if let Some(p)=portrait.as_ref(){
         if let Some(reason)=p.coarse_note{job_event(a,"Assets","editing",&format!("Optional coarse portrait detector unavailable ({reason}); retained conservative source analysis.")).await;}
         if let Some(note)=p.optional_note{job_event(a,"Assets","editing",&format!("Optional portrait same-core detector: {} actual timestamps; {} verified original crop(s). {}.",p.optional_samples,p.optional_slots.len(),note)).await;}
+        if p.reveal_samples>0{job_event(a,"Cut","planning",&format!("Original-suffix reveal: {} fresh detector timestamps; applied {}. Exact original timing and final context retained.",p.reveal_samples,p.reveal.is_some())).await;}
         if p.cut_scan_reused{job_event(a,"Assets","editing","Reused the same-job verified original source-change bands; exact-core focal and text checks remain independent.").await;}
         job_event(a,"Assets","editing",&format!("Portrait verification: {} actual sampled timestamps, {} with requested-class boxes; {}. No reference or action recognition.",p.samples,p.box_samples,p.note)).await;
         job_event(a,"Cut","planning",&format!("Portrait middle retry: {} original-window proposals, {} actual additional detector timestamps, {} independently verified exact replacement cores; first/last and durations retained.",p.retry_candidates,p.retry_samples,p.retry_slots.len())).await;
@@ -2469,6 +2470,7 @@ async fn run_highlight_workers(a: &App, g: Generate, asset: Asset) -> Result<(),
         apply_highlight_portrait_crops(&mut preflight,&asset,&plan,&g.brief,&p.cores,p.companion)?;
         let media=preflight.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
         if p.retry_slots.iter().chain(&p.optional_slots).any(|&k|media.get(k).is_none_or(|c|c.effects.fit!="cover")){return Err("Verified portrait replacement could not be applied; previous edit kept".into())}
+        if let Some((k,_))=p.reveal{if media.get(k).is_none_or(|c|c.effects.fit!="contain")||media.get(k+1).is_none_or(|c|c.effects.fit!="cover"){return Err("Verified portrait reveal layout could not be applied; previous edit kept".into())}}
         p.verify_identity(&a.root,&asset)?;
     }
     let original = if plan.has_audio {
@@ -2485,6 +2487,7 @@ async fn run_highlight_workers(a: &App, g: Generate, asset: Asset) -> Result<(),
             let count=apply_highlight_portrait_crops(&mut next,&asset,&plan,&g.brief,&p.cores,p.companion)?;
             let media=next.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();
             if p.retry_slots.iter().chain(&p.optional_slots).any(|&k|media.get(k).is_none_or(|c|c.effects.fit!="cover")){return Err("Verified portrait replacement could not be applied; previous edit kept".into())}
+        if let Some((k,_))=p.reveal{if media.get(k).is_none_or(|c|c.effects.fit!="contain")||media.get(k+1).is_none_or(|c|c.effects.fit!="cover"){return Err("Verified portrait reveal layout could not be applied; previous edit kept".into())}}
             count
         }else{0};
         job_event(a, "QA", "validating", "Checking source bounds, frame coverage, dissolves and audio timing").await;
@@ -2558,6 +2561,16 @@ mod footage_workflow_tests {
             url:format!("/media/{id}.mp4"), duration:12., source:None, voiceover:None, efhub_capture:None }
     }
 
+    #[test]
+    fn portrait_reveal_layout_preserves_every_source_frame_and_final_context(){
+     let mut g=request("subject first climber hard cuts keep the final context");g.highlights_portrait=true;g.local_design=typography::LocalDesign::Highlights;
+     let raw=asset(&"a".repeat(32),"video");let mut snapshot=Project::default();snapshot.assets.push(raw.clone());
+     let ss=|start,frames|footage::Shot{source_in_frames:start,frames,score:0.7};let base=footage::FootagePlan{shots:vec![ss(0,60),ss(120,78),ss(240,60)],source_frames:360,sample_count:24,has_audio:false,duration_frames:198,landscape:true,display_aspect:16./9.};let mut split=base.clone();split.shots=vec![ss(0,60),ss(120,18),ss(138,60),ss(240,60)];
+     let before=compose_highlight(&snapshot,&g,&raw,&base,None).unwrap();let mut p=compose_highlight(&snapshot,&g,&raw,&split,None).unwrap();
+     let samples=[4.6,5.,5.4,5.8,6.2].map(|time|subject_track::FocalSample{time,rect:detection::Box2{l:0.44,t:0.2,r:0.56,b:0.42},confidence:0.8,score:0.8,companion:None}).to_vec();let v=subject_track::VerifiedShot{crop:subject_track::VerifiedCrop::Static{x:0.5,y:0.5},total:5,tracked:5,visible:5,minimum:1.,mean_score:0.8,companion_visible:0,median_height:0.22,opening_height:0.22,closing_height:0.22,probe_times:[5.,5.4,5.8],samples,active_picture:None};
+     assert_eq!(apply_highlight_portrait_crops(&mut p,&raw,&split,&g.brief,&[None,None,Some(v),None],false).unwrap(),1);
+     let seq=|p:&Project|(0..198u32).map(|f|{let c=p.clips.iter().filter(|c|c.track=="Media").find(|c|{let start=(c.start*30.).round()as u32;let n=(c.duration*30.).round()as u32;f>=start&&f<start+n}).unwrap();(c.source_in*30.).round()as u32+f-(c.start*30.).round()as u32}).collect::<Vec<_>>();assert_eq!(seq(&before),seq(&p));let media=p.clips.iter().filter(|c|c.track=="Media").collect::<Vec<_>>();assert_eq!(media.iter().map(|c|c.effects.fit.as_str()).collect::<Vec<_>>(),vec!["contain","contain","cover","contain"]);assert_eq!(media[3].source_in,8.);assert_eq!(media[3].duration,2.);
+    }
     #[test]
     fn portrait_highlights_is_explicit_and_preserves_legacy(){
         let mut g=request("subject first climber hard cuts");
