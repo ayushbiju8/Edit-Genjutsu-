@@ -2035,7 +2035,7 @@ async fn run_reference_workers(a:&App,g:Generate,reference:Asset,raw:Asset)->Res
         job_event(a,"Director","planning","Honoring the selected duration; limited unused original footage may require fewer genuine cuts than the reference.").await;
     }
     if let Some(obs)=rhythm.detector.as_ref(){
-        job_event(a,"Assets","editing",&format!("Local NanoDet visual hypotheses: {} original source samples, {} with requested-class boxes. No identity or action claim.",obs.sample_count,obs.frames.iter().filter(|f|!f.boxes.is_empty()).count())).await;
+        job_event(a,"Assets","editing",&format!("Local {} visual hypotheses: {} original source samples, {} with requested-class boxes. No identity or action claim.",obs.backend_label(),obs.sample_count,obs.frames.iter().filter(|f|!f.boxes.is_empty()).count())).await;
         if rhythm.detector_applied{let mode=if rhythm.detector_context_only{"Whole-scene bovine proxy selection"}else{"Crop-aware focal selection"};job_event(a,"Cut","planning",&format!("{mode}: bounded observed support {:.3} to {:.3}, {} genuine shots.",rhythm.detector_before,rhythm.detector_after,plan.shots.len())).await;}
         if let Some(dense)=rhythm.detector_dense.as_ref(){job_event(a,"Motion","editing",&format!("Refined actual selected shot cores at {} source timestamps for local crop tracking.",dense.sample_count)).await;}
         if rhythm.dense_opener_refined{job_event(a,"Cut","editing","Refined the opening interval using additional actual detected focal coverage; source duration and remaining sequence preserved.").await;}

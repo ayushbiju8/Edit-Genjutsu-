@@ -2413,6 +2413,27 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
                             rhythm_report.detector=Some(obs.clone());rhythm_report.detector_dense=Some(obs);rhythm_report.detector_class=Some(class);
                         }
                     }
+                    // Optional stronger model is a separate bounded CPU
+                    // recovery, never a default replacement or a download.
+                    // Do not mix crop assertions from different detectors.
+                    if companion.is_none()&&rhythm_report.verified_framing.iter().all(|v|v.is_none())
+                        &&std::env::var_os("EG_YOLOX_MODEL").is_some()&&std::env::var_os("EG_YOLOX_HELPER").is_some(){
+                        if let Ok(obs)=crate::detection::infer_yolox_ranges(&path.canonicalize().map_err(|_|"Original media unavailable")?,duration,&ranges,cancel).await?{
+                            if (obs.aspect()/display_aspect-1.).abs()<=0.025{
+                                let mut verified=vec![None;shots.len()];
+                                for (i,s) in shots.iter().enumerate(){
+                                    let lo=s.source_in_frames as f64/fps as f64;let d=s.frames as f64/fps as f64;
+                                    if let Some(v)=crate::subject_track::verify_shot(&obs,aspect,lo,d,fps,true).filter(|v|crate::scoped_fit::complete_track(v,false)){
+                                        let veto=scoped_text_veto(&path,&info,display_aspect,aspect,lo,d,fps,&v,cancel).await?;
+                                        if veto!=Some(true){verified[i]=Some(v)}
+                                    }
+                                }
+                                if verified.iter().any(|v|v.is_some()){
+                                    rhythm_report.verified_framing=verified;rhythm_report.detector=Some(obs.clone());rhythm_report.detector_dense=Some(obs);rhythm_report.detector_class=Some(class);
+                                }
+                            }
+                        }
+                    }
                     let final_meta=std::fs::symlink_metadata(&path).map_err(|_|"Original media unavailable after exact-cut analysis")?;
                     if !crate::native_original::same_identity(&initial,&final_meta){return Err("Original video changed during exact-cut analysis; review again".into())}
                 }

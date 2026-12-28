@@ -41,9 +41,10 @@ install -m 644 scripts/action-assets.json scripts/action-requirements.txt "$stag
 install -m 755 scripts/setup-local-clip.py "$stage/$name/scripts/setup-local-clip.py"
 install -m 644 scripts/clip-assets.json scripts/clip-requirements.txt "$stage/$name/scripts/"
 install -m 755 scripts/local-nanodet-analysis.py "$stage/$name/scripts/local-nanodet-analysis.py"
+install -m 755 scripts/local-yolox-analysis.py scripts/setup-local-yolox.py "$stage/$name/scripts/"
 install -m 644 scripts/nanodet-assets.json "$stage/$name/scripts/"
 mkdir -p "$stage/$name/licenses"
-install -m 644 licenses/NANODET_APACHE-2.0.txt "$stage/$name/licenses/"
+install -m 644 licenses/NANODET_APACHE-2.0.txt licenses/YOLOX_MODEL_NOTICE.md "$stage/$name/licenses/"
 
 if [[ -f scripts/local-clip-analysis.py ]]; then
   install -m 755 scripts/local-clip-analysis.py "$stage/$name/scripts/local-clip-analysis.py"

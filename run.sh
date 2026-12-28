@@ -57,6 +57,16 @@ if [[ -z "${EG_DETECTOR_PYTHON:-}${EG_DETECTOR_HELPER:-}${EG_DETECTOR_MODEL:-}" 
   export EG_DETECTOR_HELPER="$PWD/scripts/local-nanodet-analysis.py"
   export EG_DETECTOR_MODEL="$PWD/models/object_detection_nanodet_2022nov.onnx"
 fi
+# Explicit optional YOLOX installation only; never fetch on startup.
+# The verified shared CPU runtime must already be configured, and an
+# operator-supplied recovery setting is never replaced.
+if [[ "${EG_DISABLE_YOLOX:-0}" != 1 && -z "${EG_YOLOX_HELPER:-}${EG_YOLOX_MODEL:-}" &&
+      -n "${EG_DETECTOR_PYTHON:-}" && -f scripts/local-yolox-analysis.py &&
+      -f scripts/setup-local-yolox.py && -f models/object_detection_yolox_2022nov.onnx ]] &&
+   command -v python3 >/dev/null && python3 -I scripts/setup-local-yolox.py --check-ready >/dev/null 2>&1; then
+  export EG_YOLOX_HELPER="$PWD/scripts/local-yolox-analysis.py"
+  export EG_YOLOX_MODEL="$PWD/models/object_detection_yolox_2022nov.onnx"
+fi
 export EG_DATA="${EG_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/edit-genjutsu}"
 url="http://127.0.0.1:${EG_PORT:-7878}"
 "$binary" &

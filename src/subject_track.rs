@@ -506,6 +506,42 @@ pub fn crop_path(o:&Observations,target:f64,source_in:f64,duration:f64,fps:u32)-
     Some(points)
 }
 #[cfg(test)]mod tests{
+ #[test]
+ #[ignore="requires separately generated local licensed-source detector observations"]
+ fn compare_actual_sports_detector_tracks(){
+    let files=std::env::var("EG_SPORT_OBSERVATIONS").expect("comma-separated local observed JSON paths");
+    for raw in files.split(','){
+      let mut o:Observations=serde_json::from_slice(&std::fs::read(raw).unwrap()).unwrap();
+      assert!(["opencv-nanodet-2022nov-fp32-v1","opencv-yolox-s-2022nov-int8-v1","opencv-yolox-s-2022nov-fp32-v1"].contains(&o.model.as_str()));
+      o.primary=Some(crate::detection::SubjectClass::Person);
+      for (lo,hi) in [(0.,6.3),(6.3,15.)]{
+        let frames=o.frames.iter().filter(|f|f.time>=lo&&f.time<hi).cloned().collect::<Vec<_>>();
+        let local=Observations{model:o.model.clone(),sample_count:frames.len()as u32,display_width:o.display_width,display_height:o.display_height,frames,primary:o.primary};
+        let mut tr=associate_tracks(&local,9./16.,true);tr.sort_by_key(|t|std::cmp::Reverse(t.samples.len()));
+        println!("{} {:.1}-{:.1}s samples={} longest tracks {:?}",o.model,lo,hi,local.frames.len(),tr.iter().take(5).map(|t|(t.samples.len(),t.samples.first().map(|x|(x.time,x.rect.center())),t.samples.last().map(|x|(x.time,x.rect.center())),t.samples.iter().map(|s|s.confidence).sum::<f64>()/t.samples.len().max(1)as f64)).collect::<Vec<_>>());
+        for target in [9./16.,0.8,1.0]{
+          let v=verify_shot(&o,target,lo,hi-lo,30,true);
+          println!("verification target {target} {:?}",v.as_ref().map(|v|(v.visible,v.tracked,v.total,v.minimum,v.median_height)));
+        }
+        let mut found=vec![];
+        for frames in [45,54,60,66,75,90,105,120,135]{
+          for start in ((lo*30.).ceil()as u32..=(hi*30.).floor()as u32-frames).step_by(6){
+            if let Some(v)=verify_shot(&o,9./16.,start as f64/30.,frames as f64/30.,30,true).filter(|v|crate::scoped_fit::complete_track(v,false)&&v.median_height>=0.16){let x=v.samples.iter().map(|s|s.rect.center().0).fold((1.,0.),|(a,b),x|(f64::min(a,x),f64::max(b,x)));let y=v.samples.iter().map(|s|s.rect.center().1).fold((1.,0.),|(a,b),y|(f64::min(a,y),f64::max(b,y)));found.push((start,frames,v.median_height,v.mean_score,(x.1-x.0).hypot(y.1-y.0)));}
+          }
+        }
+        found.sort_by(|a,b|b.1.cmp(&a.1).then(b.2.total_cmp(&a.2)));println!("candidate shorter strict crops {:?}",found.iter().take(8).collect::<Vec<_>>());
+        let mut panels=vec![];
+        for frames in [45,54,60,66,75,90]{
+          if (hi-lo)*30.<frames as f64{continue}
+          for start in ((lo*30.).ceil()as u32..=(hi*30.).floor()as u32-frames).step_by(6){
+            if let Some(v)=verify_shot(&o,0.8,start as f64/30.,frames as f64/30.,30,true).filter(|v|crate::scoped_fit::complete_track(v,false)&&v.minimum>=0.95&&v.median_height>=0.20){panels.push((start,frames,v.median_height,v.mean_score));}
+          }
+        }
+        panels.sort_by(|a,b|b.1.cmp(&a.1).then(b.2.total_cmp(&a.2)));println!("candidate shorter 4:5 geometry {:?}",panels.iter().take(12).collect::<Vec<_>>());
+      }
+    }
+ }
+
  use super::*;use crate::detection::{FrameObservation,ObservationBox};
  fn obs()->Observations{
   Observations{model:"test".into(),sample_count:4,display_width:1920,display_height:1080,primary:Some(crate::detection::SubjectClass::Person),frames:(0..4).map(|i|FrameObservation{time:i as f64*0.5,boxes:vec![ObservationBox{class_id:0,label:"person".into(),score:0.75,x1:0.64+i as f64*0.025,y1:0.25,x2:0.74+i as f64*0.025,y2:0.65}]}).collect()}

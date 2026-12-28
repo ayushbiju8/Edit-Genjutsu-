@@ -8,6 +8,8 @@ const MODEL:&str="opencv-nanodet-2022nov-fp32-v1";
 const MAX_OUTPUT:usize=256*1024;
 const MAX_SAMPLES:u32=120;
 const MODEL_BYTES:u64=3_800_954;
+const YOLOX_MODEL:&str="opencv-yolox-s-2022nov-fp32-v1";
+const YOLOX_BYTES:u64=35_858_002;
 const CANCELLED:&str="Footage analysis cancelled";
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -67,10 +69,13 @@ impl Observations{
         Self::decode_classes(bytes,duration,&[class])
     }
     fn decode_classes(bytes:&[u8],duration:f64,classes:&[SubjectClass])->Result<Self,()>{
+        Self::decode_model(bytes,duration,classes,MODEL)
+    }
+    fn decode_model(bytes:&[u8],duration:f64,classes:&[SubjectClass],model:&str)->Result<Self,()>{
         if classes.len()!=1&&classes!=[SubjectClass::Person,SubjectClass::Surfboard]&&classes!=[SubjectClass::Person,SubjectClass::Bicycle]{return Err(())}
         if bytes.len()>MAX_OUTPUT||!duration.is_finite()||duration<=0.||duration>300.{return Err(())}
         let mut o:Self=serde_json::from_slice(bytes).map_err(|_|())?;o.primary=Some(classes[0]);
-        if o.model!=MODEL||o.sample_count==0||o.sample_count>MAX_SAMPLES||o.frames.len()!=o.sample_count as usize||
+        if o.model!=model||o.sample_count==0||o.sample_count>MAX_SAMPLES||o.frames.len()!=o.sample_count as usize||
           !(1..=32768).contains(&o.display_width)||!(1..=32768).contains(&o.display_height){return Err(())}
         let mut previous=-1.;
         for f in &o.frames{
@@ -85,6 +90,7 @@ impl Observations{
         Ok(o)
     }
     pub fn aspect(&self)->f64{self.display_width as f64/self.display_height as f64}
+    pub fn backend_label(&self)->&'static str{if self.model==YOLOX_MODEL{"YOLOX-s FP32 optional recovery"}else{"NanoDet"}}
 }
 fn regular(path:&Path,limit:u64,suffix:Option<&str>)->Result<PathBuf,()>{
     if !path.is_absolute()||suffix.is_some_and(|x|path.extension().and_then(|e|e.to_str())!=Some(x)){return Err(())}
@@ -96,24 +102,31 @@ async fn cancelled(cancel:&AtomicBool){while !cancel.load(Ordering::Relaxed){sle
 /// No user text or keys delivered to the helper. Only explicit trusted
 /// configuration, the selected original source, and a fixed class label.
 pub async fn infer(path:&Path,duration:f64,class:SubjectClass,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
-    infer_impl(path,duration,class,None,None,cancel).await
+    infer_impl(path,duration,class,None,None,false,cancel).await
 }
 pub async fn infer_with_companion(path:&Path,duration:f64,class:SubjectClass,companion:Option<SubjectClass>,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
-    infer_impl(path,duration,class,companion,None,cancel).await
+    infer_impl(path,duration,class,companion,None,false,cancel).await
 }
 pub async fn infer_ranges(path:&Path,duration:f64,class:SubjectClass,ranges:&[(f64,f64)],cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
     infer_ranges_with_companion(path,duration,class,None,ranges,cancel).await
 }
 pub async fn infer_ranges_with_companion(path:&Path,duration:f64,class:SubjectClass,companion:Option<SubjectClass>,ranges:&[(f64,f64)],cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
     if ranges.is_empty()||ranges.len()>24||ranges.iter().any(|&(a,b)|!a.is_finite()||!b.is_finite()||a<0.||b<=a||b>duration+1e-6)||ranges.windows(2).any(|p|p[0].1>p[1].0+1e-6)||ranges.iter().map(|p|p.1-p.0).sum::<f64>()>60.00001{return Ok(Err("invalid detector source intervals"))}
-    infer_impl(path,duration,class,companion,Some(ranges),cancel).await
+    infer_impl(path,duration,class,companion,Some(ranges),false,cancel).await
 }
-async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,companion:Option<SubjectClass>,ranges:Option<&[(f64,f64)]>,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
+/// Optional trusted model; never automatically downloads or replaces the
+/// existing NanoDet route. Only short exact person recovery intervals.
+pub async fn infer_yolox_ranges(path:&Path,duration:f64,ranges:&[(f64,f64)],cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
+    if !duration.is_finite()||duration<=0.||duration>30.||ranges.is_empty()||ranges.len()>6||ranges.iter().any(|&(a,b)|!a.is_finite()||!b.is_finite()||a<0.||b<=a||b>duration+1e-6)||ranges.windows(2).any(|p|p[0].1>p[1].0+1e-6)||ranges.iter().map(|p|p.1-p.0).sum::<f64>()>30.00001{return Ok(Err("invalid optional recovery intervals"))}
+    infer_impl(path,duration,SubjectClass::Person,None,Some(ranges),true,cancel).await
+}
+async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,companion:Option<SubjectClass>,ranges:Option<&[(f64,f64)]>,yolox:bool,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
     if cancel.load(Ordering::Relaxed){return Err(CANCELLED.into())}
-    let config=(std::env::var_os("EG_DETECTOR_PYTHON"),std::env::var_os("EG_DETECTOR_HELPER"),std::env::var_os("EG_DETECTOR_MODEL"));
+    let (helper_var,model_var,model_bytes,expected_model)=if yolox{("EG_YOLOX_HELPER","EG_YOLOX_MODEL",YOLOX_BYTES,YOLOX_MODEL)}else{("EG_DETECTOR_HELPER","EG_DETECTOR_MODEL",MODEL_BYTES,MODEL)};
+    let config=(std::env::var_os("EG_DETECTOR_PYTHON"),std::env::var_os(helper_var),std::env::var_os(model_var));
     let (Some(py),Some(helper),Some(model))=config else{return Ok(Err("local detector not configured"))};
     let (py,helper,model)=(PathBuf::from(py),PathBuf::from(helper),PathBuf::from(model));
-    if py.canonicalize().ok().filter(|p|regular(p,128_000_000,None).is_ok()).is_none()||regular(&helper,1_000_000,Some("py")).is_err()||regular(&model,MODEL_BYTES,Some("onnx")).is_err(){return Ok(Err("invalid local detector configuration"))}
+    if py.canonicalize().ok().filter(|p|regular(p,128_000_000,None).is_ok()).is_none()||regular(&helper,1_000_000,Some("py")).is_err()||regular(&model,model_bytes,Some("onnx")).is_err()||!std::fs::symlink_metadata(&model).is_ok_and(|m|m.len()==model_bytes){return Ok(Err("invalid local detector configuration"))}
     let path=match regular(path,200*1024*1024,None){Ok(p)=>p,Err(_)=>return Ok(Err("invalid original source"))};
     // Bounded coarse source scan; exact actual source sample times go back
     // through JSON. More detailed shot-local tracking can refine separately.
@@ -135,7 +148,7 @@ async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,companion:Option<
         let mut bytes=Vec::new();out.take((MAX_OUTPUT+1)as u64).read_to_end(&mut bytes).await.map_err(|_|"detector output unreadable")?;
         if bytes.len()>MAX_OUTPUT{return Err("detector output exceeded limit")}
         if !child.wait().await.map_err(|_|"detector process incomplete")?.success(){return Err("detector helper did not finish")}
-        let obs=Observations::decode_classes(&bytes,duration,&allowed).map_err(|_|"invalid detector observations")?;
+        let obs=Observations::decode_model(&bytes,duration,&allowed,expected_model).map_err(|_|"invalid detector observations")?;
         if ranges.is_some_and(|ranges|obs.frames.iter().any(|f|!ranges.iter().any(|&(a,b)|f.time>=a-1e-6&&f.time<b+1e-6))){return Err("detected frame outside selected range")}
         Ok(obs)
     };
@@ -163,6 +176,28 @@ async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,companion:Option<
    assert!(Observations::decode_classes(bike.as_bytes(),5.,&[SubjectClass::Bicycle,SubjectClass::Person]).is_err());
    assert_eq!(class_for_brief("cycling bicycle review"),Some(SubjectClass::Bicycle));
    assert_eq!(companion_for_brief("cycling bicycle review"),None);
+ }
+ #[test]fn optional_model_identity_is_not_interchangeable(){
+  let j=br#"{"model":"opencv-yolox-s-2022nov-fp32-v1","sample_count":1,"display_width":1920,"display_height":1080,"frames":[{"time":0,"boxes":[{"class_id":0,"label":"person","score":0.9,"x1":0.4,"y1":0.3,"x2":0.6,"y2":0.9}]}]}"#;
+  assert!(Observations::decode(j,5.,SubjectClass::Person).is_err());
+  let o=Observations::decode_model(j,5.,&[SubjectClass::Person],YOLOX_MODEL).unwrap();
+  assert_eq!(o.backend_label(),"YOLOX-s FP32 optional recovery");
+  let q=std::str::from_utf8(j).unwrap().replace("fp32-v1","int8-v1");
+  assert!(Observations::decode_model(q.as_bytes(),5.,&[SubjectClass::Person],YOLOX_MODEL).is_err());
+  assert!(Observations::decode_model(j,5.,&[SubjectClass::Car],YOLOX_MODEL).is_err());
+ }
+ #[tokio::test]
+ #[ignore="requires separately verified optional local YOLOX model, runtime and silent licensed footage"]
+ async fn verified_optional_yolox_recovers_actual_sports_first_core(){
+  let raw=PathBuf::from(std::env::var_os("EG_END_CARD_SOURCE").expect("authorized source"));
+  let cancel=AtomicBool::new(false);
+  let obs=infer_yolox_ranges(&raw,19.252,&[(0.,6.3),(6.3,15.)],&cancel).await.unwrap().unwrap();
+  assert_eq!(obs.backend_label(),"YOLOX-s FP32 optional recovery");
+  let v=crate::subject_track::verify_shot(&obs,9./16.,0.,6.3,30,true).unwrap();
+  assert!(crate::scoped_fit::complete_track(&v,false));
+  assert!(v.median_height>=0.35);
+  assert!(crate::subject_track::verify_shot(&obs,9./16.,6.3,8.7,30,true).is_none());
+  println!("Verified optional recovery {}/{} first-core samples; min aperture {:.3}; second core remains unverified",v.visible,v.total,v.minimum);
  }
  #[test]fn strict_observations(){
   let j=br#"{"model":"opencv-nanodet-2022nov-fp32-v1","sample_count":1,"display_width":1920,"display_height":1012,"frames":[{"time":0,"boxes":[{"class_id":0,"label":"person","score":0.6,"x1":0.4,"y1":0.3,"x2":0.6,"y2":0.9}]}]}"#;
