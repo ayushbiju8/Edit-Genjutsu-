@@ -165,22 +165,51 @@ fn ocr_pgm_valid(data:&[u8],w:u32,h:u32)->bool{
 ");
     data.starts_with(header.as_bytes())&&data.len()==header.len()+w as usize*h as usize
 }
-async fn ocr_probe_frame(path:&Path,source_aspect:f64,requested:f64,lo:f64,hi:f64,white_overlay:bool,cancel:&AtomicBool)->Result<(f64,u32,u32,Vec<u8>),String>{
+/// Deterministic equivalent of the existing grayscale FFmpeg LUT. The
+/// verified original PGM header is kept verbatim; only its raster changes.
+fn ocr_white_overlay(image:&[u8],w:u32,h:u32)->Option<Vec<u8>>{
+    if !ocr_pgm_valid(image,w,h){return None}
+    let offset=image.len()-w as usize*h as usize;
+    let mut result=image.to_vec();
+    for pixel in &mut result[offset..]{*pixel=if *pixel>=220{0}else{255};}
+    Some(result)
+}
+fn ocr_child_code(error:&str,decode:bool)->&'static str{
+    match (decode,error){
+        (true,"Optional OCR timeout")=>"decode_timeout",
+        (false,"Optional OCR timeout")=>"recognizer_timeout",
+        (true,"OCR output limit"|"OCR diagnostics limit")=>"decode_output_limit",
+        (false,"OCR output limit"|"OCR diagnostics limit")=>"recognizer_output_limit",
+        (true,_)=>"decode_child_failed",
+        (false,_)=>"recognizer_child_failed",
+    }
+}
+fn ocr_diagnostic(started:std::time::Instant,code:&'static str,phase:&'static str,decoded:usize,recognized:usize){
+    if std::env::var("EG_OCR_DIAGNOSTICS").as_deref()==Ok("1"){
+        // Fixed reason/phase labels, counts and monotonic elapsed only.
+        // Never print paths, timestamps, raster data or recognized text.
+        eprintln!("Optional local OCR: code={code} phase={phase} decoded={decoded} recognized={recognized} elapsed_ms={}",started.elapsed().as_millis());
+    }
+}
+async fn ocr_decode_frame(path:&Path,source_aspect:f64,requested:f64,lo:f64,hi:f64,cancel:&AtomicBool)->Result<(f64,u32,u32,Vec<u8>),&'static str>{
     // Square-pixel, display-oriented coordinates, using the same original.
     // Bound the resampled display-oriented long edge.
-    if !source_aspect.is_finite()||!(0.2..=5.).contains(&source_aspect)||!requested.is_finite()||requested<lo||requested>=hi{return Err("Unsupported OCR sample geometry".into())}
+    if !source_aspect.is_finite()||!(0.2..=5.).contains(&source_aspect)||!requested.is_finite()||requested<lo||requested>=hi{return Err("decode_geometry")}
     let (w,h)=if source_aspect>=1.{(960,(960./source_aspect).round()as u32)}else{((960.*source_aspect).round()as u32,960)};
     let mut cmd=Command::new("ffmpeg");
     cmd.args(["-hide_banner","-loglevel","info","-nostdin","-threads","2","-protocol_whitelist","file,pipe","-format_whitelist",FORMATS,"-ss",&format!("{requested:.6}"),"-copyts","-i"]).arg(path);
-    let filter=format!("scale={w}:{h}:flags=area,setsar=1,format=gray{},showinfo",if white_overlay{",lut=y='if(gte(val,220),0,255)'"}else{""});
+    let filter=format!("scale={w}:{h}:flags=area,setsar=1,format=gray,showinfo");
     cmd.args(["-map","0:V:0","-an","-sn","-dn","-filter_threads","1","-vf",&filter,"-frames:v","1","-threads:v","1","-f","image2pipe","-vcodec","pgm","pipe:1"]);
-    let (image,err)=bounded_ocr_child(&mut cmd,None,2*1024*1024,48*1024,Duration::from_secs(3),cancel).await?;
-    let time=ocr_observed_pts(&err,requested,lo,hi,w,h).ok_or("Unverified source OCR sample timestamp")?;
-    if !ocr_pgm_valid(&image,w,h){return Err("Invalid bounded OCR frame".into())}
+    let (image,err)=bounded_ocr_child(&mut cmd,None,2*1024*1024,48*1024,Duration::from_secs(3),cancel).await.map_err(|e|ocr_child_code(&e,true))?;
+    let time=ocr_observed_pts(&err,requested,lo,hi,w,h).ok_or("decode_pts_unverified")?;
+    if !ocr_pgm_valid(&image,w,h){return Err("decode_pgm_unverified")}
+    Ok((time,w,h,image))
+}
+async fn ocr_recognize_frame(image:Vec<u8>,cancel:&AtomicBool)->Result<Vec<u8>,&'static str>{
     let mut ocr=Command::new("/usr/bin/tesseract");
     ocr.args(["stdin","stdout","-l","eng","--psm","11","tsv"]);
-    let (tsv,_)=bounded_ocr_child(&mut ocr,Some(image),64*1024,16*1024,Duration::from_secs(2),cancel).await?;
-    Ok((time,w,h,tsv))
+    let (tsv,_)=bounded_ocr_child(&mut ocr,Some(image),64*1024,16*1024,Duration::from_secs(2),cancel).await.map_err(|e|ocr_child_code(&e,false))?;
+    Ok(tsv)
 }
 // Return a positive veto only from actual, time-correlated OCR boxes.
 // A missing executable, unreadable script, malformed output or timeout is
@@ -190,28 +219,62 @@ async fn scoped_text_veto(path:&Path,info:&Value,source_aspect:f64,target:f64,lo
 }
 async fn scoped_text_veto_with_aperture(path:&Path,info:&Value,source_aspect:f64,lo:f64,d:f64,mut aperture:impl FnMut(f64)->Option<crate::detection::Box2>,cancel:&AtomicBool)->Result<Option<bool>,String>{
     stopped(cancel)?;
-    if !Path::new("/usr/bin/tesseract").is_file(){return Ok(None)}
+    let started=std::time::Instant::now();
+    if !Path::new("/usr/bin/tesseract").is_file(){ocr_diagnostic(started,"recognizer_missing","preflight",0,0);return Ok(None)}
     let near_zero=|x:&Value|x.as_str().and_then(|v|v.parse::<f64>().ok()).is_some_and(|v|v.is_finite()&&v.abs()<=0.001);
-    if !near_zero(&info["format"]["start_time"])||!info["streams"].as_array().is_some_and(|s|s.len()==1&&near_zero(&s[0]["start_time"]))||d<0.5||d>7.||!lo.is_finite()||lo<0.{return Ok(None)}
+    if !near_zero(&info["format"]["start_time"])||!info["streams"].as_array().is_some_and(|s|s.len()==1&&near_zero(&s[0]["start_time"]))||d<0.5||d>7.||!lo.is_finite()||lo<0.{
+        ocr_diagnostic(started,"scope_unverified","preflight",0,0);return Ok(None)
+    }
+    let mut decoded=0usize;let mut recognized=0usize;let mut phase="decode_gray";
     let job=async{
-        let mut samples=Vec::new();
-        // Fixed temporal strata and at most two fixed local luminance
-        // representations. Never use arbitrary recognized text as a prompt.
-        for white in [false,true]{
-            for f in [0.10,0.30,0.50,0.70,0.90]{
-                let (t,w,h,tsv)=ocr_probe_frame(path,source_aspect,lo+d*f,lo,lo+d,white,cancel).await?;
-                let frame=crate::scoped_ocr::parse_tsv(&tsv,w,h,t).ok_or("Invalid optional OCR result")?;
-                samples.push(frame);
-            }
-            let observed=crate::scoped_ocr::corroborated_boxes(&samples);
-            let veto=crate::scoped_ocr::would_cut_text(&observed,&mut aperture).ok_or("OCR aperture unverified")?;
-            if veto{return Ok::<bool,String>(true)}
+        let mut samples=Vec::with_capacity(10);
+        // Keep exactly five already verified grayscale images; the second
+        // fixed luminance representation reuses each actual PTS, not a
+        // duplicate seek. Long edge 960 bounds the cache to <4.7 MiB.
+        let mut original_frames=Vec::with_capacity(5);
+        for f in [0.10,0.30,0.50,0.70,0.90]{
+            phase="decode_gray";
+            let (t,w,h,image)=ocr_decode_frame(path,source_aspect,lo+d*f,lo,lo+d,cancel).await?;
+            decoded+=1;
+            phase="recognize_gray";
+            let tsv=ocr_recognize_frame(image.clone(),cancel).await?;
+            let frame=crate::scoped_ocr::parse_tsv(&tsv,w,h,t).ok_or("tsv_unverified")?;
+            recognized+=1;
+            samples.push(frame);
+            original_frames.push((t,w,h,image));
         }
-        Ok(false)
+        phase="corroborate_gray";
+        let observed=crate::scoped_ocr::corroborated_boxes(&samples);
+        if crate::scoped_ocr::would_cut_text(&observed,&mut aperture).ok_or("aperture_unverified")?{
+            return Ok::<bool,&'static str>(true)
+        }
+        // Preserve the original combined corroboration across both
+        // luminance passes. Consume the cache as the second pass progresses; no second source
+        // frame seek, no additional decoded image retained.
+        for (t,w,h,image) in original_frames{
+            phase="white_overlay";
+            let white=ocr_white_overlay(&image,w,h).ok_or("overlay_pgm_unverified")?;
+            drop(image);
+            phase="recognize_white";
+            let tsv=ocr_recognize_frame(white,cancel).await?;
+            let frame=crate::scoped_ocr::parse_tsv(&tsv,w,h,t).ok_or("tsv_unverified")?;
+            recognized+=1;
+            samples.push(frame);
+        }
+        phase="corroborate_white";
+        let observed=crate::scoped_ocr::corroborated_boxes(&samples);
+        crate::scoped_ocr::would_cut_text(&observed,&mut aperture).ok_or("aperture_unverified")
     };
-    let checked=timeout(Duration::from_secs(15),job).await;
+    // Five bounded decodes and at most ten bounded OCR calls; aggregate still
+    // fails closed. Allow measured native browser/worker scheduling overhead
+    // without weakening either per-child deadline or OCR evidence threshold.
+    let checked=timeout(Duration::from_secs(25),job).await;
     stopped(cancel)?;
-    match checked{Ok(Ok(v))=>Ok(Some(v)),_=>Ok(None)}
+    match checked{
+        Ok(Ok(v))=>{ocr_diagnostic(started,if v{"text_veto"}else{"verified_clear"},phase,decoded,recognized);Ok(Some(v))},
+        Ok(Err(code))=>{ocr_diagnostic(started,code,phase,decoded,recognized);Ok(None)},
+        Err(_)=>{ocr_diagnostic(started,"aggregate_timeout",phase,decoded,recognized);Ok(None)},
+    }
 }
 /// Narrow opt-in local macro/plant framing. Saliency alone never identifies
 /// a subject; each exact original interval must retain the observed mask and
@@ -721,26 +784,28 @@ pub async fn scoped_coherent_candidate(root:&Path,asset:&Asset,lengths:&[u32],fp
 /// or complete foreground crop claim. OCR uncertainty retains contain.
 pub async fn scoped_context_detail(root:&Path,asset:&Asset,identity:&CoherentSourceProofs,anchor:&crate::timelapse_window::TransformationProof,arc:&crate::timelapse_window::SourceArc,fps:u32,brief:&str,cancel:&AtomicBool)->Result<Option<crate::effects::ContextDetail>,String>{
     stopped(cancel)?;
-    if !narrow_saliency_brief(brief){return Ok(None)}
-    if anchor.segments.len()!=1{return Ok(None)}
+    let started=std::time::Instant::now();
+    let abstain=|code:&'static str|->Result<Option<crate::effects::ContextDetail>,String>{ocr_diagnostic(started,code,"detail_preflight",0,0);Ok(None)};
+    if !narrow_saliency_brief(brief){return abstain("detail_brief_ineligible")}
+    if anchor.segments.len()!=1{return abstain("detail_anchor_not_single")}
     let (start,frames)=anchor.segments[0];
-    let Some(offset)=start.checked_sub(arc.start)else{return Ok(None)};
-    if offset<fps*3||offset.checked_add(frames)!=Some(arc.frames){return Ok(None)}
-    let Some(p)=identity.details.iter().find(|p|p.source_in_frames==start&&p.frames==frames&&p.fps==fps&&(p.score-anchor.score).abs()<=1e-9)else{return Ok(None)};
+    let Some(offset)=start.checked_sub(arc.start)else{return abstain("detail_anchor_bounds")};
+    if offset<fps*3||offset.checked_add(frames)!=Some(arc.frames){return abstain("detail_anchor_bounds")}
+    let Some(p)=identity.details.iter().find(|p|p.source_in_frames==start&&p.frames==frames&&p.fps==fps&&(p.score-anchor.score).abs()<=1e-9)else{return abstain("detail_localized_proof_missing")};
     identity.verify_identity(root,asset)?;
     let path=source_path_for_mode(root,asset,true)?;
-    let info=match metadata(&path,cancel).await{Ok(v)=>v,Err(_)=>{stopped(cancel)?;identity.verify_identity(root,asset)?;return Ok(None)}};
+    let info=match metadata(&path,cancel).await{Ok(v)=>v,Err(_)=>{stopped(cancel)?;identity.verify_identity(root,asset)?;return abstain("detail_metadata_unavailable")}};
     let checked=async{
-        let Some(stream)=info["streams"].as_array().filter(|s|s.len()==1).and_then(|s|s.first()).filter(|v|v["codec_type"]=="video")else{return Ok::<_,String>(None)};
-        let Ok(aspect)=display_aspect(&info)else{return Ok(None)};
-        let (Some(w),Some(h))=(stream["width"].as_u64(),stream["height"].as_u64())else{return Ok(None)};
-        if w==0||h<480||(aspect/p.source_aspect-1.).abs()>0.01||(w as f64/h as f64/aspect-1.).abs()>0.01{return Ok(None)}
+        let Some(stream)=info["streams"].as_array().filter(|s|s.len()==1).and_then(|s|s.first()).filter(|v|v["codec_type"]=="video")else{return abstain("detail_stream_unverified")};
+        let Ok(aspect)=display_aspect(&info)else{return abstain("detail_aspect_unverified")};
+        let (Some(w),Some(h))=(stream["width"].as_u64(),stream["height"].as_u64())else{return abstain("detail_geometry_unverified")};
+        if w==0||h<480||(aspect/p.source_aspect-1.).abs()>0.01||(w as f64/h as f64/aspect-1.).abs()>0.01{return abstain("detail_geometry_unverified")}
         let half=0.5/aspect;
         let rect=crate::detection::Box2{l:p.focus_x-half,t:0.,r:p.focus_x+half,b:1.};
         let lo=start as f64/fps as f64;let d=frames as f64/fps as f64;
         if scoped_text_veto_with_aperture(&path,&info,aspect,lo,d,|_|Some(rect),cancel).await?!=Some(false){return Ok(None)}
         let effect=crate::effects::ContextDetail{anchor_offset_frames:offset,anchor_frames:frames,source_aspect:p.source_aspect,focus_x:p.focus_x};
-        if effect.validate().is_err(){return Ok(None)}
+        if effect.validate().is_err(){return abstain("detail_effect_unverified")}
         Ok(Some(effect))
     }.await;
     stopped(cancel)?;identity.verify_identity(root,asset)?;
@@ -2816,6 +2881,21 @@ mod tests {
 2 2
 255
 12345",2,2));
+    }
+    #[test]
+    fn verified_ocr_white_overlay_preserves_exact_pgm_header_and_threshold(){
+        let mut original=b"P5\n2 3\n255\n".to_vec();original.extend([0u8,219,220,221,254,255]);
+        let mut expected=b"P5\n2 3\n255\n".to_vec();expected.extend([255u8,255,0,0,0,0]);
+        assert_eq!(ocr_white_overlay(&original,2,3),Some(expected.clone()));
+        assert_eq!(&original[original.len()-6..],&[0,219,220,221,254,255]);
+        assert!(ocr_pgm_valid(&expected,2,3));
+        assert!(ocr_white_overlay(&original,3,2).is_none());
+        let mut truncated=original.clone();truncated.pop();assert!(ocr_white_overlay(&truncated,2,3).is_none());
+        let mut oversized=original.clone();oversized.push(0);assert!(ocr_white_overlay(&oversized,2,3).is_none());
+        let mut wrong_magic=original.clone();wrong_magic[1]=b'2';assert!(ocr_white_overlay(&wrong_magic,2,3).is_none());
+        assert_eq!(ocr_child_code("Optional OCR timeout",true),"decode_timeout");
+        assert_eq!(ocr_child_code("Optional OCR timeout",false),"recognizer_timeout");
+        assert_eq!(ocr_child_code("opaque diagnostic",false),"recognizer_child_failed");
     }
     #[tokio::test]
     #[ignore="requires local Tesseract English and verified silent CC BY source"]

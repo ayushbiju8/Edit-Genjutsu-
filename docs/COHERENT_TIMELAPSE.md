@@ -70,3 +70,11 @@ local OCR veto/uncertainty or unsupported evidence keeps the prior full
 context. This is a local detail view, not a claim that every subject is
 inside the square. The inspector can turn it off, and changing source time,
 fit, incompatible geometry, or splitting/trimming removes stale evidence.
+
+Local text checking reuses the five verified grayscale source samples for
+its second thresholded luminance representation. Both representations
+retain the same sample timestamps and combined corroboration; the bounded
+aggregate check allows additional scheduling time without bypassing any
+required evidence. If the check cannot complete, the full-context fallback
+remains unchanged. `EG_OCR_DIAGNOSTICS=1` optionally reports fixed reason
+codes, phase counts and elapsed time only, never recognized text or paths.
