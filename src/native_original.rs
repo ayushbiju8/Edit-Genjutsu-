@@ -137,15 +137,24 @@ impl NativeSource{
         let per=(self.info.width as usize*self.info.height as usize*3).saturating_add(256*1024);
         MAX_BATCH_FRAMES.min((MAX_BATCH_BYTES/per).max(1)).min(self.ticks.len().saturating_sub(index))
     }
-    async fn decode_batch(&self,index:usize,n:usize,budget:Duration,mut cancel:watch::Receiver<bool>)->Result<Vec<Bytes>,DecodeFailure>{
+    async fn decode_batch(&self,index:usize,n:usize,budget:Duration,cancel:watch::Receiver<bool>)->Result<Vec<Bytes>,DecodeFailure>{
+        self.decode_batch_from(index,n,index,budget,cancel).await
+    }
+    // The caller may rewind only to a bounded, previously verified cache
+    // start. The select filter and every required output PTS stay unchanged.
+    async fn decode_batch_from(&self,index:usize,n:usize,seek_index:usize,budget:Duration,mut cancel:watch::Receiver<bool>)->Result<Vec<Bytes>,DecodeFailure>{
+        let started=Instant::now();
         if *cancel.borrow(){return Err("Export cancelled".into())}
         if n==0||n>self.batch_count(index){return Err("Invalid original presentation index".into())}
+        if seek_index!=index&&(n!=1||earlier_verified_seek(&self.ticks,self.tb,seek_index,index)!=Some(seek_index)){
+            return Err("Invalid bounded original recovery seek".into())
+        }
         let expected=&self.ticks[index..index+n];
         let first=expected[0];let last=expected[n-1];
         // Accurate demux seek starts from a valid preceding keyframe.
         // Floor the exact PTS to ffmpeg microseconds without backing into
         // an unnecessary earlier GOP. Decoded timestamp proof stays strict.
-        let seek=seek_floor(first,self.tb).ok_or("Invalid original seek timestamp")?;
+        let seek=seek_floor(self.ticks[seek_index],self.tb).ok_or("Invalid original seek timestamp")?;
         let filter=format!("select='between(pts,{first},{last})',showinfo");
         let file=self.open_pinned()?;
         let mut cmd=Command::new("ffmpeg");
@@ -162,7 +171,7 @@ impl NativeSource{
         let result:Result<Vec<Bytes>,DecodeFailure>=tokio::select!{
             biased;
             _=cancel.wait_for(|x|*x)=>Err("Export cancelled".into()),
-            outcome=timeout(budget,async{
+            outcome=timeout(budget.saturating_sub(started.elapsed()),async{
                 let (image,log)=tokio::try_join!(bounded_read(stdout,MAX_BATCH_BYTES),bounded_read(stderr,256*1024)).map_err(|_|"Native frame decode exceeded bounded output")?;
                 if !child.wait().await.map_err(|_|"Native original decoder failed")?.success(){return Err("Native original decoder failed".into())}
                 verify_diagnostics(&log,expected,self.tb,&self.info)?;
@@ -178,8 +187,22 @@ impl NativeSource{
             }
         }
         self.check_identity()?;
+        if std::env::var("EG_NATIVE_DECODE_DIAGNOSTICS").as_deref()==Ok("1"){
+            let outcome=match &result{Ok(_)=>"verified",Err(DecodeFailure::Timeout)=>"timeout",Err(DecodeFailure::Rejected(_))=>"rejected"};
+            eprintln!("Native original batch: count={n} seek_back={} outcome={outcome} elapsed_ms={}",index-seek_index,started.elapsed().as_millis());
+        }
         result
     }
+}
+/// Only a previous actual validated cache start from this same source may
+/// serve as a recovery seek. Bound both presentation steps and time distance,
+/// including VFR. A nearby PTS cannot be invented from nominal FPS.
+fn earlier_verified_seek(ticks:&[i64],tb:(i64,i64),previous_first:usize,index:usize)->Option<usize>{
+    if previous_first>=index||index-previous_first>MAX_BATCH_FRAMES||tb.0<=0||tb.1<=0{return None}
+    let earlier=*ticks.get(previous_first)?;let wanted=*ticks.get(index)?;
+    let dt=wanted as i128-earlier as i128;
+    if earlier<0||dt<=0||dt*tb.0 as i128*2>tb.1 as i128{return None}
+    Some(previous_first)
 }
 // Long chronological Reference Edit clips can amortize seek/process startup.
 // A child emits at most 128 exact source frames, consumed one at a time;
@@ -338,21 +361,27 @@ fn split_pngs(data:Vec<u8>,count:usize,info:&NativeInfo)->Result<Vec<Bytes>,Stri
     Ok(out)
 }
 // A soft timeout on speculative batch prefetch may retry *only* the same
-// requested original PTS with fewer frames. Both attempts share one wall
-// budget; no retry of corruption, mismatch, identity or cancellation errors.
-async fn decode_with_recovery<F,Fut>(count:usize,cancel:watch::Receiver<bool>,mut decode:F)->Result<(Vec<Bytes>,Option<usize>),DecodeFailure>
-where F:FnMut(usize,Duration,watch::Receiver<bool>)->Fut,Fut:std::future::Future<Output=Result<Vec<Bytes>,DecodeFailure>>{
+// requested original PTS. When a previously verified nearby seek start is
+// available, seek from that earlier original PTS and decode just one exact
+// frame; otherwise retain the existing reduced-batch same-seek recovery.
+// Both attempts share one wall budget; no retry of corruption, mismatch,
+// identity, reaping or cancellation errors.
+async fn decode_with_recovery<F,Fut>(count:usize,prior:Option<usize>,cancel:watch::Receiver<bool>,mut decode:F)->Result<(Vec<Bytes>,Option<usize>),DecodeFailure>
+where F:FnMut(usize,Option<usize>,Duration,watch::Receiver<bool>)->Fut,Fut:std::future::Future<Output=Result<Vec<Bytes>,DecodeFailure>>{
     if count==0||*cancel.borrow(){return Err("Invalid or cancelled native decode".into())}
     let start=Instant::now();
     let initial=if count>1{BATCH_SOFT_BUDGET}else{DECODE_BUDGET};
-    match decode(count,initial,cancel.clone()).await{
+    match decode(count,None,initial,cancel.clone()).await{
         Ok(frames)=>Ok((frames,None)),
         Err(DecodeFailure::Timeout) if count>1&&!(*cancel.borrow())=>{
             let remaining=DECODE_BUDGET.saturating_sub(start.elapsed());
             if remaining.is_zero(){return Err(DecodeFailure::Timeout)}
             let reduced=(count/2).max(1);
-            let frames=decode(reduced,remaining,cancel.clone()).await?;
+            let recovery_count=if prior.is_some(){1}else{reduced};
+            let frames=decode(recovery_count,prior,remaining,cancel.clone()).await?;
             if *cancel.borrow(){return Err("Export cancelled".into())}
+            // The returned one-frame cache contains only the requested
+            // source index; later independent misses can use reduced batches.
             Ok((frames,Some(reduced)))
         }
         Err(e)=>Err(e),
@@ -439,10 +468,16 @@ impl Cache{
         if self.asset==id&&index>=self.first{if let Some(b)=self.frames.get(index-self.first){return Ok(b.clone())}}
         // Never retain a running stream when switching to batch decode.
         if let Some(mut old)=self.stream.take(){old.stop().await?;}
+        // Save at most one earlier exact decoded index, only from the same
+        // verified source cache. Do not retain any old pixel allocation.
+        let prior=if self.asset==id&&!self.frames.is_empty(){
+            earlier_verified_seek(&source.ticks,source.tb,self.first,index)
+        }else{None};
         // Drop old batch before allocating bounded new output.
         self.frames.clear();self.asset.clear();
         let count=source.batch_count(index).min(self.adaptive_limit.unwrap_or(MAX_BATCH_FRAMES));
-        let (frames,next_limit)=decode_with_recovery(count,cancel.clone(),|n,budget,rx|source.decode_batch(index,n,budget,rx)).await.map_err(DecodeFailure::message)?;
+        let (frames,next_limit)=decode_with_recovery(count,prior,cancel.clone(),|n,earlier,budget,rx|
+            source.decode_batch_from(index,n,earlier.unwrap_or(index),budget,rx)).await.map_err(DecodeFailure::message)?;
         if let Some(limit)=next_limit{
             // Only record counts, never source paths or media contents.
             eprintln!("Native original decoder recovered: batch {count} -> {limit}");
@@ -584,25 +619,46 @@ mod tests{
         assert_eq!(seek_floor(0,(1,1000)).as_deref(),Some("0.000000"));
         assert!(seek_floor(-1,(1,1000)).is_none());
     }
+    #[test]
+    fn native_earlier_recovery_seek_is_bounded_actual_presentation(){
+        let ticks=[0,40,80,120,160,200,240,280,320,600,1000];
+        assert_eq!(earlier_verified_seek(&ticks,(1,1000),0,8),Some(0));
+        assert_eq!(earlier_verified_seek(&ticks,(1,1000),8,9),Some(8));
+        for (prior,index) in [(0,9),(8,8),(9,8),(8,10),(10,11)]{
+            assert!(earlier_verified_seek(&ticks,(1,1000),prior,index).is_none());
+        }
+        assert_eq!(earlier_verified_seek(&ticks,(1,1000),9,10),Some(9));
+        assert_eq!(earlier_verified_seek(&[0,500],(1,1000),0,1),Some(0));
+        assert!(earlier_verified_seek(&[0,501],(1,1000),0,1).is_none());
+        assert!(earlier_verified_seek(&[0,0],(1,1000),0,1).is_none());
+        assert!(earlier_verified_seek(&[-1,0],(1,1000),0,1).is_none());
+    }
     #[tokio::test]
     async fn native_batch_recovery_retries_only_a_soft_timeout_with_smaller_count(){
         let (_tx,rx)=watch::channel(false);
         let mut calls=Vec::new();
-        let (result,limit)=decode_with_recovery(7,rx,|n,budget,_|{
-            calls.push((n,budget));
+        let (result,limit)=decode_with_recovery(7,Some(1171),rx,|n,prior,budget,_|{
+            calls.push((n,prior,budget));
             std::future::ready(if n==7{Err(DecodeFailure::Timeout)}else{Ok(vec![Bytes::from_static(b"same-verified-frame")])})
         }).await.unwrap();
-        assert_eq!(calls.len(),2);assert_eq!(calls[0],(7,BATCH_SOFT_BUDGET));
-        assert_eq!(calls[1].0,3);assert!(calls[1].1<=DECODE_BUDGET);
-        assert_eq!(limit,Some(3));assert_eq!(result[0],Bytes::from_static(b"same-verified-frame"));
+        assert_eq!(calls.len(),2);assert_eq!(calls[0],(7,None,BATCH_SOFT_BUDGET));
+        assert_eq!(calls[1].0,1);assert_eq!(calls[1].1,Some(1171));assert!(calls[1].2<=DECODE_BUDGET);
+        assert_eq!(limit,Some(3));assert_eq!(result.len(),1);assert_eq!(result[0],Bytes::from_static(b"same-verified-frame"));
+        let (_tx,rx)=watch::channel(false);let mut calls=Vec::new();
+        let (_,limit)=decode_with_recovery(7,None,rx,|n,prior,_,_|{
+            calls.push((n,prior));std::future::ready(if n==7{Err(DecodeFailure::Timeout)}else{Ok(vec![Bytes::from_static(b"verified");n])})
+        }).await.unwrap();assert_eq!(calls,vec![(7,None),(3,None)]);assert_eq!(limit,Some(3));
         let (_tx,rx)=watch::channel(false);let mut calls=0;
-        let failure=decode_with_recovery(7,rx,|_,_,_|{calls+=1;std::future::ready(Err(DecodeFailure::Rejected(String::from("PTS mismatch"))))}).await;
+        let failure=decode_with_recovery(7,Some(1171),rx,|_,_,_,_|{calls+=1;std::future::ready(Err(DecodeFailure::Rejected(String::from("PTS mismatch"))))}).await;
         assert_eq!(calls,1);assert!(matches!(failure,Err(DecodeFailure::Rejected(_))));
         let (_tx,rx)=watch::channel(false);let mut calls=0;
-        let failure=decode_with_recovery(1,rx,|_,_,_|{calls+=1;std::future::ready(Err(DecodeFailure::Timeout))}).await;
+        let failure=decode_with_recovery(1,Some(1171),rx,|_,_,_,_|{calls+=1;std::future::ready(Err(DecodeFailure::Timeout))}).await;
         assert_eq!(calls,1);assert!(matches!(failure,Err(DecodeFailure::Timeout)));
+        let (_tx,rx)=watch::channel(false);let mut calls=0;
+        let failure=decode_with_recovery(7,Some(1171),rx,|_,_,_,_|{calls+=1;std::future::ready(Err(DecodeFailure::Timeout))}).await;
+        assert_eq!(calls,2);assert!(matches!(failure,Err(DecodeFailure::Timeout)));
         let (tx,rx)=watch::channel(false);let mut calls=0;
-        let failure=decode_with_recovery(7,rx,|_,_,_|{calls+=1;tx.send_replace(true);std::future::ready(Err(DecodeFailure::Timeout))}).await;
+        let failure=decode_with_recovery(7,Some(1171),rx,|_,_,_,_|{calls+=1;tx.send_replace(true);std::future::ready(Err(DecodeFailure::Timeout))}).await;
         assert_eq!(calls,1);assert!(failure.is_err());
     }
     #[tokio::test]

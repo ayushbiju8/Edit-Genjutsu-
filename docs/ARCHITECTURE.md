@@ -408,6 +408,18 @@ Preview proxy assets are never consulted. Output audio and timeline
 timing are unchanged. Native and browser RGB conversion may differ; this
 pilot deliberately avoids switching an eligible asset's decoder mid-export.
 
+If a speculative multi-frame native batch times out, a single bounded
+recovery attempt may seek from a nearby previously verified original cache
+start (at most eight presentation indices and half a second earlier) and
+decode only the exact requested frame. If that prior verified position is
+unavailable, the original reduced-batch same-seek recovery remains. Both
+attempts share the existing decoder budget and recheck exact PTS, image
+geometry and source identity; cancellation, rejection, corruption or PTS
+mismatch does not retry. No proxy/browser decoder, frame substitution or
+synthesized timestamp is introduced. `EG_NATIVE_DECODE_DIAGNOSTICS=1`
+optionally records bounded relative seek steps, counts, outcome and elapsed
+time without file paths or media contents.
+
 
 ## v0.36 — muted color evidence for dense abrupt cuts
 
