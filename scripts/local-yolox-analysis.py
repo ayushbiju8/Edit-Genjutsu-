@@ -86,10 +86,13 @@ class Detector:
         return [dict(class_id=0,label="person",score=round(score,6),x1=round(box[0],6),y1=round(box[1],6),x2=round(box[2],6),y2=round(box[3],6)) for _,score,box in base.nms(hits,.50)]
 
 def analyze(a):
-    if not math.isfinite(a.duration) or not 0<a.duration<=30. or not 1<=a.max_samples<=96 or a.classes!="person" or not a.ranges:
+    limit=60. if a.portrait_recovery else 30.
+    if not math.isfinite(a.duration) or not 0<a.duration<=limit or not 1<=a.max_samples<=96 or a.classes!="person" or not a.ranges:
         raise ValueError("Optional recovery is bounded to short local person intervals")
     ranges=base.parse_ranges(a.ranges,a.duration)
-    if not ranges or len(ranges)>6 or sum(b-a for a,b in ranges)>30.00001:raise ValueError("Invalid recovery ranges")
+    if a.portrait_recovery:
+        if not ranges or len(ranges)>3 or sum(b-a for a,b in ranges)>18.000001 or any(not 0.8<=b-a<=7.000001 for a,b in ranges):raise ValueError("Invalid portrait recovery ranges")
+    elif not ranges or len(ranges)>6 or sum(b-a for a,b in ranges)>30.00001:raise ValueError("Invalid recovery ranges")
     original,before=base.file_info(a.video,base.MAX_SOURCE,{".mp4",".mov",".mkv",".webm"})
     model=verified_model(a.model)
     deadline=time.monotonic()+100.
@@ -106,6 +109,7 @@ def main():
     p.add_argument("--duration",required=True,type=float);p.add_argument("--max-samples",type=int,default=96)
     p.add_argument("--classes",default="person");p.add_argument("--ranges",required=True)
     p.add_argument("--tiled",action="store_true",help="Compatibility flag; YOLOX recovery uses full display frames only")
+    p.add_argument("--portrait-recovery",action="store_true",help="At most three exact original interior portrait cores")
     try:result=analyze(p.parse_args())
     except ImportError:
         print("Optional local YOLOX runtime unavailable",file=sys.stderr);return 1

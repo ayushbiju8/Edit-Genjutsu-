@@ -291,12 +291,135 @@ const OCR_PAGE_COUNT:usize=5;
 const OCR_PAGE_TSV_CAP:usize=64*1024;
 const OCR_PAGE_TSV_ROWS:usize=512;
 const OCR_TSV_HEADER:&str="level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext";
+// Narrow optional YOLOX same-core OCR transport helper.
+// Insert into footage.rs beside ocr_white_overlay/multipage helpers.
+// Existing caller must choose padded white representation before OCR,
+// only on the positive verified batch route; no retry after uncertainty.
+const OCR_WHITE_BORDER:u32=16;
+const OCR_PADDED_MAX_EDGE:u32=960+2*OCR_WHITE_BORDER;
+
+fn ocr_pad_white_pgm(image:&[u8],w:u32,h:u32)->Option<Vec<u8>>{
+    if !(2..=960).contains(&w)||!(2..=960).contains(&h)||!ocr_pgm_valid(image,w,h){return None}
+    let n=(w as usize).checked_mul(h as usize)?;
+    let pixels=&image[image.len()-n..];
+    // Only the established thresholded representation is eligible, not an
+    // accidental grayscale input. No pixel of the verified raster changes.
+    if pixels.iter().any(|&x|x!=0&&x!=255){return None}
+    let pw=w.checked_add(2*OCR_WHITE_BORDER)?;
+    let ph=h.checked_add(2*OCR_WHITE_BORDER)?;
+    if pw>OCR_PADDED_MAX_EDGE||ph>OCR_PADDED_MAX_EDGE{return None}
+    let header=format!("P5\n{pw} {ph}\n255\n");
+    let new_n=(pw as usize).checked_mul(ph as usize)?;
+    let offset=header.len();
+    let mut out=header.into_bytes();
+    out.resize(offset.checked_add(new_n)?,255);
+    for (y,row) in pixels.chunks_exact(w as usize).enumerate(){
+        let at=offset+(y+OCR_WHITE_BORDER as usize)*pw as usize+OCR_WHITE_BORDER as usize;
+        out[at..at+w as usize].copy_from_slice(row);
+    }
+    ocr_pgm_valid(&out,pw,ph).then_some(out)
+}
+
+/// Translate one already split page of a padded-white batch back to the
+/// exact original source pixel coordinate system. Fail closed if ANY
+/// non-page bounding box crosses the synthetic white border. No clipping,
+/// invented coordinates or dropping a recognized word. OCR confidence,
+/// hierarchy IDs, word order and text remain untouched.
+fn ocr_unpad_white_tsv(data:&[u8],w:u32,h:u32)->Option<Vec<u8>>{
+    if !(2..=960).contains(&w)||!(2..=960).contains(&h)||data.len()>OCR_PAGE_TSV_CAP{return None}
+    let b=OCR_WHITE_BORDER;let pw=w.checked_add(2*b)?;let ph=h.checked_add(2*b)?;
+    let text=std::str::from_utf8(data).ok()?;let mut rows=text.lines();
+    if rows.next()?!=OCR_TSV_HEADER{return None}
+    let mut out=String::with_capacity(data.len());
+    out.push_str(OCR_TSV_HEADER);out.push('\n');
+    let mut count=0usize;
+    for row in rows{
+        count+=1;
+        if count>OCR_PAGE_TSV_ROWS||row.is_empty(){return None}
+        let c=row.splitn(12,'\t').collect::<Vec<_>>();
+        if c.len()!=12||c[1]!="1"{return None}
+        let level=c[0].parse::<u8>().ok()?;
+        if !(1..=5).contains(&level)||c[0]!=level.to_string(){return None}
+        let left=c[6].parse::<u32>().ok()?;let top=c[7].parse::<u32>().ok()?;
+        let bw=c[8].parse::<u32>().ok()?;let bh=c[9].parse::<u32>().ok()?;
+        let conf=c[10].parse::<f64>().ok()?;
+        if !conf.is_finite(){return None}
+        let (x,y,ww,hh)=if level==1{
+            if count!=1||c[2..8].iter().any(|v|*v!="0")||bw!=pw||bh!=ph||conf!=-1.||!c[11].is_empty(){return None}
+            (0,0,w,h)
+        }else{
+            if count==1||bw==0||bh==0||left<b||top<b
+                ||left.checked_add(bw)?>b.checked_add(w)?||top.checked_add(bh)?>b.checked_add(h)?{return None}
+            // Strict hierarchy/word metadata. Existing scoped_ocr consumes
+            // level5 rows only, but refuse unexpected malformed ancestry
+            // rather than silently accepting a partially malformed page.
+            if c[2..6].iter().any(|v|v.parse::<u32>().is_err()){return None}
+            if level==5{
+                if !(0.0..=100.).contains(&conf)||c[11].len()>256{return None}
+            }else if conf!=-1.||!c[11].is_empty(){return None}
+            (left-b,top-b,bw,bh)
+        };
+        // Rewrite only geometry: page width/height, or translated left/top.
+        // IDs, hierarchy, confidence string, and recognized text unchanged.
+        out.push_str(&c[..6].join("\t"));
+        out.push_str(&format!("\t{x}\t{y}\t{ww}\t{hh}\t{}\t{}\n",c[10],c[11]));
+        if out.len()>OCR_PAGE_TSV_CAP{return None}
+    }
+    (count>0).then(||out.into_bytes())
+}
+
+#[cfg(test)]
+mod ocr_white_padding_tests{
+    use super::*;
+    #[test]
+    fn white_padding_exact_binary_raster_and_fixed_border(){
+        let mut image=b"P5\n3 2\n255\n".to_vec();
+        image.extend([0,255,0,255,0,255]);
+        let padded=ocr_pad_white_pgm(&image,3,2).unwrap();
+        let pw=35usize;let ph=34usize;
+        assert!(ocr_pgm_valid(&padded,pw as u32,ph as u32));
+        let body=&padded[padded.len()-pw*ph..];
+        for y in 0..ph{for x in 0..pw{
+            let expected=if (16..19).contains(&x)&&(16..18).contains(&y){
+                image[image.len()-6+(y-16)*3+x-16]
+            }else{255};
+            assert_eq!(body[y*pw+x],expected);
+        }}
+        let mut gray=image.clone();*gray.last_mut().unwrap()=128;
+        assert!(ocr_pad_white_pgm(&gray,3,2).is_none());
+        let mut malformed=image.clone();malformed.pop();
+        assert!(ocr_pad_white_pgm(&malformed,3,2).is_none());
+        assert!(ocr_pad_white_pgm(&image,2,3).is_none());
+        assert!(ocr_pad_white_pgm(&image,961,2).is_none());
+    }
+    #[test]
+    fn unpad_word_rows_exact_original_edges_and_refuse_uncertainty(){
+        let source=format!("{OCR_TSV_HEADER}\n1\t1\t0\t0\t0\t0\t0\t0\t992\t752\t-1\t\n2\t1\t1\t0\t0\t0\t16\t16\t960\t720\t-1\t\n5\t1\t1\t1\t1\t1\t16\t16\t120\t32\t95.25\tLeft edge\n5\t1\t1\t1\t1\t2\t936\t704\t40\t32\t96.0\tRight edge\n");
+        let normalized=ocr_unpad_white_tsv(source.as_bytes(),960,720).unwrap();
+        let expected=format!("{OCR_TSV_HEADER}\n1\t1\t0\t0\t0\t0\t0\t0\t960\t720\t-1\t\n2\t1\t1\t0\t0\t0\t0\t0\t960\t720\t-1\t\n5\t1\t1\t1\t1\t1\t0\t0\t120\t32\t95.25\tLeft edge\n5\t1\t1\t1\t1\t2\t920\t688\t40\t32\t96.0\tRight edge\n");
+        assert_eq!(normalized,expected.as_bytes());
+        let check=|s:&str|ocr_unpad_white_tsv(s.as_bytes(),960,720);
+        assert!(check(&source.replace("\t16\t16\t120","\t15\t16\t120")).is_none());
+        assert!(check(&source.replace("\t936\t704\t40","\t937\t704\t40")).is_none());
+        assert!(check(&source.replace("\t936\t704\t40","\t4294967295\t704\t40")).is_none());
+        assert!(check(&source.replace("\t95.25\t","\tNaN\t")).is_none());
+        assert!(check(&source.replace("\t992\t752\t","\t991\t752\t")).is_none());
+        assert!(check(&source.replace("5\t1\t1","5\t2\t1")).is_none());
+        assert!(check(&(source.clone()+source.lines().nth(1).unwrap())).is_none());
+        let blank=format!("{OCR_TSV_HEADER}\n1\t1\t0\t0\t0\t0\t0\t0\t992\t752\t-1\t\n");
+        assert!(check(&blank).is_some());
+        assert!(check(OCR_TSV_HEADER).is_none());
+    }
+}
+
 
 /// Fixed, uncompressed, little-endian TIFF containing exactly five
 /// single-channel 8-bit BlackIsZero pages. Only already verified PGM
 /// raster bytes enter the TIFF; no DPI, EXIF, arbitrary tags or paths.
-fn ocr_tiff_five(images:&[&[u8]],w:u32,h:u32)->Option<Vec<u8>>{
-    if images.len()!=OCR_PAGE_COUNT||!(2..=960).contains(&w)||!(2..=960).contains(&h)
+fn ocr_tiff_five(images:&[&[u8]],w:u32,h:u32)->Option<Vec<u8>>{ocr_tiff_five_cap(images,w,h,false)}
+fn ocr_tiff_five_cap(images:&[&[u8]],w:u32,h:u32,padded_white:bool)->Option<Vec<u8>>{
+    let max=if padded_white{OCR_PADDED_MAX_EDGE}else{960};
+    if images.len()!=OCR_PAGE_COUNT||!(2..=max).contains(&w)||!(2..=max).contains(&h)
         ||images.iter().any(|img|!ocr_pgm_valid(img,w,h)){return None}
     const TAGS:usize=10;
     const IFD_BYTES:usize=2+TAGS*12+4;
@@ -305,7 +428,7 @@ fn ocr_tiff_five(images:&[&[u8]],w:u32,h:u32)->Option<Vec<u8>>{
     let pixels=(w as usize).checked_mul(h as usize)?;
     let stride=pixels.checked_add(1)?&!1usize; // word-aligned strip starts
     let total=STRIP_START.checked_add(stride.checked_mul(OCR_PAGE_COUNT)?)?;
-    if total>5*960*960+1024{return None}
+    if total>5*(max as usize)*(max as usize)+1024{return None}
     let mut out=Vec::with_capacity(total);
     out.extend_from_slice(b"II");
     out.extend_from_slice(&42u16.to_le_bytes());
@@ -352,8 +475,10 @@ fn ocr_tiff_five(images:&[&[u8]],w:u32,h:u32)->Option<Vec<u8>>{
 /// subrows, strictly ordered pages 1..=5. Never infer an empty page from
 /// missing OCR output. Normalize only the page_num field; leave all text,
 /// geometry, confidence, hierarchy, and row order for the existing parser.
-fn ocr_split_five_tsv(data:&[u8],w:u32,h:u32)->Option<Vec<Vec<u8>>>{
-    if !(2..=960).contains(&w)||!(2..=960).contains(&h)||data.len()>OCR_PAGE_COUNT*OCR_PAGE_TSV_CAP{return None}
+fn ocr_split_five_tsv(data:&[u8],w:u32,h:u32)->Option<Vec<Vec<u8>>>{ocr_split_five_tsv_cap(data,w,h,false)}
+fn ocr_split_five_tsv_cap(data:&[u8],w:u32,h:u32,padded_white:bool)->Option<Vec<Vec<u8>>>{
+    let max=if padded_white{OCR_PADDED_MAX_EDGE}else{960};
+    if !(2..=max).contains(&w)||!(2..=max).contains(&h)||data.len()>OCR_PAGE_COUNT*OCR_PAGE_TSV_CAP{return None}
     let text=std::str::from_utf8(data).ok()?;
     let mut rows=text.lines();
     if rows.next()?!=OCR_TSV_HEADER{return None}
@@ -411,15 +536,23 @@ fn ocr_multipage_diagnostics_valid(bytes:&[u8])->bool{
  }
  page==OCR_PAGE_COUNT
 }
-async fn ocr_recognize_five(images:&[&[u8]],w:u32,h:u32,cancel:&AtomicBool)->Result<Vec<Vec<u8>>,&'static str>{
- let tiff=ocr_tiff_five(images,w,h).ok_or("multipage_raster_unverified")?;
+async fn ocr_recognize_five(images:&[&[u8]],w:u32,h:u32,cancel:&AtomicBool)->Result<Vec<Vec<u8>>,&'static str>{ocr_recognize_five_impl(images,w,h,false,cancel).await}
+async fn ocr_recognize_five_impl(images:&[&[u8]],w:u32,h:u32,padded_white:bool,cancel:&AtomicBool)->Result<Vec<Vec<u8>>,&'static str>{
+ let tiff=if padded_white{ocr_tiff_five_cap(images,w,h,true)}else{ocr_tiff_five(images,w,h)}.ok_or("multipage_raster_unverified")?;
  let mut cmd=Command::new("/usr/bin/tesseract");
  // Both documented adaptive-classifier switches were verified supported in
  // the exact local version. No image may see another image's learned state.
  cmd.args(["stdin","stdout","-l","eng","--psm","11","-c","classify_enable_learning=0","-c","classify_enable_adaptive_matcher=0","tsv"]);
  let (tsv,err)=bounded_ocr_child(&mut cmd,Some(tiff),OCR_PAGE_COUNT*OCR_PAGE_TSV_CAP,OCR_PAGE_COUNT*16*1024,Duration::from_secs(10),cancel).await.map_err(|e|ocr_child_code(&e,false))?;
  if !ocr_multipage_diagnostics_valid(&err){return Err("multipage_diagnostics_unverified")}
- ocr_split_five_tsv(&tsv,w,h).ok_or("multipage_tsv_unverified")
+ if padded_white{ocr_split_five_tsv_cap(&tsv,w,h,true)}else{ocr_split_five_tsv(&tsv,w,h)}.ok_or("multipage_tsv_unverified")
+}
+async fn ocr_recognize_padded_white(images:&[&[u8]],w:u32,h:u32,cancel:&AtomicBool)->Result<Vec<Vec<u8>>,&'static str>{
+ if images.len()!=OCR_PAGE_COUNT{return Err("padded_white_raster_unverified")}
+ let padded=images.iter().map(|img|ocr_pad_white_pgm(img,w,h)).collect::<Option<Vec<_>>>().ok_or("padded_white_raster_unverified")?;
+ let refs=padded.iter().map(Vec::as_slice).collect::<Vec<_>>();
+ let normalized=ocr_recognize_five_impl(&refs,w+2*OCR_WHITE_BORDER,h+2*OCR_WHITE_BORDER,true,cancel).await?;
+ normalized.iter().map(|tsv|ocr_unpad_white_tsv(tsv,w,h)).collect::<Option<Vec<_>>>().ok_or("padded_white_geometry_unverified")
 }
 #[cfg(test)]
 mod ocr_multipage_tests{
@@ -516,7 +649,15 @@ async fn ocr_recognize_frame(image:Vec<u8>,verified_batch:bool,cancel:&AtomicBoo
 async fn scoped_text_veto(path:&Path,info:&Value,source_aspect:f64,target:f64,lo:f64,d:f64,fps:u32,verified:&crate::subject_track::VerifiedShot,cancel:&AtomicBool)->Result<Option<bool>,String>{
     scoped_text_veto_with_aperture(path,info,source_aspect,lo,d,|t|verified.aperture_at_time(source_aspect,target,lo,d,fps,t),cancel).await
 }
-async fn scoped_text_veto_with_aperture(path:&Path,info:&Value,source_aspect:f64,lo:f64,d:f64,mut aperture:impl FnMut(f64)->Option<crate::detection::Box2>,cancel:&AtomicBool)->Result<Option<bool>,String>{
+// Optional stronger same-core detector uses the fixed non-destructive white
+// border representation upfront, never as a retry around an OCR failure.
+async fn scoped_text_veto_optional_recovery(path:&Path,info:&Value,source_aspect:f64,target:f64,lo:f64,d:f64,fps:u32,verified:&crate::subject_track::VerifiedShot,cancel:&AtomicBool)->Result<Option<bool>,String>{
+    scoped_text_veto_with_aperture_mode(path,info,source_aspect,lo,d,|t|verified.aperture_at_time(source_aspect,target,lo,d,fps,t),true,cancel).await
+}
+async fn scoped_text_veto_with_aperture(path:&Path,info:&Value,source_aspect:f64,lo:f64,d:f64,aperture:impl FnMut(f64)->Option<crate::detection::Box2>,cancel:&AtomicBool)->Result<Option<bool>,String>{
+    scoped_text_veto_with_aperture_mode(path,info,source_aspect,lo,d,aperture,false,cancel).await
+}
+async fn scoped_text_veto_with_aperture_mode(path:&Path,info:&Value,source_aspect:f64,lo:f64,d:f64,mut aperture:impl FnMut(f64)->Option<crate::detection::Box2>,pad_white:bool,cancel:&AtomicBool)->Result<Option<bool>,String>{
     stopped(cancel)?;
     let started=std::time::Instant::now();
     if !Path::new("/usr/bin/tesseract").is_file(){ocr_diagnostic(started,"recognizer_missing","preflight",0,0);return Ok(None)}
@@ -556,14 +697,15 @@ async fn scoped_text_veto_with_aperture(path:&Path,info:&Value,source_aspect:f64
                 phase="white_overlay";
                 let mut times=Vec::with_capacity(OCR_PAGE_COUNT);let mut whites=Vec::with_capacity(OCR_PAGE_COUNT);
                 for (t,w,h,image) in actual{times.push(t);whites.push(ocr_white_overlay(&image,w,h).ok_or("overlay_pgm_unverified")?)}
-                phase="recognize_white_multipage";
-                let refs=whites.iter().map(Vec::as_slice).collect::<Vec<_>>();let normalized=ocr_recognize_five(&refs,w,h,cancel).await?;
+                phase=if pad_white{"recognize_white_multipage_padded"}else{"recognize_white_multipage"};
+                let refs=whites.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                let normalized=if pad_white{ocr_recognize_padded_white(&refs,w,h,cancel).await?}else{ocr_recognize_five(&refs,w,h,cancel).await?};
                 if normalized.len()!=OCR_PAGE_COUNT{return Err("multipage_tsv_unverified")}
                 for (t,tsv) in times.into_iter().zip(&normalized){
                     let frame=crate::scoped_ocr::parse_tsv(tsv,w,h,t).ok_or("tsv_unverified")?;
                     recognized+=1;samples.push(frame);
                 }
-                phase="corroborate_white";
+                phase=if pad_white{"corroborate_white_padded"}else{"corroborate_white_multipage"};
                 let observed=crate::scoped_ocr::corroborated_boxes(&samples);
                 return crate::scoped_ocr::would_cut_text(&observed,&mut aperture).ok_or("aperture_unverified")
             }
@@ -2173,10 +2315,31 @@ fn portrait_middle_pool(shots:&[Shot],weak:&[(usize,f64)],coarse:&crate::detecti
  out
 }
 
+// Independent positive spatial corroboration, never blending boxes or
+// inventing an absent optional observation. A persistent rival abstains.
+fn portrait_optional_spatial_corroboration(samples:&[crate::subject_track::FocalSample],original:&crate::detection::Observations)->bool{
+ let mut observed=0usize;let mut compatible=0usize;let mut rivals=0usize;
+ let mut used=std::collections::BTreeSet::new();
+ for sample in samples{
+  let Some((i,frame))=original.frames.iter().enumerate().min_by(|a,b|(a.1.time-sample.time).abs().total_cmp(&(b.1.time-sample.time).abs()))else{continue};
+  if (frame.time-sample.time).abs()>0.08||!used.insert(i){continue}
+  let boxes=frame.boxes.iter().filter(|b|b.class_id==crate::detection::SubjectClass::Person.id()).collect::<Vec<_>>();if boxes.is_empty(){continue}
+  observed+=1;let (sx,sy)=sample.rect.center();let sh=sample.rect.h();if sh<=0.{return false}
+  let near=|r:crate::detection::Box2|{let(x,y)=r.center();let ratio=r.h()/sh;((x-sx).hypot(y-sy)<=0.05||r.iou(sample.rect)>=0.30)&&(0.5..=2.).contains(&ratio)};
+  if boxes.iter().any(|b|near(b.rect())){compatible+=1;}
+  if boxes.iter().any(|b|{let r=b.rect();let(x,y)=r.center();!near(r)&&(x-sx).hypot(y-sy)>0.07&&r.h()>=sh*0.7}){rivals+=1;}
+ }
+ observed>=3&&observed*2>=samples.len()&&compatible*3>=observed*2&&rivals*3<observed
+}
+fn portrait_optional_track_readable(v:&crate::subject_track::VerifiedShot,old:f64)->bool{
+ old.is_finite()&&old>=0.&&crate::scoped_fit::complete_track(v,false)
+  &&v.median_height>=0.08&&v.opening_height>=0.07&&v.closing_height>=0.07&&v.median_height>=old+0.04&&v.median_height>=old*1.5
+}
 pub struct PortraitHighlightProofs{
  pub cores:Vec<Option<crate::subject_track::VerifiedShot>>,
  pub retry_samples:u32,pub retry_candidates:usize,pub retry_slots:Vec<usize>,
  pub samples:u32,pub box_samples:usize,pub companion:bool,
+ pub optional_samples:u32,pub optional_slots:Vec<usize>,pub optional_note:Option<&'static str>,
  pub cut_scan_reused:bool,pub coarse_note:Option<&'static str>,
  pub note:&'static str,
  path:PathBuf,original:std::fs::Metadata,
@@ -2203,7 +2366,7 @@ pub async fn analyze_highlights_portrait(root:&Path,asset:&Asset,fps:u32,request
  if plan.duration_frames!=requested.min(plan.source_frames)||rhythm.quality_trim_frames!=0{return Err("Portrait Highlights exact-duration audit failed; previous edit kept".into())}
  if portrait_keep_entire(brief)&&requested<plan.source_frames{return Err("The requested duration cannot retain the entire original; choose a longer duration. Previous edit kept.".into())}
  if portrait_keep_sequence(brief){plan.shots=vec![Shot{source_in_frames:0,frames:plan.duration_frames,score:0.}];}
- let mut proof=PortraitHighlightProofs{cores:vec![None;plan.shots.len()],retry_samples:0,retry_candidates:0,retry_slots:vec![],samples:0,box_samples:0,companion:false,cut_scan_reused:false,coarse_note:rhythm.detector_error,note:"No explicit supported subject-first portrait request; full source retained",path:path.clone(),original};
+ let mut proof=PortraitHighlightProofs{cores:vec![None;plan.shots.len()],retry_samples:0,retry_candidates:0,retry_slots:vec![],samples:0,box_samples:0,companion:false,optional_samples:0,optional_slots:vec![],optional_note:None,cut_scan_reused:false,coarse_note:rhythm.detector_error,note:"No explicit supported subject-first portrait request; full source retained",path:path.clone(),original};
  proof.verify_identity(root,asset)?;
  if !allowed||plan.display_aspect<=9./16.+0.01{return Ok((plan,report,proof))}
  let verified=async{
@@ -2240,6 +2403,33 @@ pub async fn analyze_highlights_portrait(root:&Path,asset:&Asset,fps:u32,request
    };
    if scoped_text_veto(&path,&info,aspect,9./16.,lo,d,fps,&v,cancel).await?==Some(false){proof.cores[i]=Some(v);}
    // OCR veto or uncertainty on valid geometry never triggers a replacement.
+  }
+  // Independently verified same-core recovery only for original person
+  // geometry failures, never on an OCR veto/uncertainty, approved crop,
+  // first/last context, or a paired-equipment request. No mixed track.
+  if crate::reference_hard_cut_requested(brief)&&class==crate::detection::SubjectClass::Person&&companion.is_none()&&!rhythm.detector_context_only&&!weak.is_empty()&&duration<=60.
+   &&std::env::var_os("EG_YOLOX_MODEL").is_some()&&std::env::var_os("EG_YOLOX_HELPER").is_some(){
+   weak.sort_by(|a,b|a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+   let mut selected=weak.iter().take(3).copied().collect::<Vec<_>>();selected.sort_by_key(|x|x.0);
+   while selected.iter().map(|(i,_)|plan.shots[*i].frames as f64/fps as f64).sum::<f64>()>18.000001{selected.pop();}
+   let ranges=selected.iter().map(|(i,_)|{let s=&plan.shots[*i];(s.source_in_frames as f64/fps as f64,(s.source_in_frames+s.frames)as f64/fps as f64)}).collect::<Vec<_>>();
+   let mut text_blocked=Vec::new();
+   if !ranges.is_empty(){match crate::detection::infer_yolox_portrait_ranges(&canonical,duration,&ranges,cancel).await?{
+    Ok(recovery) if recovery.primary==Some(class)&&(recovery.aspect()/aspect-1.).abs()<=0.025=>{
+     proof.optional_samples=recovery.sample_count;proof.optional_note=Some("Independent optional same-core detector sampled; no mixed tracks or inferred event");
+     for (i,old) in selected{let s=&plan.shots[i];if proof.cores[i].is_some()||!source_window_clear(&cuts,s.source_in_frames,s.frames){continue}
+      let lo=s.source_in_frames as f64/fps as f64;let d=s.frames as f64/fps as f64;
+      let Some(v)=crate::subject_track::verify_shot(&recovery,9./16.,lo,d,fps,true).filter(|v|portrait_optional_track_readable(v,old)&&portrait_optional_spatial_corroboration(&v.samples,&obs))else{continue};
+      if scoped_text_veto_optional_recovery(&path,&info,aspect,9./16.,lo,d,fps,&v,cancel).await?!=Some(false){text_blocked.push(i);continue}
+      let mut clip=crate::model::Clip::new("Media",0.,d,"");clip.asset_id=asset.id.clone();clip.source_in=lo;clip.motion="none".into();clip.effects.fit="contain".into();
+      if !crate::scoped_fit::apply_verified_crop(&mut clip,&asset.id,s.source_in_frames,s.frames,fps,false,false,Some(&v)){continue}
+      proof.cores[i]=Some(v);proof.optional_slots.push(i);
+     }
+    },Ok(_)=>proof.optional_note=Some("Independent optional detector geometry mismatch"),Err(reason)=>proof.optional_note=Some(reason)
+   }}
+   // An uncertain or vetoed source-text check never turns into an alternate;
+   // approved slots are also excluded from subsequent independent proposals.
+   weak.retain(|(i,_)|proof.cores[*i].is_none()&&!text_blocked.contains(i));
   }
   if crate::reference_hard_cut_requested(brief)&&!weak.is_empty()&&!rhythm.detector_context_only{
    if let (Some(signal),Some(coarse))=(rhythm.portrait_retry.as_ref(),rhythm.detector.as_ref().filter(|o|o.primary==Some(class)&&(o.aspect()/aspect-1.).abs()<=0.025)){
@@ -3292,6 +3482,18 @@ async fn analyze_inner(root:&Path,asset:&Asset,fps:u32,requested_frames:u32,brie
 mod tests {
 
 
+    #[test]
+    fn optional_portrait_recovery_spatial_corroboration_is_positive_and_rejects_rivals(){
+        use crate::detection::{Box2,ObservationBox,FrameObservation,Observations,SubjectClass};
+        let r=Box2{l:0.45,t:0.3,r:0.55,b:0.46};
+        let samples=(0..5).map(|i|crate::subject_track::FocalSample{time:i as f64*0.2,rect:r,confidence:0.8,score:0.8,companion:None}).collect::<Vec<_>>();
+        let bx=|dx:f64|ObservationBox{class_id:0,label:"person".into(),score:0.8,x1:r.l+dx,y1:r.t,x2:r.r+dx,y2:r.b};
+        let mut o=Observations{model:"test".into(),sample_count:5,display_width:1920,display_height:1012,primary:Some(SubjectClass::Person),frames:samples.iter().map(|s|FrameObservation{time:s.time,boxes:vec![bx(0.01)]}).collect()};
+        assert!(portrait_optional_spatial_corroboration(&samples,&o));
+        for f in &mut o.frames{f.boxes.push(bx(0.2))}assert!(!portrait_optional_spatial_corroboration(&samples,&o));
+        for f in &mut o.frames{f.boxes=vec![bx(0.2)]}assert!(!portrait_optional_spatial_corroboration(&samples,&o));
+        for f in &mut o.frames{f.boxes.clear()}o.frames[0].boxes=vec![bx(0.)];o.frames[1].boxes=vec![bx(0.)];assert!(!portrait_optional_spatial_corroboration(&samples,&o));
+    }
     #[test]
     fn portrait_cut_evidence_is_bound_to_exact_original_grid_and_valid_bands(){
         let p=PathBuf::from("Cargo.toml");let meta=std::fs::symlink_metadata(&p).unwrap();let other=std::fs::symlink_metadata("README.md").unwrap();let c=PortraitCutEvidence{path:p.clone(),metadata:meta.clone(),duration_bits:50.007f64.to_bits(),source_frames:1500,fps:30,bands:vec![(230,235),(420,425)]};

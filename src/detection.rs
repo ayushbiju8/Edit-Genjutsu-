@@ -102,25 +102,36 @@ async fn cancelled(cancel:&AtomicBool){while !cancel.load(Ordering::Relaxed){sle
 /// No user text or keys delivered to the helper. Only explicit trusted
 /// configuration, the selected original source, and a fixed class label.
 pub async fn infer(path:&Path,duration:f64,class:SubjectClass,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
-    infer_impl(path,duration,class,None,None,false,cancel).await
+    infer_impl(path,duration,class,None,None,false,false,cancel).await
 }
 pub async fn infer_with_companion(path:&Path,duration:f64,class:SubjectClass,companion:Option<SubjectClass>,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
-    infer_impl(path,duration,class,companion,None,false,cancel).await
+    infer_impl(path,duration,class,companion,None,false,false,cancel).await
 }
 pub async fn infer_ranges(path:&Path,duration:f64,class:SubjectClass,ranges:&[(f64,f64)],cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
     infer_ranges_with_companion(path,duration,class,None,ranges,cancel).await
 }
 pub async fn infer_ranges_with_companion(path:&Path,duration:f64,class:SubjectClass,companion:Option<SubjectClass>,ranges:&[(f64,f64)],cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
     if ranges.is_empty()||ranges.len()>24||ranges.iter().any(|&(a,b)|!a.is_finite()||!b.is_finite()||a<0.||b<=a||b>duration+1e-6)||ranges.windows(2).any(|p|p[0].1>p[1].0+1e-6)||ranges.iter().map(|p|p.1-p.0).sum::<f64>()>60.00001{return Ok(Err("invalid detector source intervals"))}
-    infer_impl(path,duration,class,companion,Some(ranges),false,cancel).await
+    infer_impl(path,duration,class,companion,Some(ranges),false,false,cancel).await
 }
 /// Optional trusted model; never automatically downloads or replaces the
 /// existing NanoDet route. Only short exact person recovery intervals.
 pub async fn infer_yolox_ranges(path:&Path,duration:f64,ranges:&[(f64,f64)],cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
     if !duration.is_finite()||duration<=0.||duration>30.||ranges.is_empty()||ranges.len()>6||ranges.iter().any(|&(a,b)|!a.is_finite()||!b.is_finite()||a<0.||b<=a||b>duration+1e-6)||ranges.windows(2).any(|p|p[0].1>p[1].0+1e-6)||ranges.iter().map(|p|p.1-p.0).sum::<f64>()>30.00001{return Ok(Err("invalid optional recovery intervals"))}
-    infer_impl(path,duration,SubjectClass::Person,None,Some(ranges),true,cancel).await
+    infer_impl(path,duration,SubjectClass::Person,None,Some(ranges),true,false,cancel).await
 }
-async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,companion:Option<SubjectClass>,ranges:Option<&[(f64,f64)]>,yolox:bool,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
+fn portrait_recovery_ranges_ok(duration:f64,ranges:&[(f64,f64)])->bool{
+    duration.is_finite()&&duration>0.&&duration<=60.&&!ranges.is_empty()&&ranges.len()<=3
+        &&ranges.iter().all(|&(a,b)|a.is_finite()&&b.is_finite()&&a>=0.&&b>a&&b<=duration+1e-6&&b-a>=0.8&&b-a<=7.000001)
+        &&ranges.windows(2).all(|p|p[0].1<=p[1].0+1e-6)&&ranges.iter().map(|p|p.1-p.0).sum::<f64>()<=18.000001
+}
+/// Optional direct-portrait same-core person recovery only; the older
+/// short-reference optional detector retains its original scope.
+pub async fn infer_yolox_portrait_ranges(path:&Path,duration:f64,ranges:&[(f64,f64)],cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
+    if !portrait_recovery_ranges_ok(duration,ranges){return Ok(Err("invalid optional portrait recovery intervals"))}
+    infer_impl(path,duration,SubjectClass::Person,None,Some(ranges),true,true,cancel).await
+}
+async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,companion:Option<SubjectClass>,ranges:Option<&[(f64,f64)]>,yolox:bool,portrait_recovery:bool,cancel:&AtomicBool)->Result<Result<Observations,&'static str>,String>{
     if cancel.load(Ordering::Relaxed){return Err(CANCELLED.into())}
     let (helper_var,model_var,model_bytes,expected_model)=if yolox{("EG_YOLOX_HELPER","EG_YOLOX_MODEL",YOLOX_BYTES,YOLOX_MODEL)}else{("EG_DETECTOR_HELPER","EG_DETECTOR_MODEL",MODEL_BYTES,MODEL)};
     let config=(std::env::var_os("EG_DETECTOR_PYTHON"),std::env::var_os(helper_var),std::env::var_os(model_var));
@@ -139,6 +150,7 @@ async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,companion:Option<
         .arg("--duration").arg(format!("{duration:.6}")).arg("--max-samples").arg(samples.to_string())
         .arg("--classes").arg(labels).arg("--tiled");
     if let Some(ranges)=ranges{cmd.arg("--ranges").arg(serde_json::to_string(ranges).map_err(|_|"Invalid detector ranges")?);}
+    if portrait_recovery {if !yolox{return Ok(Err("invalid detector recovery route"))}cmd.arg("--portrait-recovery");}
     cmd.env_clear();
     for key in ["PATH","LD_LIBRARY_PATH","LANG","LC_ALL","SystemRoot"]{if let Some(x)=std::env::var_os(key){cmd.env(key,x);}}
     cmd.env("ORT_DISABLE_TELEMETRY","1").env("OMP_NUM_THREADS","2").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
@@ -155,6 +167,22 @@ async fn infer_impl(path:&Path,duration:f64,class:SubjectClass,companion:Option<
     tokio::select!{biased;_=cancelled(cancel)=>Err(CANCELLED.into()),v=timeout(Duration::from_secs(112),task)=>Ok(v.unwrap_or(Err("local detector exceeded time limit")))}
 }
 #[cfg(test)]mod tests{
+ #[test]fn optional_portrait_recovery_is_exact_bounded_and_disjoint(){
+  assert!(portrait_recovery_ranges_ok(50.007,&[(18.,20.6),(44.1,46.7)]));
+  assert!(!portrait_recovery_ranges_ok(61.,&[(2.,4.)]));assert!(!portrait_recovery_ranges_ok(50.,&[(2.,2.7)]));
+  assert!(!portrait_recovery_ranges_ok(50.,&[(2.,10.)]));assert!(!portrait_recovery_ranges_ok(50.,&[(3.,7.),(6.,9.)]));
+  assert!(!portrait_recovery_ranges_ok(50.,&[(2.,8.5),(10.,16.5),(20.,26.5)]));assert!(!portrait_recovery_ranges_ok(50.,&[(1.,2.),(3.,4.),(5.,6.),(7.,8.)]));
+ }
+ #[test]
+ #[ignore="requires exact locally authorized held-out original detector observations"]
+ fn actual_optional_portrait_weak_original_track_proof(){
+  let root=std::env::var("EG_YOLOX_OBSERVATION_DIR").expect("authorized local observations");
+  let b=std::fs::read(std::path::Path::new(&root).join("yolox-weak.json")).unwrap();let n=Observations::decode_model(&b,50.007,&[SubjectClass::Person],YOLOX_MODEL).unwrap();
+  let first=crate::subject_track::verify_shot(&n,9./16.,18.,2.6,30,true).expect("actual first geometry");
+  assert!(crate::scoped_fit::complete_track(&first,false));assert!(first.median_height>=0.08);
+  println!("actual optional complete interior track: {} samples / height {:.3} / minimum {:.3}",first.total,first.median_height,first.minimum);
+  assert!(crate::subject_track::verify_shot(&n,9./16.,44.1,2.6,30,true).is_none_or(|v|!crate::scoped_fit::complete_track(&v,false)));
+ }
  use super::*;
  #[test]fn requested_classes_and_bbox_visibility(){
   assert_eq!(class_for_brief("ice climbing in Norway"),Some(SubjectClass::Person));
